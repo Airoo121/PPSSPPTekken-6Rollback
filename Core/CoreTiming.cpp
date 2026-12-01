@@ -102,15 +102,13 @@ u64 GetGlobalTimeUsScaled() {
 }
 
 u64 GetGlobalTimeUs() {
-	s64 ticksSinceLast = GetTicks(currentMIPS) - lastGlobalTimeTicks;
-	int freq = GetClockFrequencyHz();
-	s64 usSinceLast = ticksSinceLast * 1000000 / freq;
-	if (ticksSinceLast > UINT_MAX) {
-		// Adjust the calculated value to avoid overflow errors.
-		lastGlobalTimeUs += usSinceLast;
-		lastGlobalTimeTicks = GetTicks(currentMIPS);
-		usSinceLast = 0;
-	}
+	const s64 ticksSinceLast = GetTicks(currentMIPS) - lastGlobalTimeTicks;
+	const int freq = GetClockFrequencyHz();
+	// Keep reads independent of their frequency. Rebasing on a read loses a
+	// fractional microsecond and makes replay depend on diagnostic queries.
+	// Split before multiplying so long sessions cannot overflow the conversion.
+	const s64 usSinceLast = ticksSinceLast / freq * 1000000 +
+		(ticksSinceLast % freq) * 1000000 / freq;
 	return lastGlobalTimeUs + usSinceLast;
 }
 
@@ -135,11 +133,7 @@ u64 GetBreakDeadlineUs() {
 }
 
 u64 PeekGlobalTimeUs() {
-	// Same sum as above without the rebasing, so this stays callable from a thread that isn't the
-	// CPU thread. The rebasing exists purely to keep the multiply below from overflowing, and it
-	// happens often enough on the CPU thread that ticksSinceLast stays small here.
-	const s64 ticksSinceLast = GetTicks(currentMIPS) - lastGlobalTimeTicks;
-	return lastGlobalTimeUs + ticksSinceLast * 1000000 / GetClockFrequencyHz();
+	return GetGlobalTimeUs();
 }
 
 const Event *GetFirstEvent() {

@@ -31,6 +31,12 @@ list(APPEND UISource
 	Background.cpp
 	ChatScreen.h
 	ChatScreen.cpp
+	RollbackUpdateScreen.h
+	RollbackUpdateScreen.cpp
+	RollbackAboutScreen.h
+	RollbackAboutScreen.cpp
+	CaptureSettingsScreen.h
+	CaptureSettingsScreen.cpp
 	BaseScreens.h
 	BaseScreens.cpp
 	DebugOverlay.cpp

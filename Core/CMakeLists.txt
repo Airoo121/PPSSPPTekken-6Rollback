@@ -675,6 +675,41 @@ add_library(Core STATIC
 	Reporting.h
 	Replay.cpp
 	Replay.h
+	RollbackInputHistory.h
+	Tekken6RollbackInput.h
+	Tekken6RollbackInbox.h
+	Tekken6RollbackGame.h
+	RollbackEffectJournal.h
+	RollbackSnapshotStore.h
+	RollbackMetrics.h
+	GGPORollback.h
+	Tekken6RollbackSession.h
+	../ext/ggpo/sync.h
+	../ext/ggpo/input_queue.h
+	../ext/ggpo/game_input.h
+	../ext/ggpo/types.h
+	../ext/ggpo/ggponet.h
+	../ext/ggpo/ring_buffer.h
+	../ext/ggpo/network/udp_msg.h
+	GGPORollback.cpp
+	Tekken6RollbackSession.cpp
+	RollbackUpdate.h
+	RollbackUpdater.h
+	RollbackUpdater.cpp
+Core/CMakeLists.txt	RollbackRestoreCopy.h
+	Capture/Capture.h
+	Capture/CaptureManager.cpp
+	Capture/CaptureEncoder.h
+	Capture/CaptureEncoderWin.cpp
+	Capture/CaptureEncoderAndroid.cpp
+	Capture/CaptureEncoderStub.cpp
+	Capture/CaptureMp4.h
+	Capture/CaptureMp4.cpp
+	Capture/CaptureTypes.h
+	Capture/CaptureConvert.cpp
+	../ext/ggpo/sync.cpp
+	../ext/ggpo/input_queue.cpp
+	../ext/ggpo/game_input.cpp
 	SaveState.cpp
 	SaveState.h
 	SaveStateRewind.cpp

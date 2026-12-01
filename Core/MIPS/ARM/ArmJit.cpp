@@ -79,7 +79,7 @@ static u32 JitBreakpoint(uint32_t addr) {
 		return 0;
 
 	BreakAction result = g_breakpoints.ExecBreakPoint(addr);
-	if ((result & BREAK_ACTION_PAUSE) == 0)
+	if ((result & (BREAK_ACTION_PAUSE | BREAK_ACTION_YIELD)) == 0)
 		return 0;
 
 	return 1;

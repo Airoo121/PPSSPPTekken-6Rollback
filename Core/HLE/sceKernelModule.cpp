@@ -485,7 +485,7 @@ static void __KernelModuleInit() {
 	actionAfterModule = __KernelRegisterActionType(AfterModuleEntryCall::Create);
 }
 
-void __KernelModuleDoState(PointerWrap &p) {
+void __KernelModuleDoState(PointerWrap &p, const std::function<void(const char *)> *stageMarker) {
 	auto s = p.Section("sceKernelModule", 1, 4);
 	if (!s)
 		return;
@@ -531,9 +531,12 @@ void __KernelModuleDoState(PointerWrap &p) {
 		}
 		// The functions were found in memory from before the load, where other code may have been
 		// (an overlay module, say.) Hash them from what's there now, so a hook only goes where it matches.
-		MIPSAnalyst::RehashFunctions();
+		if (stageMarker) (*stageMarker)("module_imports");
+		MIPSAnalyst::RehashFunctions(stageMarker);
+		if (stageMarker) (*stageMarker)("module_rehash");
 		if (g_Config.bFuncReplacements) {
 			MIPSAnalyst::ReplaceFunctions();
+			if (stageMarker) (*stageMarker)("module_replacements");
 		}
 	}
 }

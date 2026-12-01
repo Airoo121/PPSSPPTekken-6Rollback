@@ -618,6 +618,18 @@ EXEC_AND_LIB_FILES := \
   $(SRC)/Core/HW/GranularMixer.cpp.arm \
   $(SRC)/Core/ControlMapper.cpp \
   $(SRC)/Core/Core.cpp \
+  $(SRC)/Core/GGPORollback.cpp \
+  $(SRC)/Core/Tekken6RollbackSession.cpp \
+  $(SRC)/Core/RollbackUpdater.cpp \
+android/jni/Android.mk  $(SRC)/Core/Capture/CaptureManager.cpp \
+  $(SRC)/Core/Capture/CaptureEncoderWin.cpp \
+  $(SRC)/Core/Capture/CaptureEncoderAndroid.cpp \
+  $(SRC)/Core/Capture/CaptureEncoderStub.cpp \
+  $(SRC)/Core/Capture/CaptureMp4.cpp \
+  $(SRC)/Core/Capture/CaptureConvert.cpp \
+  $(SRC)/ext/ggpo/sync.cpp \
+  $(SRC)/ext/ggpo/input_queue.cpp \
+  $(SRC)/ext/ggpo/game_input.cpp \
   $(SRC)/Core/Compatibility.cpp \
   $(SRC)/Core/CmdLine.cpp \
   $(SRC)/Core/Config.cpp \
@@ -952,6 +964,9 @@ LOCAL_SRC_FILES := \
   $(SRC)/UI/BackgroundAudio.cpp \
   $(SRC)/UI/DiscordIntegration.cpp \
   $(SRC)/UI/ChatScreen.cpp \
+  $(SRC)/UI/RollbackUpdateScreen.cpp \
+  $(SRC)/UI/RollbackAboutScreen.cpp \
+  $(SRC)/UI/CaptureSettingsScreen.cpp \
   $(SRC)/UI/DebugOverlay.cpp \
   $(SRC)/UI/DevScreens.cpp \
   $(SRC)/UI/DriverManagerScreen.cpp \

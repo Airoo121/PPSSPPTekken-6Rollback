@@ -101,6 +101,21 @@ private:
 	bool *value_;
 };
 
+// Video Capture & Instant Replay buttons. A press runs the action; nothing is sent
+// to the game. Also shown on desktop without the rest of the touch controls.
+class CaptureButton : public MultiTouchButton {
+public:
+	enum class Kind { REPLAY, RECORD };
+	CaptureButton(Kind kind, std::string_view key, ImageID bgImg, float scale, UI::LayoutParams *layoutParams);
+	bool Touch(const TouchInput &input) override;
+	void Draw(UIContext &dc) override;
+	bool IsDownVisually() const override;
+
+private:
+	Kind kind_;
+	double pressedAt_ = -10.0;
+};
+
 class PSPButton : public MultiTouchButton {
 public:
 	PSPButton(int pspButtonBit, std::string_view key, ImageID bgImg, ImageID bgDownImg, ImageID img, float scale, UI::LayoutParams *layoutParams)

@@ -42,6 +42,8 @@
 #include "Core/FrameTiming.h"
 #include "Core/Reporting.h"
 #include "Core/Core.h"
+#include "Core/Tekken6RollbackSession.h"
+#include "Core/Tekken6RollbackGame.h"
 #include "Core/System.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/ErrorCodes.h"
@@ -60,6 +62,7 @@
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
+#include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/PostShader.h"
 #include "GPU/Debugger/Record.h"
 
@@ -173,6 +176,29 @@ static bool UseAutoFrameSkip() {
 	return g_Config.bAutoFrameSkip && !g_Config.bSkipBufferEffects;
 }
 
+static u64 rollbackSuppressedPresents = 0;
+u64 __DisplayRollbackSuppressedPresents() { return rollbackSuppressedPresents; }
+void __DisplaySetRollbackReplayDrawDiscard(bool discard) {
+	DrawEngineCommon::g_discardRollbackReplayDraws.store(discard, std::memory_order_relaxed);
+}
+static Tekken6Rollback::AdaptiveDrawThinning rollbackAdaptiveDraw;
+static double rollbackSpeedFactor = 1.0;
+static Tekken6Rollback::LocalPaceMeter rollbackPace;
+static bool rollbackWaitedThisFrame = false;
+void __DisplayNoteRollbackWait() { rollbackWaitedThisFrame = true; }
+double __DisplayRollbackCapabilityFps() { return rollbackPace.CapabilityFps(); }
+u64 __DisplayRollbackSkippedWaitFrames() { return rollbackAdaptiveDraw.SkippedWaitFrames(); }
+void __DisplaySetRollbackSpeedFactor(double factor) {
+	rollbackSpeedFactor = factor >= 1.0 && factor <= 1.5 ? factor : 1.0;
+}
+std::array<u64, 4> __DisplayRollbackAdaptiveDrawStats() {
+	return {rollbackAdaptiveDraw.Activations(), rollbackAdaptiveDraw.ThinnedFrames(),
+		(u64)rollbackAdaptiveDraw.Level() + 10ULL * rollbackAdaptiveDraw.Escalations(), (u64)(rollbackAdaptiveDraw.HoldSeconds() * 1000.0)};
+}
+u64 __DisplayRollbackDiscardedFlushes() {
+	return DrawEngineCommon::g_discardedRollbackReplayFlushes.load(std::memory_order_relaxed);
+}
+
 static bool UseLagSync() {
 	return g_Config.bForceLagSync && !UseAutoFrameSkip();
 }
@@ -191,6 +217,7 @@ static void ScheduleLagSync(int over = 0) {
 }
 
 void __DisplayInit() {
+	rollbackSuppressedPresents = 0;
 	__DisplaySetFramerate();
 	hasSetMode = false;
 	mode = 0;
@@ -388,6 +415,8 @@ void __DisplaySetWasPaused() {
 
 // TODO: Should return 59.997?
 static int FrameTimingLimit() {
+	// Retained simulation frames must catch up without another wall-clock wait.
+	if (Tekken6Rollback::CoreExperimentReplaying()) return 0;
 	if (!NetworkAllowSpeedControl()) {
 		return 60;
 	}
@@ -669,7 +698,14 @@ void __DisplayFlip(int cyclesLate) {
 
 	NotifyUserIfSlow();
 
-	bool forceNoFlip = false;
+	// Replayed PSP rendering still executes. Only host presentation is withheld
+	// until the owned rollback coordinator has returned to live simulation.
+	bool forceNoFlip = Tekken6Rollback::CoreExperimentReplaying();
+	if (forceNoFlip) ++rollbackSuppressedPresents;
+	// Adaptive drawing: a live frame whose draws were dropped is not presented;
+	// the screen keeps the previous picture.
+	if (DrawEngineCommon::g_discardRollbackLiveDraws.load(std::memory_order_relaxed)) forceNoFlip = true;
+	else __DisplaySetRollbackReplayDrawDiscard(false);  // Never discard a presented frame.
 	float refreshRate = System_GetPropertyFloat(SYSPROP_DISPLAY_REFRESH_RATE);
 	// Avoid skipping on devices that have 58 or 59 FPS, except when alternate speed is set.
 	const double fpsLimit = FrameTimingLimit();
@@ -719,8 +755,24 @@ void __DisplayFlip(int cyclesLate) {
 	if (fpsLimit > 0 && fpsLimit != framerate) {
 		scaledTimestep *= (float)framerate / fpsLimit;
 	}
+	// Always on; only acts during a live rollback fight.
+	const bool liveRollback = !Tekken6Rollback::CoreExperimentReplaying() &&
+		Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive;
+	// Time sync: frames are paced a little longer while the opponent runs
+	// slower, so this device does not run into the prediction barrier.
+	if (liveRollback && rollbackSpeedFactor > 1.0) scaledTimestep *= (float)rollbackSpeedFactor;
 	bool skipFrame;
 	DoFrameTiming(throttle, &skipFrame, scaledTimestep, nextFrame);
+	{
+		// Measured against the paced frame time, so a time-sync frame is not "slow";
+		// frames that waited for the opponent's input measure the network instead.
+		const double frameEnd = time_now_d();
+		const bool waited = rollbackWaitedThisFrame;
+		rollbackWaitedThisFrame = false;
+		rollbackPace.OnFrame(liveRollback, frameEnd, (double)scaledTimestep, waited);
+		DrawEngineCommon::g_discardRollbackLiveDraws.store(
+			rollbackAdaptiveDraw.OnFrameEnd(liveRollback, frameEnd, (double)scaledTimestep, waited), std::memory_order_relaxed);
+	}
 
 	int maxFrameskip = 8;
 	const int frameSkipNum = g_Config.iFrameSkip;
@@ -796,7 +848,7 @@ void hleLeaveVblank(u64 userdata, int cyclesLate) {
 	CoreTiming::ScheduleEvent(msToCycles(frameMs - vblankMs) - cyclesLate, enterVblankEvent, userdata);
 
 	// Fire the vblank listeners after the vblank completes.
-	DisplayFireVblankEnd();
+	DisplayFireVblankEnd(cyclesLate);
 }
 
 void hleLagSync(u64 userdata, int cyclesLate) {

@@ -325,6 +325,9 @@ public:
 
 	void DoState(PointerWrap &p);
 
+	SasReverb::RollbackState CaptureRollbackReverb() const { return reverb_.CaptureRollbackState(); }
+	bool RestoreRollbackReverb(const SasReverb::RollbackState &state) { return reverb_.RestoreRollbackState(state); }
+
 	SasVoice voices[PSP_SAS_VOICES_MAX];
 	WaveformEffect waveformEffect;
 

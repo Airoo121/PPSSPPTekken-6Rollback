@@ -452,6 +452,14 @@ public:
 	void CheckPostShaders(const DisplayLayoutConfig &config);
 
 	virtual void DestroyAllFBOs();
+	// An owned rollback restore keeps its render targets: the replayed frames
+	// redraw them, and recreating every target per correction doubled replay
+	// cost. Only the current selection is dropped so the next draw re-picks it
+	// from the restored GE state.
+	void ForgetRenderTargetForRollbackRestore() {
+		DiscardFramebufferCopy();
+		currentRenderVfb_ = nullptr;
+	}
 
 	virtual void DeviceLost();
 	virtual void DeviceRestore(Draw::DrawContext *draw);

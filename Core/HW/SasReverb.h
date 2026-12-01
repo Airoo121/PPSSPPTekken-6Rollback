@@ -17,6 +17,10 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
 struct SasReverbData;
 
 class SasReverb {
@@ -29,6 +33,17 @@ public:
 	// them; the hardware recomputes most of their parameters from these.
 	void SetParams(int delay, int feedback);
 	int GetPreset() { return preset_; }
+
+	// Rollback-only history; ordinary savestates intentionally retain their existing format.
+	struct RollbackState {
+		std::vector<int16_t> workspace;
+		int preset = -1;
+		int position = 0;
+		int delay = 0;
+		int feedback = 0;
+	};
+	RollbackState CaptureRollbackState() const;
+	bool RestoreRollbackState(const RollbackState &state);
 
 	static const char *GetPresetName(int preset);
 

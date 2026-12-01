@@ -104,7 +104,7 @@ size_t BreakpointManager::FindBreakpoint(u32 addr) {
 }
 
 void BreakpointManager::UpdateAnyBreakPoints() {
-	anyBreakPoints_ = !breakPoints_.empty() || tempBreakPoint_.valid;
+	anyBreakPoints_ = !breakPoints_.empty() || tempBreakPoint_.valid || !executionBoundaryAddresses_.empty();
 }
 
 size_t BreakpointManager::FindMemCheck(u32 start, u32 end) {
@@ -148,10 +148,19 @@ bool BreakpointManager::IsAddressBreakPoint(u32 addr, bool* enabled) {
 	return true;
 }
 
+void BreakpointManager::SetExecutionBoundaryAddresses(const std::vector<u32> &addresses) {
+	if (currentMIPS) {
+		for (u32 address : executionBoundaryAddresses_) currentMIPS->InvalidateICacheRangeDeferred(address - 4, 8);
+		for (u32 address : addresses) currentMIPS->InvalidateICacheRangeDeferred(address - 4, 8);
+	}
+	executionBoundaryAddresses_ = addresses;
+	UpdateAnyBreakPoints();
+}
+
 bool BreakpointManager::NeedsBreakCheckAt(u32 addr) {
 	if (!anyBreakPoints_)
 		return false;
-	if (tempBreakPoint_.valid && tempBreakPoint_.addr == addr)
+	if (std::find(executionBoundaryAddresses_.begin(), executionBoundaryAddresses_.end(), addr) != executionBoundaryAddresses_.end() || (tempBreakPoint_.valid && tempBreakPoint_.addr == addr))
 		return true;
 	size_t bp = FindBreakpoint(addr);
 	return bp != INVALID_BREAKPOINT && breakPoints_[bp].action != BREAK_ACTION_NONE;
@@ -162,6 +171,9 @@ bool BreakpointManager::RangeContainsBreakPoint(u32 addr, u32 size)
 	if (!anyBreakPoints_)
 		return false;
 	const u32 end = addr + size;
+	for (u32 address : executionBoundaryAddresses_) {
+		if (address >= addr && address < end) return true;
+	}
 	if (tempBreakPoint_.valid && tempBreakPoint_.addr >= addr && tempBreakPoint_.addr < end)
 		return true;
 	for (const auto &bp : breakPoints_)
@@ -355,6 +367,11 @@ void BreakpointManager::ChangeBreakPointLogFormat(u32 addr, const std::string &f
 BreakAction BreakpointManager::ExecBreakPoint(u32 addr) {
 	if (!anyBreakPoints_)
 		return BREAK_ACTION_NONE;
+
+	// Yield before counting/logging user hits; their actions run once when this
+	// same instruction resumes. Internal cuts never clear a pending user step.
+	if (!executionBoundaryAddresses_.empty() && Core_QueueExecutionBoundary(addr))
+		return BREAK_ACTION_YIELD;
 
 	BreakAction result = BREAK_ACTION_NONE;
 	BreakpointHit hit;

@@ -210,6 +210,10 @@ void GPU_GLES::DeviceRestore(Draw::DrawContext *draw) {
 }
 
 void GPU_GLES::BeginHostFrame(const DisplayLayoutConfig &config) {
+	if (auto *render = (GLRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER)) {
+		render->SetDiscardOverwrittenDraws(g_Config.bEnableTekken6Rollback &&
+			g_paramSFO.GetDiscID() == "ULUS10466" && !IsVREnabled() && !g_Config.bForceVR);
+	}
 	GPUCommonHW::BeginHostFrame(config);
 	drawEngine_.BeginFrame();
 
@@ -253,4 +257,8 @@ void GPU_GLES::GetStats(StringWriter &w) {
 		shaderManagerGL_->GetNumPrograms()
 	);
 	FormatGPUStatsCommon(w);
+	if (auto *render = (GLRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER)) {
+		w.F("Rollback overwritten draws: %llu in %llu clears\n",
+			(unsigned long long)render->GetOverwrittenDrawCount(), (unsigned long long)render->GetOverwritingClearCount());
+	}
 }

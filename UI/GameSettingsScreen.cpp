@@ -56,6 +56,7 @@
 #include "UI/SystemInfoScreen.h"
 #include "UI/TouchControlLayoutScreen.h"
 #include "UI/TouchControlVisibilityScreen.h"
+#include "UI/CaptureSettingsScreen.h"
 #include "UI/TiltAnalogSettingsScreen.h"
 #include "UI/MemStickScreen.h"
 #include "UI/Theme.h"
@@ -1024,6 +1025,20 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	PopupMultiChoice *relayModePopup = networkingSettings->Add(new PopupMultiChoice(&g_Config.iAdhocServerRelayMode, n->T("Try to use server-provided packet relay"), relayModes, 0, ARRAY_SIZE(relayModes), I18NCat::DIALOG, screenManager()));
 	relayModePopup->SetEnabled(!PSP_IsInited());
 	networkingSettings->Add(new SettingHint(n->T("PacketRelayHint", "Available on servers that provide 'aemu_postoffice' packet relay, like socom.cc. Disable this for LAN or VPN play. Can be more reliable, but sometimes slower."), relayModePopup));
+	CheckBox *rollback = networkingSettings->Add(new CheckBox(&g_Config.bEnableTekken6Rollback, n->T("Enable Tekken 6 rollback netcode (experimental)")));
+	rollback->SetEnabled(!PSP_IsInited());
+	networkingSettings->Add(new SettingHint(n->T("Both players need compatible rollback builds and this setting enabled before starting the game. Input delay is chosen automatically each round (1-4F) from the connection."), rollback));
+	static const char *rollbackProfiles[] = { "Standard", "Prioritize Response", "Prioritize Fluidity" };
+	PopupMultiChoice *rollbackProfile = networkingSettings->Add(new PopupMultiChoice(&g_Config.iRollbackProfile, n->T("Rollback Profile"), rollbackProfiles, 0, ARRAY_SIZE(rollbackProfiles), I18NCat::NETWORKING, screenManager()));
+	// Grayed out (and kept) while rollback is off; a change applies from the next round.
+	rollbackProfile->SetEnabledFunc([] { return g_Config.bEnableTekken6Rollback; });
+	networkingSettings->Add(new SettingHint(n->T("RollbackProfileHint", "Response: lowest input delay, more visible corrections. Standard: balanced. Fluidity: more delay, fewer corrections. Both players use the higher delay of the two."), rollbackProfile));
+	// v1.0.5: the statistics overlay sits with the other rollback options.
+	static const char *rollbackStatsPositions[] = { "Off", "Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Center", "Bottom Right" };
+	auto *rollbackStats = networkingSettings->Add(new PopupMultiChoice(&g_Config.iRollbackStatsPosition, n->T("Show rollback network statistics"), rollbackStatsPositions, 0, ARRAY_SIZE(rollbackStatsPositions), I18NCat::DIALOG, screenManager()));
+	networkingSettings->Add(new SettingHint(n->T("RollbackStatsHint", "Ping, applied input delay, and latest correction during an active rollback match."), rollbackStats));
+	// "Verify rollback corrections (slow)" is a diagnostics-only mode; it is no
+	// longer in the menu (ppsspp.ini Tekken6RollbackVerifyCorrections still works).
 
 	PopupTextInputChoice *nickname = networkingSettings->Add(new PopupTextInputChoice(GetRequesterToken(), &g_Config.sNickName, sy->T("Nickname"), "", 32, screenManager()));
 	if (g_Config.sNickName == "PPSSPP") {
@@ -1064,6 +1079,7 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	networkingSettings->Add(new SettingHint(n->T("UseOriginalPort Tip", "May not work for all devices or games, see wiki."), useOriPort));
 
 	useOriPort->SetEnabledPtr(&g_Config.bEnableUPnP);
+
 
 	networkingSettings->Add(new ItemHeader(n->T("Chat")));
 	networkingSettings->Add(new CheckBox(&g_Config.bEnableNetworkChat, n->T("Enable network chat")));
@@ -1424,7 +1440,17 @@ void GameSettingsScreen::CreateSystemSettings(UI::ViewGroup *systemSettings) {
 		systemSettings->Add(new CheckBox(&g_Config.bCacheFullIsoInRam, sy->T("Cache full ISO in RAM")))->SetEnabled(!PSP_IsInited());
 	}
 
-	CheckBox *checkForUpdate = systemSettings->Add(new CheckBox(&g_Config.bCheckForNewVersion, sy->T("VersionCheck", "Check for new versions of PPSSPP")));
+	// Presents each frame as soon as it is rendered and moves the frame-limiter
+	// wait before the next input sample (Core/FrameTiming.cpp). Offline and online.
+	systemSettings->Add(new CheckBox(&g_Config.bUltraLowLatency, sy->T("Ultra Low-Latency Mode")));
+
+	// "Check for Updates" itself is on the main menu, below Settings.
+	Choice *capture = systemSettings->Add(new Choice(sy->T("Video Capture & Instant Replay")));
+	capture->OnClick.Add([this](UI::EventParams &) {
+		screenManager()->push(new CaptureSettingsScreen(gamePath_));
+	});
+
+	CheckBox *checkForUpdate = systemSettings->Add(new CheckBox(&g_Config.bCheckForNewVersion, sy->T("Check for updates automatically")));
 	checkForUpdate->OnClick.Add([](UI::EventParams &e) {
 		// Reset the dismissed version so it will check again.
 		if (g_Config.bCheckForNewVersion) {

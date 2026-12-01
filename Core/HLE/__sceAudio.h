@@ -37,6 +37,10 @@ struct AudioDebugStats {
 void __AudioInit();
 void __AudioDoState(PointerWrap &p);
 void __AudioUpdate(bool resetRecording = false);
+// CPU-owner diagnostic; independent of serialized PSP channel/timer state.
+u64 __AudioRollbackSuppressedHostBlocks();
+// Rollback corrections whose audio seam was faded (see __sceAudio.cpp).
+u64 __AudioRollbackDeclicks();
 void __AudioShutdown();
 void __AudioSetOutputFrequency(int freq);
 void __AudioSetSRCFrequency(int freq);

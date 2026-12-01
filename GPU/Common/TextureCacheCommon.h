@@ -17,7 +17,10 @@
 
 #pragma once
 
+#include <array>
 #include <map>
+#include <set>
+#include <cstring>
 #include <vector>
 #include <memory>
 
@@ -364,6 +367,20 @@ public:
 
 	virtual void ForgetLastTexture() = 0;
 	virtual void Clear(bool delete_them);
+	// Owned rollback restores only: preserve simple host textures whose entire
+	// backing range is byte-identical across this restore. No GPU state is saved.
+	static bool RollbackRangeUnchanged(const u8 *current, const u8 *incoming, size_t bytes,
+		const u8 *texture, size_t textureBytes) {
+		const uintptr_t begin = (uintptr_t)current, address = (uintptr_t)texture;
+		if (!current || !incoming || !texture || !textureBytes || address < begin ||
+			address - begin > bytes || textureBytes > bytes - (address - begin)) return false;
+		return !memcmp(texture, incoming + (address - begin), textureBytes);
+	}
+	void BeginRollbackRestore();
+	void InspectRollbackRestoreMemory(const u8 *current, const u8 *incoming, size_t bytes);
+	bool ClearForRollbackRestore();
+	void CancelRollbackRestore();
+	std::array<u64, 4> RollbackRestoreStats() const { return rollbackRestoreStats_; }
 	virtual void NotifyConfigChanged();
 
 	// FramebufferManager keeps TextureCache updated about what regions of memory are being rendered to,
@@ -464,6 +481,23 @@ protected:
 	TexCache cache_;
 	// The secondary cache uses the texture hash and clut hash as the key.
 	TexCache secondCache_;
+	struct RollbackTextureSource {
+		const TexCacheEntry *entry = nullptr;
+		struct Level { u32 address = 0, bytes = 0; u16 dim = 0, bufw = 0; u64 hash = 0; };
+		std::array<Level, 8> levels{};
+		std::array<u8, 2048> palette{};
+		u32 paletteFormat = 0, textureMode = 0, paletteLoadBlocks = 0;
+		u8 count = 0, matched = 0, requestedMaxLevel = 0;
+		bool indexed = false, swizzled = false, checkBeforeBind = false;
+	};
+	bool DescribeRollbackTextureLevel(unsigned level, GETextureFormat format, RollbackTextureSource::Level *out) const;
+	void RememberRollbackTexture(const TexCacheEntry *entry);
+	bool CheckRollbackTextureBeforeBind(const TexCacheEntry *entry);
+	std::map<u64, RollbackTextureSource> rollbackTextureSources_;
+	bool rollbackRestoreActive_ = false;
+	std::set<u64> rollbackRestoreUnchanged_;
+	// Host-only: restores, retained entries, dropped entries, compared bytes.
+	std::array<u64, 4> rollbackRestoreStats_{};
 
 
 	AlignedVector<u32, 16> tmpTexBuf32_;

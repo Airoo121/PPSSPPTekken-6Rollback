@@ -514,6 +514,8 @@ const KeyMap_IntStrPair psp_button_names[] = {
 	{VIRTKEY_TEXTURE_DUMP, "Texture Dumping"},
 	{VIRTKEY_TEXTURE_REPLACE, "Texture Replacement"},
 	{VIRTKEY_SCREENSHOT, "Screenshot"},
+	{VIRTKEY_CAPTURE_REPLAY, "Save Instant Replay"},
+	{VIRTKEY_CAPTURE_RECORD, "Start/Stop Recording"},
 	{VIRTKEY_MUTE_TOGGLE, "Mute toggle"},
 
 #ifdef OPENXR

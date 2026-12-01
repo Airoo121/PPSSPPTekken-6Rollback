@@ -58,6 +58,7 @@
 #include "Core/HLE/sceNetInet.h"
 #include "Core/HLE/sceNetResolver.h"
 #include "Core/HLE/NetAdhocCommon.h"
+#include "Core/HLE/SocketManager.h"
 
 #include "Core/MIPS/MIPSCodeUtils.h" // for macros to implement __CreateHLELoop
 
@@ -707,7 +708,25 @@ void netValidateLoopMemory() {
 }
 
 // This feels like a dubious proposition, mostly...
-void __NetDoState(PointerWrap &p) {
+bool __NetCanRetainPdpTransport() {
+	std::lock_guard<std::recursive_mutex> guard(apctlEvtMtx);
+	if (!g_netInited || netInetInited || g_netApctlInited || __NetResolverHasHandles() || !apctlEvents.empty()) {
+		return false;
+	}
+	const auto *sockets = g_socketManager.Sockets();
+	for (int i = SocketManager::MIN_VALID_INET_SOCKET; i < SocketManager::VALID_INET_SOCKET_COUNT; ++i) {
+		if (sockets[i].state != SocketState::Unused) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void __NetDoState(PointerWrap &p, bool retainPdpTransport) {
+	if (retainPdpTransport && !__NetCanRetainPdpTransport()) {
+		p.SetError(p.ERROR_FAILURE);
+		return;
+	}
 	auto s = p.Section("sceNet", 1, 7);
 	if (!s)
 		return;
@@ -784,7 +803,9 @@ void __NetDoState(PointerWrap &p) {
 		g_netInited = cur_netInited;
 
 		// Discard created resolvers for now (since i'm not sure whether the information in the struct is sufficient or not, and we don't support multi-threading yet anyway)
-		__NetResolverShutdown();
+		if (!retainPdpTransport) {
+			__NetResolverShutdown();
+		}
 	}
 }
 

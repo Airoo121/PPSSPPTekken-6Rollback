@@ -1,0 +1,49 @@
+name: Build T6RollbackPSP iOS Test 1 (unsigned)
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: [build-request.txt]
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: kit
+      - name: Check Apple build tools
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+          python3 --version
+      - name: Prepare exact rollback source
+        run: python3 kit/ios_build.py prepare --kit kit --source source
+      - name: Compile and package unsigned ARM64 device app
+        shell: bash
+        run: |
+          set -o pipefail
+          bash kit/build_on_mac.sh "$GITHUB_WORKSPACE/source" "$GITHUB_WORKSPACE/build-ios" "$GITHUB_WORKSPACE/output" 2>&1 | tee ios-build.log
+      - name: Upload unsigned IPA and symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: T6RollbackPSP-iOS-Test-1-UNSIGNED
+          path: |
+            output/*.ipa
+            output/*symbols.zip
+            output/build-report.json
+            kit/source-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: iOS-Test-1-build-log
+          path: ios-build.log
+          if-no-files-found: ignore
+          retention-days: 14

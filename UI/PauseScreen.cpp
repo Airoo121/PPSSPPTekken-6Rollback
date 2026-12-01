@@ -43,6 +43,7 @@
 #include "Core/System.h"
 #include "Core/Core.h"
 #include "Core/Config.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "Core/RetroAchievements.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/HLE/sceDisplay.h"
@@ -390,6 +391,7 @@ void GamePauseScreen::update() {
 		lastDNSConfigLoaded_ = dnsConfig.loaded;
 	}
 
+	UpdateNetcodeStatus();
 	if (playButton_) {
 		const bool mustRunBehind = MustRunBehind();
 		playButton_->SetEnabled(!mustRunBehind);
@@ -509,8 +511,30 @@ UI::Margins GamePauseScreen::RootMargins() const {
 	}
 }
 
+void GamePauseScreen::UpdateNetcodeStatus() {
+	if (!netcodeStatus_) {
+		return;
+	}
+	auto nw = GetI18NCategory(I18NCat::NETWORKING);
+	switch (Tekken6Rollback::GetNetcodeStatus()) {
+	case Tekken6Rollback::NetcodeStatus::RollbackActive:
+		netcodeStatus_->SetLevelAndText(NoticeLevel::SUCCESS, nw->T("Netcode: Rollback active (1F)"));
+		break;
+	case Tekken6Rollback::NetcodeStatus::RoundTransition:
+		netcodeStatus_->SetLevelAndText(NoticeLevel::INFO, nw->T("Netcode: Rollback round transition"));
+		break;
+	case Tekken6Rollback::NetcodeStatus::Stopped:
+		netcodeStatus_->SetLevelAndText(NoticeLevel::ERROR, nw->T("Netcode: Rollback stopped"));
+		break;
+	case Tekken6Rollback::NetcodeStatus::DelayBased:
+		netcodeStatus_->SetLevelAndText(NoticeLevel::INFO, nw->T("Netcode: Delay-based"));
+		break;
+	}
+}
+
 void GamePauseScreen::CreateViews() {
 	using namespace UI;
+	netcodeStatus_ = nullptr;
 
 	bool portrait = GetDeviceOrientation() == DeviceOrientation::Portrait;
 
@@ -612,6 +636,10 @@ void GamePauseScreen::CreateViews() {
 			} else {
 				// Awkwardly re-using a string here
 				networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, ApplySafeSubstitutions("%1: %2 (%3)", nw->T("AdHoc server"), nw->T("Connected"), g_Config.sProAdhocServer), ""));
+			}
+			if (g_paramSFO.GetDiscID() == "ULUS10466") {
+				netcodeStatus_ = networkInfo->Add(new NoticeView(NoticeLevel::INFO, "", ""));
+				UpdateNetcodeStatus();
 			}
 		} else {
 			// Hm, other kind of network connection, maybe plain sockets.

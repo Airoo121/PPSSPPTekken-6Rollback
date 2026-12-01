@@ -527,10 +527,17 @@ void GPUCommonHW::DoState(PointerWrap &p) {
 	// TODO: Some of these things may not be necessary.
 	// None of these are necessary when saving.
 	if (p.mode == p.MODE_READ && !PSP_CoreParameter().frozen) {
-		textureCache_->Clear(true);
+		// True only for an owned Tekken rollback restore (see LoadPdpTimelineState).
+		const bool rollbackRestore = textureCache_->ClearForRollbackRestore();
+		if (!rollbackRestore) textureCache_->Clear(true);
 
 		gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
-		framebufferManager_->DestroyAllFBOs();
+		if (rollbackRestore) {
+			framebufferManager_->ForgetRenderTargetForRollbackRestore();
+			gstate_c.Dirty(DIRTY_FRAMEBUF);
+		} else {
+			framebufferManager_->DestroyAllFBOs();
+		}
 	}
 }
 

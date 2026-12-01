@@ -445,9 +445,11 @@ void IRBlockCache::RestoreSavedEmuHackOps(const std::vector<u32> &saved) {
 	}
 
 	for (int number = 0; number < (int)blocks_.size(); ++number) {
+		if (saved[number] == 0)
+			continue;
 		IRBlock &b = blocks_[number];
 		// Only if we restored it, write it back.
-		if (b.IsValid() && saved[number] != 0 && b.HasOriginalFirstOp()) {
+		if (b.IsValid() && b.HasOriginalFirstOp()) {
 			int cookie = compileToNative_ ? b.GetNativeOffset() : b.GetIRArenaOffset();
 			b.Finalize(cookie);
 		}

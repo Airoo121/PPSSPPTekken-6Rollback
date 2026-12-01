@@ -110,7 +110,8 @@ void Register_sceNetIfhandle();
 
 void __NetInit();
 void __NetShutdown();
-void __NetDoState(PointerWrap &p);
+void __NetDoState(PointerWrap &p, bool retainPdpTransport = false);
+bool __NetCanRetainPdpTransport();
 
 int NetApctl_GetState();
 

@@ -19,6 +19,7 @@
 
 #include <vector>
 #include <atomic>
+#include <functional>
 
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Common/Math/expression_parser.h"
@@ -27,6 +28,7 @@ enum BreakAction : u32 {
 	BREAK_ACTION_NONE = 0,
 	BREAK_ACTION_LOG = (1 << 0),
 	BREAK_ACTION_PAUSE = (1 << 1),
+	BREAK_ACTION_YIELD = (1 << 2),  // Internal CPU execution cut, no debugger pause.
 };
 
 static inline BreakAction &operator |= (BreakAction &lhs, const BreakAction &rhs) {
@@ -284,6 +286,10 @@ public:
 	bool EvaluateLogFormat(MIPSDebugInterface *cpu, const std::string &fmt, std::string &result);
 
 private:
+	friend u64 Core_SetExecutionBoundaries(const std::vector<u32> &addresses, std::function<void(u32)> callback);
+	friend bool Core_ClearExecutionBoundary(u64 token);
+	void SetExecutionBoundaryAddresses(const std::vector<u32> &addresses);
+	std::vector<u32> executionBoundaryAddresses_;
 	size_t FindBreakpoint(u32 addr);
 	// anyBreakPoints_ gates the interpreter's checked run loop and whether the JIT emits checks at
 	// all, so it has to account for the temporary breakpoint too - otherwise a step-over with no

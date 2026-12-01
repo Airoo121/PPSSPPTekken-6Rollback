@@ -1123,6 +1123,12 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 	case SystemRequestType::SHOW_FILE_IN_FOLDER:
 		PushCommand("show_folder", param1);
 		return true;
+	case SystemRequestType::INSTALL_UPDATE_PACKAGE:
+		PushCommand("install_update_apk", param1);
+		return true;
+	case SystemRequestType::PUBLISH_CAPTURE_VIDEO:
+		PushCommand("publish_capture_video", param1 + "|" + param2);
+		return true;
 	default:
 		return false;
 	}

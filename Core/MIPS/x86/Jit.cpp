@@ -65,7 +65,7 @@ u32 JitBreakpoint(uint32_t addr)
 		return 0;
 
 	BreakAction result = g_breakpoints.ExecBreakPoint(addr);
-	if ((result & BREAK_ACTION_PAUSE) == 0)
+	if ((result & (BREAK_ACTION_PAUSE | BREAK_ACTION_YIELD)) == 0)
 		return 0;
 
 	// There's probably a better place for this.
@@ -138,6 +138,32 @@ Jit::Jit(MIPSState *mipsState)
 Jit::~Jit() {
 }
 
+bool Jit::ResetForStateLoad(bool retainBlocks) {
+	stateLoadRetained_ = retainBlocks;
+	if (retainBlocks) {
+		retainedPrefix_ = js.startDefaultPrefix; retainedRounding_ = js.hasSetRounding;
+		stateLoadPending_ = false;
+		return true;
+	}
+	// Cold loads keep allocations while discarding compiled guest blocks.
+	// DoState and UpdateFCR31 restore the serialized compiler assumptions next.
+	js = JitState{};
+	blocks.Clear();
+	ClearUsedCodeSpace(0);
+	// Regenerate the dispatcher after the serialized compiler assumptions and
+	// FCR31 are loaded, before any guest block can be compiled or executed.
+	stateLoadPending_ = true;
+	return true;
+}
+
+void Jit::FinishStateLoad() {
+	if (stateLoadRetained_) {
+		const int retained = blocks.RestoreRollbackSources((js.startDefaultPrefix ? 1U : 0U) | (js.hasSetRounding ? 2U : 0U));
+		INFO_LOG(Log::JIT, "Rollback JIT instruction proof retained %d/%d blocks", retained, blocks.GetNumBlocks());
+		stateLoadRetained_ = false;
+	}
+}
+
 void Jit::DoState(PointerWrap &p) {
 	auto s = p.Section("Jit", 1, 2);
 	if (!s)
@@ -162,6 +188,21 @@ void Jit::DoState(PointerWrap &p) {
 }
 
 void Jit::UpdateFCR31() {
+	if (stateLoadRetained_) {
+		if (js.startDefaultPrefix != retainedPrefix_ || bool(js.hasSetRounding) != retainedRounding_ ||
+			(js.startDefaultPrefix && !mips_->HasDefaultPrefix())) {
+			const auto prefix = js.startDefaultPrefix; const auto rounding = js.hasSetRounding;
+			ResetForStateLoad(false); js.startDefaultPrefix = prefix; js.hasSetRounding = rounding;
+		} else js.lastSetRounding = js.hasSetRounding;
+	}
+	if (stateLoadPending_) {
+		// No guest blocks survived ResetForStateLoad. The new dispatcher already
+		// uses the restored rounding policy, so its first block needs no second
+		// full cache clear just to discover that same policy again.
+		js.lastSetRounding = js.hasSetRounding;
+		GenerateFixedCode(jo);
+		stateLoadPending_ = false;
+	}
 }
 
 void Jit::GetStateAndFlushAll(RegCacheState &state) {
@@ -316,7 +357,13 @@ void Jit::Compile(u32 em_address) {
 	int block_num = blocks.AllocateBlock(em_address);
 	JitBlock *b = blocks.GetBlock(block_num);
 	b->DoIntegrityCheck(em_address, block_num, "BeforeJit");
-	DoJit(em_address, b);
+	const u32 rollbackPolicy = (js.startDefaultPrefix ? 1U : 0U) | (js.hasSetRounding ? 2U : 0U);
+	std::vector<Memory::InstructionRead> rollbackSource;
+	{
+		Memory::InstructionReadScope evidence(g_Config.bEnableTekken6Rollback ? &rollbackSource : nullptr);
+		DoJit(em_address, b);
+	}
+	blocks.SetRollbackSource(block_num, std::move(rollbackSource), rollbackPolicy);
 	b->DoIntegrityCheck(em_address, block_num, "BeforeFinalize");
 	blocks.FinalizeBlock(block_num, jo.enableBlocklink);
 	b->DoIntegrityCheck(em_address, block_num, "AfterFinalize");

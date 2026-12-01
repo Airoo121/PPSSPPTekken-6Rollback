@@ -267,7 +267,7 @@ void MIPSState::Reset() {
 	Init();
 }
 
-void MIPSState::Init() {
+void MIPSState::ResetRegisters() {
 	memset(r, 0, sizeof(r));
 	memset(f, 0, sizeof(f));
 	memset(v, 0, sizeof(v));
@@ -301,6 +301,10 @@ void MIPSState::Init() {
 	downcount = 0;
 
 	memset(vcmpResult, 0, sizeof(vcmpResult));
+}
+
+void MIPSState::Init() {
+	ResetRegisters();
 
 	if (PSP_CoreParameter().cpuCore == CPUCore::JIT || PSP_CoreParameter().cpuCore == CPUCore::JIT_IR) {
 		MIPSComp::jit = MIPSComp::CreateNativeJit(this, PSP_CoreParameter().cpuCore == CPUCore::JIT_IR);
@@ -356,14 +360,28 @@ void MIPSState::UpdateCore(CPUCore desired) {
 	MIPSComp::jit = newjit;
 }
 
-void MIPSState::DoState(PointerWrap &p) {
+void MIPSState::DoState(PointerWrap &p, bool reuseJitAllocation, bool retainJitCode) {
 	auto s = p.Section("MIPSState", 1, 4);
 	if (!s)
 		return;
 
-	// Reset the jit if we're loading.
-	if (p.mode == p.MODE_READ)
-		Reset();
+	if (p.mode == p.MODE_READ) {
+		// Only an internal, quiescent rollback load can reuse the compiler's
+		// allocations. Optional code retention requires instruction proof after the
+		// complete load. Ordinary savestates retain the full reset path.
+		bool reused = false;
+		if (reuseJitAllocation && currentMIPS == this &&
+			PSP_CoreParameter().cpuCore == CPUCore::JIT && MIPSComp::jit) {
+			ResetRegisters();
+			reused = MIPSComp::jit->ResetForStateLoad(retainJitCode && !invalidateAll_ && pendingInvalidates_.empty());
+		}
+		if (reused) {
+			pendingInvalidates_.clear();
+			invalidateAll_ = false;
+		} else {
+			Reset();
+		}
+	}
 	// Assume we're not saving state during a CPU core reset, so no lock.
 	if (MIPSComp::jit)
 		MIPSComp::jit->DoState(p);

@@ -82,6 +82,8 @@ enum VirtKey : u32 {
 	VIRTKEY_PAUSE_NO_MENU = 0x40000034,
 	VIRTKEY_TOGGLE_TILT = 0x40000035,
 	VIRTKEY_AXIS_SWAP_HOLD = 0x40000036,
+	VIRTKEY_CAPTURE_REPLAY = 0x40000037,  // Save Instant Replay
+	VIRTKEY_CAPTURE_RECORD = 0x40000038,  // Start/Stop Recording
 	VIRTKEY_LAST,
 	VIRTKEY_COUNT = VIRTKEY_LAST - VIRTKEY_FIRST
 };
@@ -208,6 +210,8 @@ namespace KeyMap {
 	void DeleteNthMapping(int key, int number);
 
 	void SetDefaultKeyMap(DefaultMaps dmap, bool replace);
+	// Adds the default capture shortcuts (Alt+F10 / Alt+F9).
+	void SetDefaultCaptureKeys(bool replace);
 
 	void RestoreDefault();
 

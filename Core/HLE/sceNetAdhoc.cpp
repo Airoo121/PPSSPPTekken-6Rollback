@@ -20,11 +20,23 @@
 // All credit goes to him!
 
 
+#include <algorithm>
+#include <cmath>
+#include <deque>
 #include <mutex>
+#include <atomic>
+#include <array>
+#include <limits>
 #include <string>
+#include <tuple>
+#include <random>
+#include <vector>
+#include <ctime>
+#include <thread>
 
 #include "Common/Net/SocketCompat.h"
 #include "Common/Data/Format/JSONReader.h"
+#include "Common/Data/Format/JSONWriter.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/File/FileUtil.h"
 #include "Common/Serialize/Serializer.h"
@@ -42,6 +54,15 @@
 #include "Core/Config.h"
 #include "Core/CoreTiming.h"
 #include "Core/Core.h"
+#include "Core/Tekken6RollbackSession.h"
+#include "Core/Tekken6Chat.h"
+#include "Core/RollbackBuildInfo.h"
+#include "Core/ELF/ParamSFO.h"
+#include "Core/GGPORollback.h"
+#include "Core/CoreParameter.h"
+#include "Core/RollbackEffectJournal.h"
+#include "Core/RollbackWriteTracker.h"
+#include "Core/System.h"
 #include "Core/Reporting.h"
 #include "Core/MemMapHelpers.h"
 
@@ -54,12 +75,14 @@
 #include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/sceKernelInterrupt.h"
 #include "Core/HLE/sceNetAdhoc.h"
+#include "Core/HLE/sceNetAdhocMatching.h"
 #include "Core/HLE/sceNet.h"
 #include "Core/HLE/proAdhocServer.h"
 #include "Core/HLE/KernelWaitHelpers.h"
 #include "Core/HLE/NetAdhocCommon.h"
 
 #include "ext/aemu_postoffice/client/postoffice_client.h"
+#include "ext/aemu_postoffice/client/postoffice_mem.h"
 
 #ifdef _WIN32
 #undef errno
@@ -91,9 +114,1459 @@ std::map<int, AdhocctlRequest> adhocctlRequests;
 std::map<u64, AdhocSocketRequest> adhocSocketRequests;
 std::map<u64, AdhocSendTargets> sendTargetPeers;
 bool serverHasRelay = false;
+static std::atomic<u64> pdpCheckpointEpoch{1};
+static std::atomic<const char *> pdpInvalidationReason{"initial"};
+static std::atomic<u64> pdpRetirementContext{0};
+static std::atomic<u32> pdpRetirementRoundSocket{0};
+static Tekken6Rollback::OnlineInbox tekkenInputInbox;
+static Tekken6Rollback::PrivateReceiveFraming<MAX_SOCKET> tekkenPrivateReceipts;
+struct TekkenRoundWire {
+	u64 transportEpoch = 0, token = 0;
+	Tekken6Rollback::RoundInputDatagram::Session session{};
+	Tekken6Rollback::OnlineInbox::MAC peer{};
+	u32 epoch = 0;
+	int socket = 0;
+	bool receiveEnabled = false;
+	u64 sent = 0, received = 0, discarded = 0;
+	TekkenRoundWireIngressDiagnostics ingress;
+	bool Live() const { return transportEpoch && transportEpoch == pdpCheckpointEpoch.load(); }
+};
+static TekkenRoundWire tekkenRoundWire;  // CPU-thread owner, never serialized.
+static TekkenRoundWireIngressDiagnostics *RoundWireIngressForSocket(int socket) {
+	return tekkenRoundWire.Live() && tekkenRoundWire.socket == socket ? &tekkenRoundWire.ingress : nullptr;
+}
+static void StopTekkenRollbackControl(uint64_t token = 0);
+static void StopOwnedRelaySender(uint64_t token);
+
+uint64_t __NetAdhocStartTekkenInputInbox(std::string_view discID, int socket, const Tekken6Rollback::OnlineInbox::MAC &peer, u16 port, u8 tag,
+	const Tekken6Rollback::OnlineInbox::PrivateSession &privateSession, u32 matchEpoch) {
+	if (!g_Config.bEnableWlan || !netAdhocInited || socket < 1 || socket > MAX_SOCKET ||
+		!adhocSockets[socket - 1] || adhocSockets[socket - 1]->type != SOCK_PDP) {
+		return 0;
+	}
+	std::lock_guard<std::recursive_mutex> controlLock(adhocEvtMtx);
+	if (isAdhocctlBusy || !adhocctlEvents.empty() || !adhocctlRequests.empty() || IsAdhocctlInCallback() > 0 ||
+		(netAdhocctlInited && !__NetAdhocConnected())) {
+		return 0;
+	}
+	Tekken6Rollback::OnlineInbox::Route route{pdpCheckpointEpoch.load(), socket, peer, port, tag, privateSession, matchEpoch};
+	if (!matchEpoch && serverHasRelay && g_Config.bEnableTekken6Rollback) {
+		SceNetEtherAddr local; getLocalMac(&local);
+		SceNetEtherAddr fixedPeer; memcpy(&fixedPeer, peer.data(), sizeof(fixedPeer)); fixGameMac(&fixedPeer);
+		GGPORollback::RelayControlChannel::MAC localMAC, peerMAC;
+		memcpy(localMAC.data(), &local, sizeof(local)); memcpy(peerMAC.data(), &fixedPeer, sizeof(fixedPeer));
+		route.controlRoom = GGPORollback::NativeRelayControlRoom(localMAC, peerMAC);
+		route.controlEpoch = (u32)tag + 1;
+	}
+	if (tekkenRoundWire.Live() && route.socket == tekkenRoundWire.socket && route.peer == tekkenRoundWire.peer) {
+		route.controlRoom = tekkenRoundWire.session; route.controlEpoch = tekkenRoundWire.epoch;
+	}
+	return tekkenInputInbox.Start(discID, route);
+}
+
+bool __NetAdhocTekkenControlScope(uint64_t token, Tekken6Rollback::OnlineInbox::PrivateSession *room, u32 *epoch) {
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (!room || !epoch || !tekkenInputInbox.RouteForSend(token, pdpCheckpointEpoch.load(), &route) || !route.ControlEpoch()) return false;
+	*room = route.ControlRoom(); *epoch = route.ControlEpoch(); return true;
+}
+bool __NetAdhocStopTekkenInputInbox(uint64_t token) {
+	const bool stopped = tekkenInputInbox.Stop(token);
+	if (stopped) { StopTekkenRollbackControl(token); StopOwnedRelaySender(token); }
+	return stopped;
+}
+
+bool __NetAdhocPopTekkenInput(uint64_t token, Tekken6Rollback::OnlineInbox::Packet *out) {
+	return tekkenInputInbox.Pop(token, pdpCheckpointEpoch.load(), out);
+}
+
+Tekken6Rollback::OnlineInbox::State __NetAdhocTekkenInputInboxStatus() {
+	return tekkenInputInbox.Status(pdpCheckpointEpoch.load());
+}
+
+bool __NetAdhocTekkenInputFailure(uint64_t token, Tekken6Rollback::OnlineInbox::FailureSample *out) {
+	return tekkenInputInbox.CopyFailure(token, out);
+}
+
+bool __NetAdhocResolveTekkenPrivateReceive(int socket, const Tekken6Rollback::OnlineInbox::MAC &peer, u16 port,
+	const uint8_t *inner, size_t size, Tekken6Rollback::OnlineInbox::PrivateSession *session, u32 *matchEpoch) {
+	return g_Config.bEnableTekken6Rollback && tekkenPrivateReceipts.Resolve(pdpCheckpointEpoch.load(), socket, peer, port,
+		inner, size, session, matchEpoch);
+}
+
+// v0.8 Tekken 6 room chat (defined with the in-band controls below).
+static std::atomic<bool> tekkenRoomChatGame{false};
+static void NoteTekkenRoomChatReceive(int socket, const void *source);
+static void PumpTekkenRoomChat();
+static void ResetTekkenRoomChat();
+static void QueueTekkenRoomChat(const Tekken6Rollback::OnlineInbox::MAC &peer, const u8 *bytes, int length);
+static void NoteTekkenRoomChatSend(const SceNetEtherAddr *to, u16 port);
+static void ObserveNativeTekkenInput(uint64_t token, int socket, const void *source, const void *port, const void *buffer, int size) {
+	NoteTekkenRoomChatReceive(socket, source);
+	const bool active = tekkenInputInbox.MightBeActive();
+	if (!active && !g_Config.bEnableTekken6Rollback) return;
+	Tekken6Rollback::OnlineInbox::MAC peer{};
+	memcpy(peer.data(), source, peer.size());
+	const u16 peerPort = *static_cast<const u16_le *>(port);
+	const auto *bytes = static_cast<const uint8_t *>(buffer);
+	const u64 epoch = pdpCheckpointEpoch.load();
+	if (g_Config.bEnableTekken6Rollback) tekkenPrivateReceipts.Observe(epoch, socket, peer, peerPort, bytes, size);
+	if (active) tekkenInputInbox.Observe(token, epoch, socket, peer, peerPort, bytes, size, (uint64_t)(time_now_d() * 1000000.0));
+}
+
+const char *__NetAdhocPdpInvalidationReason() { return pdpInvalidationReason.load(); }
+std::array<u32, 4> __NetAdhocPdpRetirementContext() {
+	const u64 context = pdpRetirementContext.load();
+	return {(u32)(context & 0xFFFF), (u32)((context >> 16) & 0xFFFF), (u32)(context >> 32), pdpRetirementRoundSocket.load()};
+}
+
+void __NetAdhocInvalidatePdpCheckpoints(const char *reason) {
+	const char *label = reason ? reason : "unspecified";
+	pdpInvalidationReason.store(label);
+	WARN_LOG(Log::sceNet, "PDP transport checkpoint invalidated by %s", label);
+	u64 epoch = pdpCheckpointEpoch.load();
+	while (epoch != 0 && !pdpCheckpointEpoch.compare_exchange_weak(epoch,
+		epoch == (std::numeric_limits<u64>::max)() ? 0 : epoch + 1)) {
+	}
+}
+
+static bool PdpCheckpointError(std::string *error, const char *message) {
+	if (error) {
+		*error = message;
+	}
+	return false;
+}
+
+static bool PdpGuestAddress(const void *pointer, u32 bytes, u32 *address) {
+	if (!pointer || !Memory::IsActive()) {
+		return false;
+	}
+	const uintptr_t host = reinterpret_cast<uintptr_t>(pointer);
+	const uintptr_t base = reinterpret_cast<uintptr_t>(Memory::base);
+	if (host < base || host - base > (std::numeric_limits<u32>::max)()) {
+		return false;
+	}
+	const u32 candidate = (u32)(host - base);
+	if (!Memory::IsValidRange(candidate, std::max(1U, bytes)) || Memory::GetPointerUnchecked(candidate) != pointer) {
+		return false;
+	}
+	*address = candidate;
+	return true;
+}
+
+bool __NetAdhocFreezePdpRequest(const AdhocSocketRequest &request, u32 bufferBytes, u64 nowUs, AdhocPdpRequestCheckpoint *out, std::string *error) {
+	if (!out || request.id < 1 || request.id > MAX_SOCKET ||
+		(request.type != PDP_SEND && request.type != PDP_RECV) || nowUs < request.startTime) {
+		return PdpCheckpointError(error, "Unsupported PDP request or invalid capture time");
+	}
+	AdhocPdpRequestCheckpoint state;
+	state.type = request.type;
+	state.id = request.id;
+	state.bufferBytes = bufferBytes;
+	state.timeout = request.timeout;
+	state.elapsedUs = nowUs - request.startTime;
+	if (!PdpGuestAddress(request.buffer, bufferBytes, &state.buffer)) {
+		return PdpCheckpointError(error, "PDP buffer is not a valid guest memory range");
+	}
+	if (request.type == PDP_RECV) {
+		if (!PdpGuestAddress(request.length, sizeof(s32_le), &state.length) ||
+			!PdpGuestAddress(request.remoteMAC, sizeof(SceNetEtherAddr), &state.remoteMAC) ||
+			!PdpGuestAddress(request.remotePort, sizeof(u16_le), &state.remotePort) ||
+			*request.length < 0 || (u32)*request.length != bufferBytes) {
+			return PdpCheckpointError(error, "PDP receive outputs or buffer capacity are invalid");
+		}
+	} else if (request.length || request.remoteMAC || request.remotePort) {
+		return PdpCheckpointError(error, "PDP send has unsupported output pointers");
+	}
+	*out = state;
+	return true;
+}
+
+bool __NetAdhocThawPdpRequest(const AdhocPdpRequestCheckpoint &state, u64 nowUs, AdhocSocketRequest *out, std::string *error) {
+	if (!out || !Memory::IsActive() || state.id < 1 || state.id > MAX_SOCKET ||
+		(state.type != PDP_SEND && state.type != PDP_RECV) || nowUs < state.elapsedUs ||
+		!Memory::IsValidRange(state.buffer, std::max(1U, state.bufferBytes))) {
+		return PdpCheckpointError(error, "Invalid PDP request checkpoint or restore time");
+	}
+	AdhocSocketRequest request{};
+	request.type = state.type;
+	request.id = state.id;
+	request.buffer = Memory::GetPointerWriteUnchecked(state.buffer);
+	request.timeout = state.timeout;
+	request.startTime = nowUs - state.elapsedUs;
+	if (state.type == PDP_RECV) {
+		if (!Memory::IsValidRange(state.length, sizeof(s32_le)) ||
+			!Memory::IsValidRange(state.remoteMAC, sizeof(SceNetEtherAddr)) ||
+			!Memory::IsValidRange(state.remotePort, sizeof(u16_le))) {
+			return PdpCheckpointError(error, "PDP output addresses are not valid guest ranges");
+		}
+		request.length = reinterpret_cast<s32_le *>(Memory::GetPointerWriteUnchecked(state.length));
+		request.remoteMAC = reinterpret_cast<SceNetEtherAddr *>(Memory::GetPointerWriteUnchecked(state.remoteMAC));
+		request.remotePort = reinterpret_cast<u16_le *>(Memory::GetPointerWriteUnchecked(state.remotePort));
+		if (*request.length < 0 || (u32)*request.length != state.bufferBytes) {
+			return PdpCheckpointError(error, "PDP capacity does not match restored guest memory");
+		}
+	} else if (state.length || state.remoteMAC || state.remotePort) {
+		return PdpCheckpointError(error, "PDP send checkpoint has output addresses");
+	}
+	*out = request;
+	return true;
+}
+
+// A verified Tekken receive route can explicitly pin its reciprocal native
+// transmitting socket before recording begins. Only this logical PDP endpoint
+// may reconnect; the authoritative receiver remains physically pinned.
+struct OwnedRelaySenderPin {
+	u64 token = 0;
+	Tekken6Rollback::OnlineInbox::Route route;
+	uintptr_t senderIdentity = 0, receiverIdentity = 0, receiverHandle = 0;
+	int sender = 0, senderHostID = -1, receiverHostID = -1, receiverSocketID = -1;
+	SceNetEtherAddr receiverMAC{};
+	u16 receiverPort = 0;
+	SceNetEtherAddr localMAC{};
+	u16 localPort = 0, wirePort = 0;
+	int offset = 0, controlSocket = -1;
+	SceNetAdhocctlGroupName group{};
+	aemu_post_office_sock_addr endpoint{};
+};
+static std::shared_ptr<const OwnedRelaySenderPin> ownedRelaySender;
+static void *ownedSenderHandle = nullptr;
+static int ownedSenderHostID = -1;
+static u64 ownedSenderRetirements = 0, ownedSenderRecoveries = 0;
+// v1.0.5: sends from the owned socket to other lobby players (not the opponent).
+static std::atomic<u64> ownedSenderOtherPlayerSends{0};
+u64 __NetAdhocOwnedSenderOtherPlayerSends() { return ownedSenderOtherPlayerSends.load(); }
+static std::atomic<u64> ignoredOtherPeerChanges{0};
+// Round wire opponent, published for the friend-finder thread (0 = none).
+static std::atomic<u64> roundWirePeerMac{0}, roundWirePeerEpoch{0};
+static u64 PackMac(const uint8_t *mac) {
+	u64 packed = 0;
+	for (int i = 0; i < 6; ++i) packed |= (u64)mac[i] << (8 * i);
+	return packed | (1ULL << 63);
+}
+u64 __NetAdhocIgnoredOtherPeerChanges() { return ignoredOtherPeerChanges.load(); }
+bool __NetAdhocPeerChangeAffectsRollback(const SceNetEtherAddr *mac, bool endpointChanged) {
+	if (!mac) return true;
+	// Runs on the friend-finder thread: only the locked inbox and the atomics
+	// published by the CPU thread are read here. The bound opponent is the live
+	// input inbox route, else the round wire that carries the round handover.
+	// Neither bound: keep the old behavior.
+	bool bound = false, opponent = false;
+	const u64 epoch = pdpCheckpointEpoch.load();
+	const auto inbox = tekkenInputInbox.Status(epoch);
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (inbox.active && tekkenInputInbox.RouteForSend(inbox.token, epoch, &route)) {
+		bound = true;
+		opponent = !memcmp(mac, route.peer.data(), route.peer.size());
+	}
+	const u64 wireEpoch = roundWirePeerEpoch.load();
+	if (wireEpoch && wireEpoch == epoch) {
+		bound = true;
+		opponent = opponent || PackMac(mac->data) == roundWirePeerMac.load();
+	}
+	if (!bound) return true;
+	// A relay routes every datagram by MAC through the relay server; a peer's
+	// lobby IP/port entry is never used for it. 2026-11-12 14:37: the lobby
+	// server dropped and re-announced both players (deleteFriendByIP/addFriend
+	// for the opponent) mid-round and the match stopped although the relay
+	// route was unchanged. An opponent who really leaves stops sending inputs,
+	// and the opponent-gone watchdog hands the match back to the game. A real
+	// endpoint change of the opponent still retires the binding.
+	if (opponent && (endpointChanged || !serverHasRelay)) return true;
+	ignoredOtherPeerChanges.fetch_add(1, std::memory_order_relaxed);
+	return false;
+}
+static bool OwnedRelaySenderValid(const std::shared_ptr<const OwnedRelaySenderPin> &pin, int idx);
+static uint16_t offset_port_simple(uint16_t port);
+static void PrepareOwnedRelaySender();
+struct NativeSenderWitness {
+	u64 epoch = 0;
+	uintptr_t socket = 0;
+	int hostFD = -1;
+	SceNetEtherAddr peer{};
+	u16 destination = 0;
+};
+static std::array<NativeSenderWitness, MAX_SOCKET> nativeSenderWitness;
+static void StopOwnedRelaySender(uint64_t token) {
+	if (!token) nativeSenderWitness.fill({});
+	if (ownedRelaySender && (!token || token == ownedRelaySender->token)) {
+		ownedRelaySender.reset(); ownedSenderHandle = nullptr; ownedSenderHostID = -1;
+	}
+}
+std::array<u64, 5> __NetAdhocOwnedRelaySenderStats() {
+	return {ownedRelaySender ? ownedRelaySender->token : 0, ownedRelaySender ? (u64)ownedRelaySender->sender : 0,
+		ownedRelaySender ? (u64)ownedRelaySender->route.socket : 0, ownedSenderRetirements, ownedSenderRecoveries};
+}
+
+class AdhocPdpCheckpoint {
+public:
+	struct SocketState {
+		uintptr_t identity = 0;
+		int hostID = -1;
+		uintptr_t relayIdentity = 0;
+		int relayHostID = -1;
+		SceNetEtherAddr localMAC{};
+		u16 port = 0;
+		s32 flags = 0;
+		s32 alerted = 0;
+		s32 nonblocking = 0;
+		u32 buffered = 0;
+		u32 sendTimeout = 0;
+		u32 recvTimeout = 0;
+		std::shared_ptr<const OwnedRelaySenderPin> relaySender;
+	};
+	u64 epoch = 0;
+	u64 ticks = 0;
+	int controlState = 0;
+	int controlMode = ADHOCCTL_MODE_NONE;
+	bool controlInited = false;
+	bool controlWorker = false;
+	int controlSocket = (int)INVALID_SOCKET;
+	SceUID controlThread = 0;
+	SceNetEtherAddr bssid{};
+	std::map<int, AdhocctlHandler> controlHandlers;
+	bool relay = false;
+	SceNetAdhocctlGroupName group{};
+	int offset = 0;
+	std::array<SocketState, MAX_SOCKET> sockets{};
+	std::map<u64, AdhocPdpRequestCheckpoint> requests;
+	std::map<u64, AdhocSendTargets> targets;
+};
+
+// Read the pinned relay client's lifetime flags without peeking/draining its TCP
+// socket. All PDP operations and this checkpoint API must run on the CPU thread.
+static bool PdpRelayTransportID(const AdhocSocket *socket, int *hostID) {
+	for (int i = 0; i < NUM_PDP_SESSIONS; ++i) {
+		const auto &session = pdp_sessions[i];
+		if (socket->postofficeHandle == &session) {
+			if (session.sock < 0 || session.dead || session.abort || session.sending || session.recving) {
+				return false;
+			}
+			// A revived relay session keeps its identity even where its native
+			// socket handle had to change (Windows).
+			*hostID = session.identity;
+			return true;
+		}
+	}
+	return false;
+}
+
+static const pdp_session *RelaySessionInfo(const AdhocSocket *socket) {
+	for (int i = 0; i < NUM_PDP_SESSIONS; ++i)
+		if (socket->postofficeHandle == &pdp_sessions[i]) return &pdp_sessions[i];
+	return nullptr;
+}
+static bool RelayEndpoint(int fd, aemu_post_office_sock_addr *out) {
+	sockaddr_in address{}; socklen_t size = sizeof(address);
+	if (getpeername(fd, reinterpret_cast<sockaddr *>(&address), &size) || address.sin_family != AF_INET) return false;
+	*out = {address.sin_addr.s_addr, address.sin_port}; return true;
+}
+static bool SameRoute(const Tekken6Rollback::OnlineInbox::Route &a, const Tekken6Rollback::OnlineInbox::Route &b) {
+	return a.epoch == b.epoch && a.socket == b.socket && a.peer == b.peer && a.port == b.port && a.tag == b.tag &&
+		a.privateSession == b.privateSession && a.matchEpoch == b.matchEpoch && a.controlRoom == b.controlRoom && a.controlEpoch == b.controlEpoch;
+}
+static bool OwnsRelaySender(uint64_t token, int receiver) {
+	// The unit fixture constructs stopped HLE state without booting a PSP. A
+	// running headless game needs the same verified NativeSession as the UI.
+	const bool fixture = PSP_CoreParameter().headLess && Core_IsStepping() && PSP_GetBootState() != BootState::Complete;
+	return Tekken6Rollback::OwnsNativePdpSender(token, receiver) || fixture;
+}
+static bool OwnedRelaySenderValid(const std::shared_ptr<const OwnedRelaySenderPin> &pin, int idx) {
+	if (!pin || pin != ownedRelaySender || idx + 1 != pin->sender || !serverHasRelay || !g_Config.bEnableTekken6Rollback ||
+		!g_Config.bEnableWlan || !OwnsRelaySender(pin->token, pin->route.socket) ||
+		idx < 0 || idx >= MAX_SOCKET || pin->route.socket < 1 || pin->route.socket > MAX_SOCKET ||
+		portOffset != pin->offset || metasocket.load() != pin->controlSocket || memcmp(&parameter.group_name, &pin->group, sizeof(pin->group))) return false;
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (!tekkenInputInbox.RouteForSend(pin->token, pdpCheckpointEpoch.load(), &route) || !SameRoute(route, pin->route)) return false;
+	const auto *sender = adhocSockets[idx], *receiver = adhocSockets[route.socket - 1];
+	int receiverFD = -1;
+	if (!sender || !receiver || sender->type != SOCK_PDP || receiver->type != SOCK_PDP ||
+		(uintptr_t)sender != pin->senderIdentity || sender->data.pdp.id != pin->senderHostID ||
+		sender->data.pdp.lport != pin->localPort || memcmp(&sender->data.pdp.laddr, &pin->localMAC, sizeof(pin->localMAC)) ||
+		(uintptr_t)receiver != pin->receiverIdentity || (uintptr_t)receiver->postofficeHandle != pin->receiverHandle ||
+		receiver->data.pdp.id != pin->receiverSocketID || receiver->data.pdp.lport != pin->receiverPort ||
+		memcmp(&receiver->data.pdp.laddr, &pin->receiverMAC, sizeof(pin->receiverMAC)) ||
+		!PdpRelayTransportID(receiver, &receiverFD) || receiverFD != pin->receiverHostID || sender->postofficeHandle != ownedSenderHandle) return false;
+	if (!sender->postofficeHandle) return ownedSenderHostID == -1;
+	const auto *session = RelaySessionInfo(sender);
+	if (!session || session->identity != ownedSenderHostID || session->sending || session->recving ||
+		memcmp(session->pdp_mac, &pin->localMAC, sizeof(pin->localMAC)) || (u16)session->pdp_port != pin->wirePort) return false;
+	// A known retired sender can have no usable fd. No checkpoint reads or
+	// drains the host queue; only a successful owned replacement changes it.
+	if (session->dead || session->abort) return true;
+	aemu_post_office_sock_addr endpoint;
+	return RelayEndpoint(session->sock, &endpoint) && endpoint.addr == pin->endpoint.addr && endpoint.port == pin->endpoint.port;
+}
+
+static bool PdpKernelWaitMatches(u64 key) {
+	u32 error = 0;
+	const auto *thread = kernelObjects.Get<PSPThread>((SceUID)(key >> 32), error);
+	return thread && error == 0 && thread->isWaitingFor(WAITTYPE_NET, (SceUID)key);
+}
+
+template <typename Request>
+static bool PdpKernelWaitSetMatches(const std::map<u64, Request> &requests) {
+	bool matches = true;
+	kernelObjects.Iterate<PSPThread>([&](SceUID id, const PSPThread *thread) {
+		if (thread->isWaitingFor(WAITTYPE_NET, thread->nt.waitID)) {
+			const u64 key = ((u64)id << 32) | (u32)thread->nt.waitID;
+			matches = requests.find(key) != requests.end();
+		}
+		return matches;
+	});
+	return matches;
+}
+
+bool __NetAdhocPdpRequestsQuiescent() {
+	return (PSP_CoreParameter().headLess || Tekken6Rollback::OwnsExperimentalCut()) && (Core_IsStepping() || Core_IsExecutionBoundary()) &&
+		AdhocControlLease::HeldOnCurrentThread() && adhocSocketRequests.empty() && sendTargetPeers.empty() &&
+		PdpKernelWaitSetMatches(adhocSocketRequests);
+}
+
+AdhocControlCheckpointStatus __NetAdhocControlCheckpointStatus() {
+	AdhocControlLease lease;
+	if (!lease.Held()) return {};
+	std::lock_guard<std::recursive_mutex> guard(adhocEvtMtx);
+	return {true, netAdhocctlInited, friendFinderRunning.load(), __NetAdhocConnected(), netAdhocMatchingInited,
+		adhocctlRequests.size(), adhocctlEvents.size(), adhocctlCurrentMode, IsAdhocctlInCallback(),
+		isAdhocctlBusy, isAdhocctlNeedLogin, g_adhocServerConnected, metasocket != (int)INVALID_SOCKET, serverHasRelay};
+}
+
+static bool PdpControlQuiescent(std::string *error = nullptr) {
+	if (!netAdhocctlInited) return !friendFinderRunning.load() || PdpCheckpointError(error, "controller stopped with discovery worker running");
+	if (!AdhocControlLease::HeldOnCurrentThread()) return PdpCheckpointError(error, "controller lease is not held");
+	if (!AdhocControlLease::RetainedServerHeartbeatHealthy()) return PdpCheckpointError(error, "retained server heartbeat failed");
+	std::lock_guard<std::recursive_mutex> guard(adhocEvtMtx);
+	if (!friendFinderRunning.load()) return PdpCheckpointError(error, "discovery worker stopped");
+	if (!g_adhocServerConnected || metasocket == (int)INVALID_SOCKET) return PdpCheckpointError(error, "control server disconnected");
+	if (adhocctlState != ADHOCCTL_STATE_CONNECTED || adhocctlCurrentMode != ADHOCCTL_MODE_NORMAL) return PdpCheckpointError(error, "controller left connected normal mode");
+	if (isAdhocctlBusy || isAdhocctlNeedLogin) return PdpCheckpointError(error, "controller busy or login pending");
+	if (!adhocctlRequests.empty() || !adhocctlEvents.empty() || IsAdhocctlInCallback() != 0) return PdpCheckpointError(error, "controller requests, events or callback pending");
+	return true;
+}
+
+bool __NetAdhocCapturePdpCheckpoint(AdhocPdpCheckpointPtr *out, std::string *error) {
+	if (!out || !Memory::IsActive() || !currentMIPS || !netAdhocInited) {
+		return PdpCheckpointError(error, "PDP or guest state is not initialized");
+	}
+	if (!PdpControlQuiescent()) {
+		return PdpCheckpointError(error, "Ad Hoc controller is not quiescent in a connected normal group");
+	}
+	if (netAdhocMatchingInited) {
+		return PdpCheckpointError(error, "Ad Hoc matching lifetimes are unsupported");
+	}
+	if (adhocSocketRequests.size() > 256 || sendTargetPeers.size() > 256) {
+		return PdpCheckpointError(error, "PDP request or send-target bound exceeded");
+	}
+	auto state = std::make_shared<AdhocPdpCheckpoint>();
+	state->epoch = pdpCheckpointEpoch.load();
+	if (state->epoch == 0) {
+		return PdpCheckpointError(error, "PDP checkpoint generation exhausted");
+	}
+	state->ticks = CoreTiming::GetTicks(currentMIPS);
+	state->controlState = adhocctlState;
+	state->controlMode = adhocctlCurrentMode;
+	state->controlInited = netAdhocctlInited;
+	state->controlWorker = friendFinderRunning.load();
+	state->controlSocket = metasocket.load();
+	state->controlThread = threadAdhocID;
+	state->bssid = parameter.bssid.mac_addr;
+	state->controlHandlers = adhocctlHandlers;
+	state->relay = serverHasRelay;
+	state->group = parameter.group_name;
+	state->offset = portOffset;
+	for (int i = 0; i < MAX_SOCKET; ++i) {
+		const auto *socket = adhocSockets[i];
+		if (!socket) {
+			continue;
+		}
+		if (socket->type != SOCK_PDP) {
+			return PdpCheckpointError(error, "PTP sockets require a separate rollback transport lifetime policy");
+		}
+		int relayHostID = -1;
+		const auto senderPin = OwnedRelaySenderValid(ownedRelaySender, i) ? ownedRelaySender : nullptr;
+		if (!senderPin && (serverHasRelay ? !PdpRelayTransportID(socket, &relayHostID) : socket->postofficeHandle != nullptr)) {
+			return PdpCheckpointError(error, "PDP relay session is absent, dead, busy or inconsistent with transport mode");
+		}
+		state->sockets[i] = {reinterpret_cast<uintptr_t>(socket), socket->data.pdp.id,
+			reinterpret_cast<uintptr_t>(socket->postofficeHandle), relayHostID, socket->data.pdp.laddr,
+			socket->data.pdp.lport, socket->flags, socket->alerted_flags, socket->nonblocking,
+			socket->data.pdp.rcv_sb_cc, socket->send_timeout, socket->recv_timeout, senderPin};
+	}
+	const u64 nowUs = (u64)(time_now_d() * 1000000.0);
+	for (const auto &entry : adhocSocketRequests) {
+		const auto &request = entry.second;
+		if (!PdpKernelWaitMatches(entry.first)) {
+			return PdpCheckpointError(error, "Pending PDP request does not match its kernel wait");
+		}
+		u32 bytes = 0;
+		const auto targets = sendTargetPeers.find(entry.first);
+		if (request.type == PDP_SEND) {
+			if (targets == sendTargetPeers.end() || targets->second.length < 0 || targets->second.peers.size() > MAX_SOCKET) {
+				return PdpCheckpointError(error, "Pending PDP send targets are missing or unsupported");
+			}
+			bytes = targets->second.length;
+		} else if (request.type == PDP_RECV) {
+			u32 address;
+			if (!PdpGuestAddress(request.length, sizeof(s32_le), &address) || *request.length < 0) {
+				return PdpCheckpointError(error, "Invalid PDP receive capacity pointer");
+			}
+			bytes = *request.length;
+		} else {
+			return PdpCheckpointError(error, "Only PDP send/receive waits can be checkpointed");
+		}
+		AdhocPdpRequestCheckpoint frozen;
+		if (!__NetAdhocFreezePdpRequest(request, bytes, nowUs, &frozen, error)) {
+			return false;
+		}
+		if (!adhocSockets[request.id - 1] || (u32)entry.first != (u32)adhocSockets[request.id - 1]->data.pdp.id) {
+			return PdpCheckpointError(error, "Pending PDP request socket identity differs from its wait key");
+		}
+		state->requests.emplace(entry.first, frozen);
+	}
+	for (const auto &targets : sendTargetPeers) {
+		const auto request = state->requests.find(targets.first);
+		if (request == state->requests.end() || request->second.type != PDP_SEND) {
+			return PdpCheckpointError(error, "Orphan or unsupported network send targets");
+		}
+	}
+	if (!PdpKernelWaitSetMatches(state->requests)) {
+		return PdpCheckpointError(error, "A kernel network wait has no checkpointable PDP request");
+	}
+	state->targets = sendTargetPeers;
+	*out = std::move(state);
+	return true;
+}
+
+static bool PdpTransportMatches(const AdhocPdpCheckpointPtr &state, std::string *error) {
+	const auto changed = [&](const char *reason) {
+		return PdpCheckpointError(error, (std::string("PDP transport or session has changed: ") + reason).c_str());
+	};
+	if (!state || !state->epoch || state->epoch != pdpCheckpointEpoch.load()) return changed("checkpoint generation");
+	if (!Memory::IsActive() || !currentMIPS || !netAdhocInited) return changed("guest or PDP shutdown");
+	std::string controlError;
+	if (!PdpControlQuiescent(&controlError)) return changed(controlError.c_str());
+	if (netAdhocMatchingInited) return changed("matching initialized");
+	if (state->controlWorker != friendFinderRunning.load()) return changed("discovery worker lifetime");
+	if (state->controlSocket != metasocket.load()) return changed("control socket");
+	if (state->controlThread != threadAdhocID) return changed("controller thread");
+	if (memcmp(&state->bssid, &parameter.bssid.mac_addr, sizeof(state->bssid))) return changed("BSSID");
+	if (state->controlHandlers.size() != adhocctlHandlers.size()) return changed("controller handler count");
+	if (state->relay != serverHasRelay) return changed("relay mode");
+	if (state->controlState != adhocctlState || state->controlMode != adhocctlCurrentMode || state->controlInited != netAdhocctlInited)
+		return changed("controller state");
+	if (state->offset != portOffset) return changed("port offset");
+	if (memcmp(&state->group, &parameter.group_name, sizeof(state->group))) return changed("group");
+	for (const auto &handler : state->controlHandlers) {
+		const auto current = adhocctlHandlers.find(handler.first);
+		if (current == adhocctlHandlers.end() || current->second.entryPoint != handler.second.entryPoint ||
+			current->second.argument != handler.second.argument) return PdpCheckpointError(error, "PDP controller handlers changed");
+	}
+	for (int i = 0; i < MAX_SOCKET; ++i) {
+		const auto &saved = state->sockets[i];
+		const auto *socket = adhocSockets[i];
+		if (saved.identity != reinterpret_cast<uintptr_t>(socket) || (socket &&
+			(socket->type != SOCK_PDP || saved.hostID != socket->data.pdp.id || saved.port != socket->data.pdp.lport ||
+			memcmp(&saved.localMAC, &socket->data.pdp.laddr, sizeof(saved.localMAC)) != 0))) {
+			return PdpCheckpointError(error, "PDP socket topology changed; live transport cannot be rewound");
+		}
+		if (socket) {
+			if (saved.relaySender) {
+				if (!OwnedRelaySenderValid(saved.relaySender, i)) return PdpCheckpointError(error, "Owned native sender lifetime changed");
+				continue;
+			}
+			int relayHostID = -1;
+			if (saved.relayIdentity != reinterpret_cast<uintptr_t>(socket->postofficeHandle) ||
+				(serverHasRelay && (!PdpRelayTransportID(socket, &relayHostID) || relayHostID != saved.relayHostID))) {
+				return PdpCheckpointError(error, "PDP relay connection changed or is no longer live and idle");
+			}
+		}
+	}
+	return true;
+}
+
+bool __NetAdhocRestorePdpCheckpoint(const AdhocPdpCheckpointPtr &state, std::string *error) {
+	if (!PdpTransportMatches(state, error)) {
+		return false;
+	}
+	if (state->ticks != CoreTiming::GetTicks(currentMIPS)) {
+		return PdpCheckpointError(error, "Restored PDP emulated time has changed");
+	}
+	if (!PdpKernelWaitSetMatches(state->requests)) {
+		return PdpCheckpointError(error, "An uncheckpointed kernel network wait is still active");
+	}
+	std::map<u64, AdhocSocketRequest> requests;
+	auto targets = state->targets;
+	const u64 nowUs = (u64)(time_now_d() * 1000000.0);
+	for (const auto &entry : state->requests) {
+		if (!PdpKernelWaitMatches(entry.first)) {
+			return PdpCheckpointError(error, "Restored PDP kernel wait does not match checkpoint");
+		}
+		AdhocSocketRequest request;
+		if (!__NetAdhocThawPdpRequest(entry.second, nowUs, &request, error)) {
+			return false;
+		}
+		requests.emplace(entry.first, request);
+	}
+	// All validation and allocations precede mutation. No host I/O occurs here.
+	for (int i = 0; i < MAX_SOCKET; ++i) {
+		auto *socket = adhocSockets[i];
+		if (!socket) {
+			continue;
+		}
+		const auto &saved = state->sockets[i];
+		socket->flags = saved.flags;
+		socket->alerted_flags = saved.alerted;
+		socket->nonblocking = saved.nonblocking;
+		socket->data.pdp.rcv_sb_cc = saved.buffered;
+		socket->send_timeout = saved.sendTimeout;
+		socket->recv_timeout = saved.recvTimeout;
+	}
+	adhocSocketRequests.swap(requests);
+	sendTargetPeers.swap(targets);
+	return true;
+}
+
+// TEST 50 receives private-room packets into a 4 KiB guest buffer.
+static constexpr size_t PDP_EFFECT_BYTES = 4096;
+static constexpr size_t PDP_PEER_LIST_BYTES = 4096;
+static constexpr size_t PDP_EFFECT_TARGETS = 16;
+// A blocking PDP wait can be polled once per emulated callback before its
+// packet arrives. Keep those WOULD_BLOCK results in the ordered journal while
+// leaving bounded space for a long wait before the first snapshot cut.
+// Each entry owns at most one packet/query payload. Empty polls own none;
+// 16384 entries retain at most 64 MiB of payload bytes plus entry metadata.
+static constexpr size_t PDP_EFFECT_JOURNAL_CAPACITY = 16384;
+
+class PdpEffectPayload {
+public:
+	bool Capture(const void *source, size_t bytes) noexcept {
+		if (bytes > PDP_EFFECT_BYTES || (bytes && !source)) return false;
+		if (!bytes) { bytes_.reset(); return true; }
+		try {
+			const auto *first = static_cast<const u8 *>(source);
+			bytes_ = std::make_shared<const std::vector<u8>>(first, first + bytes);
+			return true;
+		} catch (const std::bad_alloc &) {
+			return false;
+		}
+	}
+	size_t size() const { return bytes_ ? bytes_->size() : 0; }
+	const u8 *data() const { return bytes_ ? bytes_->data() : nullptr; }
+	u8 operator[](size_t offset) const { return (*bytes_)[offset]; }
+	bool operator==(const PdpEffectPayload &other) const {
+		return bytes_ == other.bytes_ || (size() == other.size() && (!size() || *bytes_ == *other.bytes_));
+	}
+private:
+	std::shared_ptr<const std::vector<u8>> bytes_;
+};
+
+struct PdpEffectTargets {
+	int length = 0;
+	bool broadcast = false;
+	size_t count = 0;
+	std::array<AdhocSendTarget, PDP_EFFECT_TARGETS> peers{};
+	bool operator==(const PdpEffectTargets &other) const {
+		if (length != other.length || broadcast != other.broadcast || count != other.count) {
+			return false;
+		}
+		for (size_t i = 0; i < count; ++i) {
+			const auto &a = peers[i];
+			const auto &b = other.peers[i];
+			if (a.ip != b.ip || a.port != b.port || a.portOffset != b.portOffset || memcmp(&a.mac, &b.mac, sizeof(a.mac)) != 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+	void Capture(const AdhocSendTargets &targets) {
+		length = targets.length;
+		broadcast = targets.isBroadcast;
+		count = targets.peers.size();
+		std::copy(targets.peers.begin(), targets.peers.end(), peers.begin());
+	}
+};
+
+struct PdpEffectRequest {
+	bool peerInfo = false;
+	bool peerList = false;
+	u32 queryThread = 0;
+	u32 queryPC = 0;
+	u32 queryCaller = 0;
+	int queryClockHz = 0;
+	AdhocPdpRequestCheckpoint memory;
+	u32 destination = 0;
+	int syscallFlag = 0;
+	int logStackDepth = 0;
+	s32 nonblocking = 0;
+	u64 ticks = 0;
+	s64 initialResult = 0;
+	s32 flags = 0;
+	s32 alerted = 0;
+	SceNetEtherAddr sender{};
+	u16 port = 0;
+	PdpEffectTargets targets;
+	PdpEffectPayload payload;
+	bool operator==(const PdpEffectRequest &other) const {
+		auto fields = [](const PdpEffectRequest &value) {
+			const auto &m = value.memory;
+			return std::make_tuple(value.peerInfo, value.peerList, value.queryThread, value.queryPC, value.queryCaller, value.queryClockHz, m.type, m.id, m.buffer, m.length, m.remoteMAC, m.remotePort, m.bufferBytes,
+				m.timeout, value.destination, value.syscallFlag, value.nonblocking,
+				value.initialResult, value.flags, value.alerted, !value.peerInfo && m.type == PDP_RECV ? 0 : value.port);
+		};
+		if (fields(*this) != fields(other) || !(targets == other.targets))
+			return false;
+		if (logStackDepth != other.logStackDepth) {
+			// Immediate sends/receives can leave the host log stack untouched. Permit
+			// only top-level bookkeeping differences; validate the recorded result below.
+			if (peerInfo || peerList || (memory.type != PDP_SEND && memory.type != PDP_RECV) || syscallFlag <= 0 ||
+				logStackDepth < 0 || logStackDepth > 1 || other.logStackDepth < 0 || other.logStackDepth > 1 ||
+				!queryThread || !queryPC || !queryCaller)
+				return false;
+		}
+		if (ticks != other.ticks) {
+			const AdhocGuestCallReplayPoint actual{queryThread, queryPC, queryCaller, queryClockHz, ticks};
+			const AdhocGuestCallReplayPoint recorded{other.queryThread, other.queryPC, other.queryCaller, other.queryClockHz, other.ticks};
+			const bool timedCall = peerList || (!peerInfo && syscallFlag > 0 && (memory.type == PDP_SEND || memory.type == PDP_RECV));
+			if (!timedCall || !actual.Matches(recorded))
+				return false;
+		}
+		// Receive payload/MAC/port are output buffers, not request arguments.
+		// Their prior bytes may differ on a speculative gameplay branch.
+		return (!peerInfo && memory.type == PDP_RECV) || (memcmp(&sender, &other.sender, sizeof(sender)) == 0 && payload == other.payload);
+	}
+};
+
+struct PdpEffectResult {
+	int retry = 0;
+	int cycles = 0;
+	int logLeaves = 0;
+	bool immediate = true;
+	s64 value = 0;
+	s32 alerted = 0;
+	s32 nonblocking = 0;
+	s32 length = 0;
+	u32 receiveBytes = 0;
+	bool writeLength = false;
+	bool writeSender = false;
+	bool writePort = false;
+	SceNetEtherAddr sender{};
+	u16 port = 0;
+	PdpEffectTargets targets;
+	PdpEffectPayload payload;
+	PdpEffectPayload peerListPayload;
+};
+
+static_assert(sizeof(PdpEffectRequest) + sizeof(PdpEffectResult) < 2048);
+
+class AdhocPdpEffectWindow {
+public:
+	using Journal = RollbackEffectJournal<PdpEffectRequest, PdpEffectResult, PDP_EFFECT_JOURNAL_CAPACITY>;
+	enum class Phase { Recording, Sealed, Restoring, Replaying, Finished, Failed };
+	Journal journal;
+	Journal::Position start = journal.Mark();
+	AdhocPdpCheckpointPtr baseline;
+	AdhocPdpCheckpointPtr head;
+	AdhocPdpEffectMarkPtr restorePoint;
+	std::unique_ptr<AdhocControlLease> controlLease;
+	Phase phase = Phase::Recording;
+	bool replayed = false;
+	std::string failureReason;
+	std::string effectMismatch;
+	bool restarting = false;
+};
+
+class AdhocPdpEffectMark {
+public:
+	std::weak_ptr<AdhocPdpEffectWindow> owner;
+	AdhocPdpEffectWindow::Journal::Position position{};
+	AdhocPdpCheckpointPtr checkpoint;
+};
+
+static AdhocPdpEffectWindowPtr pdpEffects;
+
+static bool PdpEffectsFailure(const char *message, std::string *error = nullptr) {
+	if (pdpEffects && pdpEffects->phase != AdhocPdpEffectWindow::Phase::Failed) {
+		pdpEffects->failureReason = message;
+		if (!pdpEffects->effectMismatch.empty())
+			pdpEffects->failureReason += ": " + pdpEffects->effectMismatch;
+		pdpEffects->phase = AdhocPdpEffectWindow::Phase::Failed;
+		ERROR_LOG(Log::sceNet, "PDP effect replay stopped: %s", message);
+		Core_Break(BreakReason::HLEDebugBreak);
+	}
+	return PdpCheckpointError(error, message);
+}
+
+static void PdpEffectsQueryMismatch(AdhocPdpEffectWindow &window, const PdpEffectRequest &input,
+	AdhocPdpEffectWindow::Journal::Status status, s64 result) {
+	const auto *expected = window.journal.NextReplayRequest();
+	auto withoutTicks = input;
+	if (expected) withoutTicks.ticks = expected->ticks;
+	window.effectMismatch = StringFromFormat("status=%d effect=%llu ticks=%llu expectedTicks=%llu onlyTicksDiffer=%d thread=%08x/%08x pc=%08x/%08x caller=%08x/%08x clockHz=%d/%d",
+		(int)status, (unsigned long long)window.journal.Mark().index,
+		(unsigned long long)input.ticks, (unsigned long long)(expected ? expected->ticks : 0),
+		expected && input.ticks != expected->ticks && withoutTicks == *expected,
+		input.queryThread, expected ? expected->queryThread : 0, input.queryPC, expected ? expected->queryPC : 0,
+		input.queryCaller, expected ? expected->queryCaller : 0, input.queryClockHz, expected ? expected->queryClockHz : 0);
+	ERROR_LOG(Log::sceNet, "PDP query mismatch: status=%d result=%lld position=%llu ticks=%llu/%llu list=%d/%d info=%d/%d type=%d/%d destination=%08x/%08x length=%08x/%08x bytes=%u/%u depth=%d/%d",
+		(int)status, (long long)result, (unsigned long long)window.journal.Mark().index,
+		(unsigned long long)input.ticks, (unsigned long long)(expected ? expected->ticks : 0),
+		input.peerList, expected && expected->peerList, input.peerInfo, expected && expected->peerInfo,
+		input.memory.type, expected ? expected->memory.type : -1, input.destination, expected ? expected->destination : 0,
+		input.memory.length, expected ? expected->memory.length : 0, input.memory.bufferBytes, expected ? expected->memory.bufferBytes : 0,
+		input.logStackDepth, expected ? expected->logStackDepth : -1);
+}
+
+static bool PdpEffectsBlockUnrecorded(const char *operation) {
+	if (!pdpEffects) {
+		return false;
+	}
+	PdpEffectsFailure(operation);
+	return true;
+}
+
+static Tekken6Rollback::NativeInputWireTrace nativeInputWireTrace;
+Tekken6Rollback::NativeInputWireTrace __NetAdhocTekkenNativeWireTrace() { return nativeInputWireTrace; }
+
+bool __NetAdhocStartPdpEffects(AdhocPdpEffectWindowPtr *out, std::string *error) {
+	if (!out || pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) || (!PSP_CoreParameter().headLess && !Tekken6Rollback::OwnsExperimentalCut()) ||
+		contexts || netAdhocGameModeEntered || !adhocctlRequests.empty() || !adhocctlEvents.empty()) {
+		return PdpCheckpointError(error, "Requires an isolated stopped headless PDP callback experiment");
+	}
+	PrepareOwnedRelaySender();
+	auto window = std::make_shared<AdhocPdpEffectWindow>();
+	if (!__NetAdhocCapturePdpCheckpoint(&window->baseline, error)) {
+		return false;
+	}
+	pdpEffects = window;
+	nativeInputWireTrace = {};
+	*out = std::move(window);
+	return true;
+}
+
+bool __NetAdhocSealPdpEffects(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) || window->phase != AdhocPdpEffectWindow::Phase::Recording ||
+		window->baseline->epoch != pdpCheckpointEpoch.load()) {
+		return PdpCheckpointError(error, "PDP effect window cannot be sealed");
+	}
+	if (!__NetAdhocCapturePdpCheckpoint(&window->head, error)) {
+		return false;
+	}
+	window->phase = AdhocPdpEffectWindow::Phase::Sealed;
+	return true;
+}
+
+bool __NetAdhocReplayPdpEffects(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) ||
+		(window->phase != AdhocPdpEffectWindow::Phase::Sealed && window->phase != AdhocPdpEffectWindow::Phase::Restoring)) {
+		return PdpCheckpointError(error, "PDP replay requires its restored guest baseline and unchanged transport");
+	}
+	window->replayed = true;
+	const auto &checkpoint = window->restorePoint ? window->restorePoint->checkpoint : window->baseline;
+	if (!__NetAdhocRestorePdpCheckpoint(checkpoint, error)) {
+		const std::string detail = error ? *error : std::string{};
+		return PdpEffectsFailure(("PDP replay baseline validation failed; discard the isolated process: " + detail).c_str(), error);
+	}
+	const auto position = window->restorePoint ? window->restorePoint->position : window->start;
+	const bool started = window->restarting ? window->journal.RestartReplay(position) : window->journal.BeginReplay(position);
+	if (!started) {
+		return PdpEffectsFailure("PDP journal baseline is no longer retained", error);
+	}
+	window->restarting = false;
+	window->phase = AdhocPdpEffectWindow::Phase::Replaying;
+	return true;
+}
+
+bool __NetAdhocFinishPdpEffects(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) || window->phase != AdhocPdpEffectWindow::Phase::Replaying ||
+		window->baseline->epoch != pdpCheckpointEpoch.load() || !currentMIPS ||
+		CoreTiming::GetTicks(currentMIPS) != window->head->ticks || !window->journal.FinishReplay()) {
+		return PdpCheckpointError(error, "PDP replay has not completed at the recorded live head");
+	}
+	window->phase = AdhocPdpEffectWindow::Phase::Finished;
+	return true;
+}
+
+bool __NetAdhocStopPdpEffects(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary())) {
+		return PdpCheckpointError(error, "PDP effect window is not the stopped active owner");
+	}
+	if (window->replayed && (window->phase != AdhocPdpEffectWindow::Phase::Finished ||
+		!__NetAdhocRestorePdpCheckpoint(window->head, error))) {
+		return PdpCheckpointError(error, "PDP replay did not finish safely; discard the isolated emulator process");
+	}
+	window->journal.AbortReplay();
+	window->controlLease.reset();
+	pdpEffects.reset();
+	return true;
+}
+
+bool __NetAdhocAbandonPdpEffects(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary())) {
+		return PdpCheckpointError(error, "PDP effect window to abandon is not the stopped active owner");
+	}
+	// A replay never performs host I/O, so host sockets are still at the live
+	// head. The guest continues from the current (replayed) machine and its
+	// later PDP calls run live; the opponent is muted by the caller.
+	window->journal.AbortReplay();
+	window->phase = AdhocPdpEffectWindow::Phase::Finished;
+	window->controlLease.reset();
+	pdpEffects.reset();
+	return true;
+}
+
+static constexpr double MUTED_PEER_SECONDS = 120.0;
+static std::mutex mutedPeerLock;
+static SceNetEtherAddr mutedPeer{};
+static bool mutedPeerActive = false;
+static double mutedPeerUntil = 0.0;
+static std::atomic<uint64_t> mutedPeerRecvDrops{0}, mutedPeerSendDrops{0};
+
+void __NetAdhocMuteRollbackPeer(const uint8_t *mac) {
+	std::lock_guard<std::mutex> guard(mutedPeerLock);
+	mutedPeerActive = mac != nullptr;
+	if (mac) {
+		memcpy(&mutedPeer, mac, sizeof(mutedPeer));
+		mutedPeerUntil = time_now_d() + MUTED_PEER_SECONDS;
+		mutedPeerRecvDrops.store(0); mutedPeerSendDrops.store(0);
+		NOTICE_LOG(Log::sceNet, "Rollback match ended: muting opponent %s", mac2str(&mutedPeer).c_str());
+	}
+}
+
+bool __NetAdhocRollbackPeerMuted(const uint8_t *mac) {
+	if (!mac) return false;
+	std::lock_guard<std::mutex> guard(mutedPeerLock);
+	if (!mutedPeerActive) return false;
+	if (time_now_d() >= mutedPeerUntil) { mutedPeerActive = false; return false; }
+	return memcmp(&mutedPeer, mac, sizeof(mutedPeer)) == 0;
+}
+
+std::array<uint64_t, 3> __NetAdhocMutedPeerStats() {
+	std::lock_guard<std::mutex> guard(mutedPeerLock);
+	return {mutedPeerActive ? 1ULL : 0ULL, mutedPeerRecvDrops.load(), mutedPeerSendDrops.load()};
+}
+
+static bool DropMutedReceive(const SceNetEtherAddr *mac) {
+	if (!__NetAdhocRollbackPeerMuted(reinterpret_cast<const uint8_t *>(mac))) return false;
+	mutedPeerRecvDrops.fetch_add(1);
+	return true;
+}
+
+bool __NetAdhocPdpEffectsFailed(const AdhocPdpEffectWindowPtr &window) {
+	return window && window->phase == AdhocPdpEffectWindow::Phase::Failed;
+}
+
+std::string __NetAdhocPdpEffectsFailureReason(const AdhocPdpEffectWindowPtr &window) {
+	return window ? window->failureReason : std::string{};
+}
+
+bool __NetAdhocBeginPdpRestore(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	auto controlLease = std::make_unique<AdhocControlLease>();
+	if (!controlLease->Held()) return PdpCheckpointError(error, "Ad Hoc control worker is busy; restore was not started");
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) || (!PSP_CoreParameter().headLess && !Tekken6Rollback::OwnsExperimentalCut()) ||
+		window->phase != AdhocPdpEffectWindow::Phase::Sealed || !__NetCanRetainPdpTransport() ||
+		!PdpTransportMatches(window->baseline, error)) {
+		return PdpCheckpointError(error, "PDP full restore preflight rejected; guest state was not changed");
+	}
+	if (Tekken6Rollback::OwnsExperimentalCut() && !controlLease->RetainServerHeartbeat())
+		return PdpCheckpointError(error, "Owned replay could not retain its control heartbeat");
+	window->controlLease = std::move(controlLease);
+	window->restorePoint.reset();
+	window->replayed = true;
+	window->phase = AdhocPdpEffectWindow::Phase::Restoring;
+	return true;
+}
+
+bool __NetAdhocMarkPdpEffects(const AdhocPdpEffectWindowPtr &window, AdhocPdpEffectMarkPtr *out, std::string *error) {
+	if (!out || !window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) ||
+		(window->phase != AdhocPdpEffectWindow::Phase::Recording && window->phase != AdhocPdpEffectWindow::Phase::Replaying)) {
+		return PdpCheckpointError(error, "PDP save point requires the stopped active recording/replay owner");
+	}
+	auto mark = std::make_shared<AdhocPdpEffectMark>();
+	if (!__NetAdhocCapturePdpCheckpoint(&mark->checkpoint, error) || mark->checkpoint->epoch != window->baseline->epoch) {
+		return false;
+	}
+	mark->owner = window;
+	mark->position = window->journal.Mark();
+	*out = std::move(mark);
+	return true;
+}
+
+u64 __NetAdhocPdpEffectPosition(const AdhocPdpEffectWindowPtr &window) {
+	return window && window == pdpEffects ? window->journal.Mark().index : 0;
+}
+
+bool __NetAdhocPdpMarkPosition(const AdhocPdpEffectWindowPtr &window, const AdhocPdpEffectMarkPtr &mark, u64 *position) {
+	if (!position || !mark || !window || window != pdpEffects || mark->owner.lock() != window ||
+		!window->journal.IsRetained(mark->position)) return false;
+	*position = mark->position.index;
+	return true;
+}
+
+bool __NetAdhocRetirePdpEffects(const AdhocPdpEffectWindowPtr &window, const AdhocPdpEffectMarkPtr &oldest, std::string *error) {
+	u64 unused;
+	if (!window || window != pdpEffects)
+		return PdpCheckpointError(error, "PDP history retirement lost its active owner");
+	if (!Core_IsStepping() && !Core_IsExecutionBoundary())
+		return PdpCheckpointError(error, "PDP history retirement requires an execution boundary");
+	if (window->phase != AdhocPdpEffectWindow::Phase::Recording)
+		return PdpCheckpointError(error, "PDP history retirement requires recording phase");
+	if (oldest && !__NetAdhocPdpMarkPosition(window, oldest, &unused))
+		return PdpCheckpointError(error, "PDP history retirement save point is no longer retained");
+	if (!window->journal.DiscardBefore(oldest ? oldest->position : window->journal.Mark()))
+		return PdpCheckpointError(error, "PDP journal rejected retirement of the selected save point");
+	return true;
+}
+
+bool __NetAdhocBeginPdpRestoreAt(const AdhocPdpEffectWindowPtr &window, const AdhocPdpEffectMarkPtr &mark, std::string *error) {
+	u64 unused;
+	if (!__NetAdhocPdpMarkPosition(window, mark, &unused) || !currentMIPS ||
+		mark->checkpoint->ticks > CoreTiming::GetTicks(currentMIPS) || !PdpTransportMatches(mark->checkpoint, error)) {
+		return PdpCheckpointError(error, "PDP save point is foreign, retired, in the future, or its transport changed");
+	}
+	if (!__NetAdhocBeginPdpRestore(window, error)) return false;
+	window->restorePoint = mark;
+	return true;
+}
+
+bool __NetAdhocBeginPdpReplayRestart(const AdhocPdpEffectWindowPtr &window, const AdhocPdpEffectMarkPtr &mark, std::string *error) {
+	u64 position;
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) || (!PSP_CoreParameter().headLess && !Tekken6Rollback::OwnsExperimentalCut()) ||
+		window->phase != AdhocPdpEffectWindow::Phase::Replaying || !window->head || !currentMIPS ||
+		!window->journal.IsReplaying() || window->journal.HasDiverged() || window->journal.NextReplayRequest() ||
+		!__NetAdhocPdpMarkPosition(window, mark, &position) || mark->checkpoint->ticks > CoreTiming::GetTicks(currentMIPS) ||
+		!__NetCanRetainPdpTransport() || !PdpTransportMatches(mark->checkpoint, error)) {
+		return PdpCheckpointError(error, "PDP replay restart requires its complete effect head, retained capture and unchanged stopped transport");
+	}
+	// Keep the original confirmed recovery head and block guest network I/O
+	// throughout the restore. Only the pinned server heartbeat may be sent.
+	window->restorePoint = mark;
+	window->restarting = true;
+	window->phase = AdhocPdpEffectWindow::Phase::Restoring;
+	return true;
+}
+
+bool __NetAdhocResumePdpEffects(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!__NetAdhocFinishPdpEffects(window, error)) return false;
+	if (!__NetAdhocRestorePdpCheckpoint(window->head, error)) {
+		return PdpEffectsFailure("PDP rolling replay did not restore its kernel wait head; discard this process", error);
+	}
+	window->restorePoint.reset();
+	window->head.reset();
+	window->replayed = false;
+	window->phase = AdhocPdpEffectWindow::Phase::Recording;
+	window->controlLease.reset();
+	return true;
+}
+
+bool __NetAdhocResumePdpEffectsAtQuiescentCut(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) || (!PSP_CoreParameter().headLess && !Tekken6Rollback::OwnsExperimentalCut()) ||
+		window->phase != AdhocPdpEffectWindow::Phase::Replaying || !window->head || !currentMIPS ||
+		!window->journal.IsReplaying() || window->journal.HasDiverged() || window->journal.NextReplayRequest() ||
+		!window->head->requests.empty() || !window->head->targets.empty() || !adhocSocketRequests.empty() || !sendTargetPeers.empty() ||
+		!PdpKernelWaitSetMatches(window->head->requests) || !__NetCanRetainPdpTransport() || !PdpTransportMatches(window->head, error)) {
+		return PdpCheckpointError(error, "Logical PDP cut requires complete effects, unchanged transport and no network waits at either head");
+	}
+	const u64 ticks = CoreTiming::GetTicks(currentMIPS);
+	const u64 difference = ticks > window->head->ticks ? ticks - window->head->ticks : window->head->ticks - ticks;
+	if (difference > (u64)usToCycles(1000)) {
+		return PdpCheckpointError(error, "Logical PDP cut exceeds its 1 ms execution-cost bound");
+	}
+	// The caller has verified its simulation boundary. No pending request needs a
+	// wall-clock age rebased, and no timer or guest clock is adjusted here. Keep the
+	// original recovery head until the replacement checkpoint has been validated.
+	auto logicalHead = std::make_shared<AdhocPdpCheckpoint>(*window->head);
+	logicalHead->ticks = ticks;
+	if (!__NetAdhocRestorePdpCheckpoint(logicalHead, error)) return false;
+	if (!window->journal.FinishReplay()) {
+		return PdpEffectsFailure("Logical PDP cut lost its complete effect cursor; discard this process", error);
+	}
+	window->restorePoint.reset();
+	window->head.reset();
+	window->replayed = false;
+	window->phase = AdhocPdpEffectWindow::Phase::Recording;
+	window->controlLease.reset();
+	return true;
+}
+
+bool __NetAdhocBeginPdpHeadRecovery(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects || (!Core_IsStepping() && !Core_IsExecutionBoundary()) || (!PSP_CoreParameter().headLess && !Tekken6Rollback::OwnsExperimentalCut()) ||
+		!window->replayed || !window->head || !__NetCanRetainPdpTransport() ||
+		!PdpTransportMatches(window->head, error)) {
+		return PdpCheckpointError(error, "PDP head recovery requires its unchanged stopped transport and sealed head");
+	}
+	// Failed replay never performs host I/O. Keep the journal blocked until the
+	// caller has restored the complete machine, native decoders and kernel waits.
+	window->phase = AdhocPdpEffectWindow::Phase::Restoring;
+	return true;
+}
+
+bool __NetAdhocFinishPdpHeadRecovery(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects) {
+		return PdpCheckpointError(error, "PDP recovery owner is no longer active");
+	}
+	if ((!Core_IsStepping() && !Core_IsExecutionBoundary()) ||
+		window->phase != AdhocPdpEffectWindow::Phase::Restoring || !window->head ||
+		!__NetAdhocRestorePdpCheckpoint(window->head, error)) {
+		return PdpEffectsFailure("PDP head recovery failed; discard the isolated process", error);
+	}
+	window->journal.AbortReplay();
+	window->phase = AdhocPdpEffectWindow::Phase::Finished;
+	return __NetAdhocStopPdpEffects(window, error);
+}
+
+bool __NetAdhocFailPdpRestore(const AdhocPdpEffectWindowPtr &window, std::string *error) {
+	if (!window || window != pdpEffects) {
+		return PdpCheckpointError(error, "PDP restore owner is no longer active");
+	}
+	return PdpEffectsFailure("Full PDP restore failed; discard the isolated emulator process", error);
+}
+
+static int DoBlockingPdpRecvLive(AdhocSocketRequest &request, s64 &result);
+static int DoBlockingPdpSendLive(AdhocSocketRequest &request, s64 &result, AdhocSendTargets &targets);
+static int NetAdhocPdpSendLive(int id, const char *mac, u32 port, void *data, int len, int timeout, int flag);
+static int NetAdhocPdpRecvLive(int id, void *addr, void *port, void *buf, void *dataLength, u32 timeout, int flag);
+
+struct PdpEffectSyscall {
+	int flag;
+	u32 destination = 0;
+};
+
+static int PdpEffectCall(AdhocSocketRequest &request, s64 &result, AdhocSendTargets *targets, const PdpEffectSyscall *syscall = nullptr) {
+	auto &window = *pdpEffects;
+	const char *lifetimeFailure = nullptr;
+	if (window.phase != AdhocPdpEffectWindow::Phase::Recording && window.phase != AdhocPdpEffectWindow::Phase::Replaying)
+		lifetimeFailure = "PDP effect window is no longer recording or replaying";
+	else if (window.baseline->epoch != pdpCheckpointEpoch.load())
+		lifetimeFailure = "PDP transport epoch changed during the retained window";
+	else if (window.baseline->controlInited != netAdhocctlInited)
+		lifetimeFailure = "PDP controller lifetime changed during the retained window";
+	else if (netAdhocMatchingInited || contexts)
+		lifetimeFailure = "PDP matching became active during the retained window";
+	else if (!currentMIPS || request.id < 1 || request.id > MAX_SOCKET ||
+		request.type != (targets ? PDP_SEND : PDP_RECV) ||
+		!adhocSockets[request.id - 1] || adhocSockets[request.id - 1]->type != SOCK_PDP)
+		lifetimeFailure = "PDP effect CPU, request or socket is no longer valid";
+	if (lifetimeFailure) {
+		PdpEffectsFailure(lifetimeFailure);
+		return -1;
+	}
+	PdpEffectRequest input;
+	if (syscall) {
+		if (!syscall->flag || !HLEGetImmediateCallState(&input.logStackDepth)) {
+			PdpEffectsFailure("PDP syscall requires nonblocking operation without deferred HLE actions");
+			return -1;
+		}
+#ifdef PDP_DIRTY_MAGIC
+		PdpEffectsFailure("PDP nonblocking simulator cannot be replayed as an immediate syscall");
+		return -1;
+#endif
+		input.syscallFlag = syscall->flag;
+		input.destination = syscall->destination;
+		input.queryThread = __KernelGetCurThread();
+		input.queryPC = currentMIPS->pc;
+		input.queryCaller = currentMIPS->r[MIPS_REG_RA];
+		input.queryClockHz = CoreTiming::GetClockFrequencyHz();
+	}
+	u32 capacityAddress;
+	u32 bytes = 0;
+	if (targets) {
+		if (targets->length < 0 || targets->length > PDP_EFFECT_BYTES || targets->peers.size() > PDP_EFFECT_TARGETS) {
+			PdpEffectsFailure("PDP effect send exceeds bounded packet/target capacity");
+			return -1;
+		}
+		bytes = targets->length;
+		input.targets.Capture(*targets);
+	} else if (!PdpGuestAddress(request.length, sizeof(s32_le), &capacityAddress) ||
+		*request.length < 0 || *request.length > PDP_EFFECT_BYTES) {
+		PdpEffectsFailure(StringFromFormat("PDP effect receive capacity is invalid or too large: capacity=%d bound=%zu pc=%08x",
+			PdpGuestAddress(request.length, sizeof(s32_le), &capacityAddress) ? (int)*request.length : -1,
+			PDP_EFFECT_BYTES, currentMIPS->pc).c_str());
+		return -1;
+	} else {
+		bytes = *request.length;
+	}
+	std::string error;
+	if (!__NetAdhocFreezePdpRequest(request, bytes, (u64)(time_now_d() * 1000000.0), &input.memory, &error)) {
+		PdpEffectsFailure("PDP effect contains an invalid guest memory range");
+		return -1;
+	}
+	input.memory.elapsedUs = 0;
+	input.ticks = CoreTiming::GetTicks(currentMIPS);
+	input.initialResult = result;
+	auto *socket = adhocSockets[request.id - 1];
+	input.flags = socket->flags;
+	input.alerted = socket->alerted_flags;
+	input.nonblocking = socket->nonblocking;
+	// A receive's prior bytes belong only to this live call. They are not
+	// replay arguments and must not occupy every retained empty-poll entry.
+	std::array<u8, PDP_EFFECT_BYTES> receiveBefore;
+	if (targets) {
+		if (!input.payload.Capture(request.buffer, bytes)) {
+			PdpEffectsFailure("PDP send payload allocation failed");
+			return -1;
+		}
+	} else if (!window.journal.IsReplaying()) {
+		memcpy(receiveBefore.data(), request.buffer, bytes);
+	}
+	if (!targets) {
+		input.sender = *request.remoteMAC;
+		input.port = *request.remotePort;
+	}
+	PdpEffectResult output;
+	const auto inboxToken = tekkenInputInbox.CaptureToken();
+	const auto *recorded = window.journal.NextReplayRequest();
+	const int recordedLogStackDepth = recorded ? recorded->logStackDepth : input.logStackDepth;
+	if (syscall && recorded && input.ticks != recorded->ticks && input == *recorded) {
+		WARN_LOG(Log::sceNet, "PDP %s replay execution drift: ticks=%llu/%llu thread=%08x pc=%08x",
+			targets ? "send" : "receive", (unsigned long long)input.ticks, (unsigned long long)recorded->ticks, input.queryThread, input.queryPC);
+	}
+	const auto status = window.journal.Call(input, &output, [&]() noexcept {
+		PdpEffectResult live;
+		if (syscall) {
+			const int before = currentMIPS->downcount;
+			result = targets ? NetAdhocPdpSendLive(request.id, reinterpret_cast<const char *>(Memory::GetPointerUnchecked(syscall->destination)),
+				targets->peers.front().port, request.buffer, targets->length, (int)request.timeout, syscall->flag) :
+				NetAdhocPdpRecvLive(request.id, request.remoteMAC, request.remotePort, request.buffer, request.length, request.timeout, syscall->flag);
+			int depth = 0;
+			const s64 cycles = (s64)before - currentMIPS->downcount;
+			live.immediate = HLEGetImmediateCallState(&depth) && cycles >= 0 && cycles <= INT_MAX &&
+				depth <= input.logStackDepth && depth >= input.logStackDepth - 1;
+			if (live.immediate) {
+				live.cycles = (int)cycles;
+				live.logLeaves = input.logStackDepth - depth;
+			}
+		} else {
+			live.retry = targets ? DoBlockingPdpSendLive(request, result, *targets) : DoBlockingPdpRecvLive(request, result);
+		}
+		live.value = result;
+		live.alerted = socket->alerted_flags;
+		live.nonblocking = socket->nonblocking;
+		if (targets) {
+			live.targets.Capture(*targets);
+		} else {
+			live.length = *request.length;
+			live.sender = *request.remoteMAC;
+			live.port = *request.remotePort;
+			const bool received = live.retry == 0 && live.value == 0;
+			const bool tooSmall = live.retry == 0 && (int)live.value == (int)SCE_NET_ADHOC_ERROR_NOT_ENOUGH_SPACE;
+			if (received) {
+				if (live.length < 0 || (u32)live.length > bytes)
+					live.immediate = false;
+				else
+					live.receiveBytes = live.length;
+			} else if (tooSmall && !serverHasRelay) {
+				// Direct PDP peeks copy the available prefix; relay size checks do not.
+				live.receiveBytes = bytes;
+			} else if (memcmp(request.buffer, receiveBefore.data(), bytes) != 0) {
+				// An unusual failure partially wrote data. Do not guess its write extent.
+				live.immediate = false;
+			}
+			if (live.receiveBytes && !live.payload.Capture(request.buffer, live.receiveBytes))
+				live.immediate = false;
+			live.writeLength = received || tooSmall || live.length != (s32)bytes;
+			live.writeSender = received || (tooSmall && !serverHasRelay) || memcmp(&live.sender, &input.sender, sizeof(live.sender)) != 0;
+			live.writePort = received || (tooSmall && !serverHasRelay) || live.port != input.port;
+		}
+		return live;
+	});
+	if (inboxToken) {
+		const unsigned kind = status == AdhocPdpEffectWindow::Journal::Status::Live ? 0U :
+			status == AdhocPdpEffectWindow::Journal::Status::Replayed ? 1U : 2U;
+		nativeInputWireTrace.ObserveCall(targets != nullptr, kind, input.ticks, request.id,
+			input.queryPC, input.queryThread, (u32)output.value, (u32)output.retry);
+	}
+	if (window.baseline->epoch != pdpCheckpointEpoch.load()) {
+		PdpEffectsFailure("PDP connection changed during the recorded operation");
+		return -1;
+	}
+	if (status == AdhocPdpEffectWindow::Journal::Status::Replayed &&
+		input.logStackDepth != recordedLogStackDepth) {
+		const bool emptyReceive = input.memory.type == PDP_RECV &&
+			output.value == (int)SCE_NET_ADHOC_ERROR_WOULD_BLOCK && output.cycles == 0 &&
+			output.receiveBytes == 0 && !output.writeLength && !output.writeSender && !output.writePort;
+		if (!output.immediate || output.retry != 0 || (output.value != 0 && !emptyReceive) || output.logLeaves != 0) {
+			PdpEffectsFailure("PDP replay log context differs for an operation with unsafe effects");
+			return -1;
+		}
+		WARN_LOG(Log::sceNet, "PDP immediate operation replay log context: depth=%d/%d thread=%08x pc=%08x",
+			input.logStackDepth, recordedLogStackDepth, input.queryThread, input.queryPC);
+	}
+	if (status != AdhocPdpEffectWindow::Journal::Status::Live && status != AdhocPdpEffectWindow::Journal::Status::Replayed) {
+		ERROR_LOG(Log::sceNet, "PDP journal stopped: status=%d replay=%d position=%llu",
+			(int)status, window.journal.IsReplaying(), (unsigned long long)window.journal.Mark().index);
+		if (const auto *expected = window.journal.NextReplayRequest()) {
+			// Bounded diagnostics only: never dump packet contents or peer identities.
+			size_t payloadOffset = 0;
+			while (payloadOffset < std::min(input.payload.size(), expected->payload.size()) && input.payload[payloadOffset] == expected->payload[payloadOffset]) ++payloadOffset;
+			auto describe = [&](const PdpEffectRequest &request) {
+				Tekken6Rollback::WirePacket packet;
+				if (request.memory.type != PDP_SEND || request.targets.length < 0 ||
+					!Tekken6Rollback::WirePacket::Decode(request.payload.data(), request.targets.length, &packet))
+					return std::string("wire=unparsed");
+				for (u32 i = 0; i < packet.count; ++i) {
+					const auto &message = packet.messages[i];
+					if (payloadOffset >= message.bodyOffset - 10U && payloadOffset < message.bodyOffset + message.bodyBytes + 2U) {
+						return StringFromFormat("wireCount=%u message=%u type=%u sequence=%u bodyBytes=%u relativeOffset=%d",
+							packet.count, i, message.type, message.sequence, message.bodyBytes, (int)payloadOffset - message.bodyOffset);
+					}
+				}
+				return StringFromFormat("wireCount=%u field=packet-header-or-trailer", packet.count);
+			};
+			std::string fields;
+			auto field = [&](const char *name, auto actual, auto recorded) {
+				if (actual != recorded)
+					fields += StringFromFormat(" %s=%lld/%lld", name, (long long)actual, (long long)recorded);
+			};
+			field("type", input.memory.type, expected->memory.type);
+			field("socket", input.memory.id, expected->memory.id);
+			field("buffer", input.memory.buffer, expected->memory.buffer);
+			field("length", input.memory.length, expected->memory.length);
+			field("remoteMACAddress", input.memory.remoteMAC, expected->memory.remoteMAC);
+			field("remotePortAddress", input.memory.remotePort, expected->memory.remotePort);
+			field("capacity", input.memory.bufferBytes, expected->memory.bufferBytes);
+			field("timeout", input.memory.timeout, expected->memory.timeout);
+			field("destination", input.destination, expected->destination);
+			field("syscallFlag", input.syscallFlag, expected->syscallFlag);
+			field("logDepth", input.logStackDepth, expected->logStackDepth);
+			field("nonblocking", input.nonblocking, expected->nonblocking);
+			field("initialResult", input.initialResult, expected->initialResult);
+			field("flags", input.flags, expected->flags);
+			field("alerted", input.alerted, expected->alerted);
+			window.effectMismatch = StringFromFormat("status=%d effect=%llu ticks=%llu expectedTicks=%llu payloadOffset=%zu targetsEqual=%d actual={%s} recorded={%s}",
+				(int)status, (unsigned long long)window.journal.Mark().index, (unsigned long long)input.ticks,
+				(unsigned long long)expected->ticks, payloadOffset, input.targets == expected->targets,
+				describe(input).c_str(), describe(*expected).c_str());
+			window.effectMismatch += fields;
+			ERROR_LOG(Log::sceNet, "PDP replay mismatch: ticks=%llu/%llu type=%d/%d buffer=%08x/%08x payloadOffset=%zu targetsEqual=%d",
+				(unsigned long long)input.ticks, (unsigned long long)expected->ticks, (int)input.memory.type, (int)expected->memory.type,
+				input.memory.buffer, expected->memory.buffer, payloadOffset, input.targets == expected->targets);
+		}
+		const char *reason = status == AdhocPdpEffectWindow::Journal::Status::Full ?
+			"PDP effect history capacity exhausted while recording" :
+			status == AdhocPdpEffectWindow::Journal::Status::Exhausted ?
+			"PDP replay reached an unrecorded effect" :
+			status == AdhocPdpEffectWindow::Journal::Status::Diverged ?
+			"PDP replay request diverged from retained history" : "PDP effect output is invalid";
+		PdpEffectsFailure(reason);
+		return -1;
+	}
+	if (!output.immediate) {
+		PdpEffectsFailure("PDP syscall changed unsupported HLE scheduling state");
+		return -1;
+	}
+	if (status == AdhocPdpEffectWindow::Journal::Status::Live && inboxToken && output.retry == 0 && output.value == 0 &&
+		!g_Config.sTekken6RollbackCoreProbe.empty()) {
+		Tekken6Rollback::WirePacket wire;
+		const auto *packet = targets ? input.payload.data() : output.payload.data();
+		const u32 size = targets ? bytes : output.length;
+		if (Tekken6Rollback::WirePacket::Decode(packet, size, &wire)) {
+			for (u32 i = 0; i < wire.count; ++i) {
+				const auto &message = wire.messages[i];
+				if (message.type != 5) continue;
+				Tekken6Rollback::Batch batch;
+				if (Tekken6Rollback::Batch::Decode(packet + message.bodyOffset, message.bodyBytes, &batch))
+					WARN_LOG(Log::sceNet, "Native input trace %s: effect=%llu sequence=%u count=%u message=%u ticks=%llu",
+						targets ? "send" : "recv", (unsigned long long)window.journal.Mark().index,
+						batch.sequence, batch.count, message.sequence, (unsigned long long)input.ticks);
+			}
+		}
+	}
+	if (status == AdhocPdpEffectWindow::Journal::Status::Live && inboxToken && output.retry == 0 && output.value == 0) {
+		const auto *packet = targets ? input.payload.data() : output.payload.data();
+		nativeInputWireTrace.Observe(targets != nullptr, input.ticks, request.id, packet, targets ? bytes : output.length);
+	}
+	if (status == AdhocPdpEffectWindow::Journal::Status::Live && !targets && output.retry == 0 && output.value == 0) {
+		ObserveNativeTekkenInput(inboxToken, request.id, request.remoteMAC, request.remotePort, request.buffer, output.length);
+	}
+	if (status == AdhocPdpEffectWindow::Journal::Status::Replayed) {
+		// Allocate send destinations before mutating logical state or guest outputs.
+		AdhocSendTargets replayTargets{output.targets.length, {}, output.targets.broadcast};
+		if (targets) {
+			replayTargets.peers.assign(output.targets.peers.begin(), output.targets.peers.begin() + output.targets.count);
+			targets->peers.swap(replayTargets.peers);
+			targets->length = replayTargets.length;
+			targets->isBroadcast = replayTargets.isBroadcast;
+		} else {
+			// Reproduce only writes performed by the receive. In particular an empty
+			// poll leaves outputs alone and a short packet leaves the tail alone.
+			if (output.receiveBytes != output.payload.size()) {
+				PdpEffectsFailure("PDP replay payload does not match its recorded write extent");
+				return -1;
+			}
+			if (output.receiveBytes) memcpy(request.buffer, output.payload.data(), output.receiveBytes);
+			if (output.writeLength) *request.length = output.length;
+			if (output.writeSender) *request.remoteMAC = output.sender;
+			if (output.writePort) *request.remotePort = output.port;
+		}
+		socket->alerted_flags = output.alerted;
+		socket->nonblocking = output.nonblocking;
+		result = output.value;
+		if (syscall) {
+			hleEatCycles(output.cycles);
+			if (output.logLeaves) {
+				result = hleNoLog(result);
+			}
+		}
+	}
+	return output.retry;
+}
+
+int DoBlockingPdpRecv(AdhocSocketRequest &request, s64 &result) {
+	if (pdpEffects) {
+		return PdpEffectCall(request, result, nullptr);
+	}
+	const auto inboxToken = tekkenInputInbox.CaptureToken();
+	PumpTekkenRoomChat();
+	const int retry = DoBlockingPdpRecvLive(request, result);
+	if (!retry && result == 0) {
+		ObserveNativeTekkenInput(inboxToken, request.id, request.remoteMAC, request.remotePort, request.buffer, *request.length);
+	}
+	return retry;
+}
+
+int DoBlockingPdpSend(AdhocSocketRequest &request, s64 &result, AdhocSendTargets &targets) {
+	return pdpEffects ? PdpEffectCall(request, result, &targets) : DoBlockingPdpSendLive(request, result, targets);
+}
+
+int sceNetAdhocPdpSend(int id, const char *mac, u32 port, void *data, int len, int timeout, int flag) {
+	if (!pdpEffects) {
+		return NetAdhocPdpSendLive(id, mac, port, data, len, timeout, flag);
+	}
+	u32 destination;
+	if (!flag || !PdpGuestAddress(mac, sizeof(SceNetEtherAddr), &destination) || port == 0 || port > 65535 ||
+		isZeroMAC(reinterpret_cast<const SceNetEtherAddr *>(mac)) || isBroadcastMAC(reinterpret_cast<const SceNetEtherAddr *>(mac))) {
+		PdpEffectsFailure("PDP syscall replay requires a mapped nonblocking unicast destination");
+		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+	}
+	AdhocSocketRequest request{PDP_SEND, id, data, nullptr, (u32)timeout, 0, nullptr, nullptr};
+	AdhocSendTargets targets{len, {}, false};
+	targets.peers.push_back({0, (u16)port, 0, *reinterpret_cast<const SceNetEtherAddr *>(mac)});
+	PdpEffectSyscall syscall{flag, destination};
+	s64 result = 0;
+	return PdpEffectCall(request, result, &targets, &syscall) == 0 ? (int)result : SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+}
+
+int sceNetAdhocPdpRecv(int id, void *addr, void *port, void *buf, void *dataLength, u32 timeout, int flag) {
+	if (!pdpEffects) {
+		const auto inboxToken = tekkenInputInbox.CaptureToken();
+		const int result = NetAdhocPdpRecvLive(id, addr, port, buf, dataLength, timeout, flag);
+		if (result == 0) {
+			ObserveNativeTekkenInput(inboxToken, id, addr, port, buf, *static_cast<const s32_le *>(dataLength));
+		}
+		return result;
+	}
+	AdhocSocketRequest request{PDP_RECV, id, buf, static_cast<s32_le *>(dataLength), timeout, 0,
+		static_cast<SceNetEtherAddr *>(addr), static_cast<u16_le *>(port)};
+	PdpEffectSyscall syscall{flag};
+	s64 result = 0;
+	return PdpEffectCall(request, result, nullptr, &syscall) == 0 ? (int)result : SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+}
+
 std::chrono::time_point<std::chrono::steady_clock> relayLastFailure;
 bool trackingRelayFailure = false;
 bool relayDisabled = false;
+static void StartRelayPump();
+static void StopRelayPump();
 bool relayFirstConnect = true;
 bool g_serverListLoaded = false;
 
@@ -323,6 +1796,16 @@ bool __NetAdhocConnected() {
 }
 
 void __NetAdhocShutdown() {
+	ResetTekkenRoomChat();
+	tekkenRoomChatGame = false;
+	tekkenRoundWire = {};
+	roundWirePeerEpoch.store(0); roundWirePeerMac.store(0);
+	tekkenInputInbox.Reset();
+	StopTekkenRollbackControl();
+	StopOwnedRelaySender(0);
+	StopRelayPump();
+	if (pdpEffects) pdpEffects->controlLease.reset();
+	pdpEffects.reset();
 	// Kill AdhocServer Thread
 	adhocServerRunning = false;
 	if (adhocServerThread.joinable()) {
@@ -668,6 +2151,458 @@ static uint16_t reverse_port_simple(uint16_t port) {
 	return port - portOffset;
 }
 
+// Independent host connection: no guest memory, HLE journal entries or PSP
+// socket IDs. Serialize access because postoffice permits one sender/receiver.
+struct TekkenRollbackRelayControl {
+	std::mutex mutex;
+	std::unique_ptr<GGPORollback::RelayControlChannel> channel;
+	u64 token = 0, epoch = 0;
+	void Close() { channel.reset(); token = epoch = 0; }
+};
+static TekkenRollbackRelayControl tekkenRelayControl;
+
+// The same T6RC host controls, carried inside the game's own relay receive
+// session. Some relays (e.g. relay-asia.arenaanywhere.site, seen live
+// 2026-11-05) accept only the game's sessions and reset any extra connection
+// after 5 s, so the dedicated control port above never reaches the peer
+// there. T6RC is never a Tekken T6GP packet: it is lifted out before the
+// native receive or size preflight can see it, and never journaled.
+struct TekkenInbandControl {
+	std::mutex mutex;
+	std::deque<std::pair<Tekken6Rollback::OnlineInbox::MAC, Tekken6Rollback::RelayControlDatagram::Bytes>> queue;
+	std::deque<size_t> sizes;
+	u64 sent = 0, received = 0, dropped = 0, rejected = 0, behindNative = 0;
+};
+static TekkenInbandControl tekkenInbandControl;
+static constexpr size_t TEKKEN_INBAND_QUEUE = 64;
+
+static bool IsTekkenInbandControl(const u8 *bytes, int length) {
+	return bytes && length > (int)Tekken6Rollback::RelayControlDatagram::HEADER_BYTES &&
+		length <= (int)(Tekken6Rollback::RelayControlDatagram::HEADER_BYTES + Tekken6Rollback::RelayControlDatagram::BODY_BYTES) &&
+		Tekken6Rollback::ReadWord(bytes) == 0x43523654;
+}
+
+enum class InbandHead { Native, Empty, Error };
+// Move every T6RC datagram at the head of a relay receive session into the
+// host queue. Returns what is left at the head: a native datagram, nothing,
+// or an error the caller's own receive path must handle (dead session).
+static InbandHead DivertTekkenInbandControl(void *pdp_sock) {
+	if (!pdp_sock) return InbandHead::Error;
+	for (int budget = 0; budget < 32; ++budget) {
+		Tekken6Rollback::RelayControlDatagram::Bytes bytes;
+		Tekken6Rollback::OnlineInbox::MAC peer{};
+		int port = 0, length = (int)bytes.size();
+		const int status = pdp_peek_packet(pdp_sock, reinterpret_cast<char *>(peer.data()), &port, reinterpret_cast<char *>(bytes.data()), &length);
+		if (status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) return InbandHead::Empty;
+		if (status == AEMU_POSTOFFICE_CLIENT_SESSION_DATA_TRUNC) return InbandHead::Native;  // Larger than any control.
+		if (status != AEMU_POSTOFFICE_CLIENT_OK) return InbandHead::Error;
+		if (!IsTekkenInbandControl(bytes.data(), length)) return InbandHead::Native;
+		length = (int)bytes.size();
+		if (pdp_recv(pdp_sock, reinterpret_cast<char *>(peer.data()), &port, reinterpret_cast<char *>(bytes.data()), &length, true) != AEMU_POSTOFFICE_CLIENT_OK)
+			return InbandHead::Error;
+		if (Tekken6Chat::Wire::IsChat(bytes.data(), (size_t)length)) { QueueTekkenRoomChat(peer, bytes.data(), length); continue; }
+		std::lock_guard<std::mutex> lock(tekkenInbandControl.mutex);
+		if (tekkenInbandControl.queue.size() >= TEKKEN_INBAND_QUEUE) {
+			tekkenInbandControl.queue.pop_front(); tekkenInbandControl.sizes.pop_front(); ++tekkenInbandControl.dropped;
+		}
+		tekkenInbandControl.queue.emplace_back(peer, bytes);
+		tekkenInbandControl.sizes.push_back((size_t)length);
+		++tekkenInbandControl.received;
+	}
+	return InbandHead::Native;  // Bounded per call; the rest waits for the next poll.
+}
+
+// v0.6: host controls queued BEHIND native datagrams. At a round end both games
+// are frozen and read nothing, so the post-round agreement waited behind the
+// opponent's last native packets until both sides failed (crash to menu). Take
+// them out wherever they are; native datagrams stay exactly in order.
+static void TakeQueuedTekkenInbandControl(void *pdp_sock) {
+	if (!pdp_sock) return;
+	for (int budget = 0; budget < 32; ++budget) {
+		Tekken6Rollback::RelayControlDatagram::Bytes bytes;
+		Tekken6Rollback::OnlineInbox::MAC peer{};
+		int port = 0, length = (int)bytes.size();
+		static const char magic[4] = {'T', '6', 'R', 'C'};
+		if (aemu_post_office_pdp_take_marked(pdp_sock, magic, reinterpret_cast<char *>(peer.data()), &port,
+				reinterpret_cast<char *>(bytes.data()), &length) != AEMU_POSTOFFICE_CLIENT_OK) return;
+		if (Tekken6Chat::Wire::IsChat(bytes.data(), (size_t)length)) { QueueTekkenRoomChat(peer, bytes.data(), length); continue; }
+		std::lock_guard<std::mutex> lock(tekkenInbandControl.mutex);
+		if (!IsTekkenInbandControl(bytes.data(), length)) { ++tekkenInbandControl.rejected; continue; }
+		if (tekkenInbandControl.queue.size() >= TEKKEN_INBAND_QUEUE) {
+			tekkenInbandControl.queue.pop_front(); tekkenInbandControl.sizes.pop_front(); ++tekkenInbandControl.dropped;
+		}
+		tekkenInbandControl.queue.emplace_back(peer, bytes);
+		tekkenInbandControl.sizes.push_back((size_t)length);
+		++tekkenInbandControl.received;
+		++tekkenInbandControl.behindNative;
+	}
+}
+
+// v0.8 LOBBY room chat (Tekken 6 only; see Core/Tekken6Chat.h). The CPU thread
+// owns every relay send and receive; the UI thread only queues text and reads
+// the history and status under the mutex.
+struct TekkenRoomChatRuntime {
+	std::mutex mutex;
+	Tekken6Chat::RoomTracker tracker;
+	Tekken6Chat::RoomChat room;
+	std::deque<std::pair<Tekken6Chat::MAC, std::vector<uint8_t>>> inbound;
+	double nextEvaluate = 0.0, reportAt = 0.0;
+	u64 diverted = 0, sendFailures = 0;
+	int reportedState = -1, reportedRooms = -1;
+	bool reportDirty = false;
+};
+static TekkenRoomChatRuntime tekkenRoomChat;
+static constexpr size_t TEKKEN_ROOM_CHAT_INBOUND = 32;
+
+// Off: Tekken 6 rooms turned out to be their own Ad Hoc groups, so LOBBY is
+// the server's chat for that group (proAdhoc.cpp), which also reaches players
+// on original PPSSPP. The direct peer-to-peer path stays only as tested code;
+// the T6RC lift below still keeps any such datagram away from the game.
+static constexpr bool TEKKEN_PEER_ROOM_CHAT = false;
+static bool TekkenRoomChatTransport() {
+	return TEKKEN_PEER_ROOM_CHAT && tekkenRoomChatGame.load(std::memory_order_relaxed) && serverHasRelay && netAdhocInited;
+}
+// Any T6RC datagram is lifted out of the game's receive path: with rollback on
+// (host controls), or in Tekken 6 at all (room chat), whatever the settings.
+static bool TekkenInbandLiftEnabled() {
+	return (g_Config.bEnableTekken6Rollback || tekkenRoomChatGame.load(std::memory_order_relaxed)) && serverHasRelay;
+}
+static void QueueTekkenRoomChat(const Tekken6Rollback::OnlineInbox::MAC &peer, const u8 *bytes, int length) {
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	++tekkenRoomChat.diverted;
+	if (tekkenRoomChat.inbound.size() >= TEKKEN_ROOM_CHAT_INBOUND) tekkenRoomChat.inbound.pop_front();
+	Tekken6Chat::MAC from; memcpy(from.data(), peer.data(), from.size());
+	tekkenRoomChat.inbound.emplace_back(from, std::vector<uint8_t>(bytes, bytes + length));
+}
+static void NoteTekkenRoomChatSend(const SceNetEtherAddr *to, u16 port) {
+	if (!to || !TekkenRoomChatTransport() || isZeroMAC(to) || isBroadcastMAC(to) || isLocalMAC(to)) return;
+	SceNetEtherAddr fixed = *to; fixGameMac(&fixed);
+	Tekken6Chat::MAC mac; memcpy(mac.data(), &fixed, mac.size());
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	tekkenRoomChat.tracker.NoteSent(mac, port, time_now_d());
+}
+static void NoteTekkenRoomChatReceive(int socket, const void *source) {
+	if (!source || !TekkenRoomChatTransport()) return;
+	SceNetEtherAddr fixed; memcpy(&fixed, source, sizeof(fixed)); fixGameMac(&fixed);
+	if (isZeroMAC(&fixed) || isBroadcastMAC(&fixed) || isLocalMAC(&fixed)) return;
+	Tekken6Chat::MAC mac; memcpy(mac.data(), &fixed, mac.size());
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	tekkenRoomChat.tracker.NoteReceived(mac, socket, time_now_d());
+}
+static uint64_t TekkenRoomChatNonce() {
+	static std::mt19937_64 random(((uint64_t)std::random_device{}() << 32) ^ (uint64_t)(time_now_d() * 1000000.0) ^ (uint64_t)time(nullptr));
+	uint64_t value = 0;
+	while (!value) value = random();
+	return value;
+}
+// The relay delivers this datagram only to that MAC. It goes out through the
+// game's own receive session for the room partner (relays such as relay-asia
+// reset any extra connection), to the port the game itself sends that peer to.
+static int SendTekkenRoomChat(int socket, const Tekken6Chat::MAC &to, u16 port, const u8 *bytes, size_t size) {
+	if (socket < 1 || socket > MAX_SOCKET || !port) return AEMU_POSTOFFICE_CLIENT_UNKNOWN;
+	AdhocSocket *internal = adhocSockets[socket - 1];
+	if (!internal || internal->type != SOCK_PDP || !internal->postofficeHandle || OwnedRelaySenderValid(ownedRelaySender, socket - 1))
+		return AEMU_POSTOFFICE_CLIENT_UNKNOWN;
+	const auto *session = static_cast<const pdp_session *>(internal->postofficeHandle);
+	if (session->dead || session->abort) return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	if (session->sending || session->recving) return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+	SceNetEtherAddr peer; memcpy(&peer, to.data(), sizeof(peer)); fixGameMac(&peer);
+	return pdp_send(internal->postofficeHandle, reinterpret_cast<const char *>(&peer), offset_port_simple(port),
+		reinterpret_cast<const char *>(bytes), (int)size, true);
+}
+static void WriteTekkenRoomChatReport(double now) {
+	json::JsonWriter j;
+	j.begin();
+	{
+		std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+		const auto status = tekkenRoomChat.room.Status(now);
+		const auto &stats = tekkenRoomChat.room.GetStats();
+		const auto peer = tekkenRoomChat.room.Peer();
+		SceNetEtherAddr mac; memcpy(&mac, peer.data(), sizeof(mac));
+		j.writeString("app", ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION);
+		j.writeString("discID", g_paramSFO.GetDiscID());
+		{
+			const auto *group = reinterpret_cast<const char *>(parameter.group_name.data);
+			j.writeString("group", std::string(group, strnlen(group, ADHOCCTL_GROUPNAME_LEN)));
+		}
+		j.writeInt("lobbyState", (int)status.state);
+		j.writeString("peer", tekkenRoomChat.room.InRoom() ? mac2str(&mac) : std::string());
+		j.writeString("peerName", status.peerName);
+		j.writeUint("rooms", (u32)stats.rooms);
+		j.writeUint("confirmedRooms", (u32)stats.confirmedRooms);
+		j.writeUint("sent", (u32)stats.sent);
+		j.writeUint("received", (u32)stats.received);
+		j.writeUint("rejected", (u32)stats.rejected);
+		j.writeUint("rateLimited", (u32)stats.rateLimited);
+		j.writeUint("hellosSent", (u32)stats.hellosSent);
+		j.writeUint("hellosReceived", (u32)stats.hellosReceived);
+		j.writeUint("diverted", (u32)tekkenRoomChat.diverted);
+		j.writeUint("sendFailures", (u32)tekkenRoomChat.sendFailures);
+		j.pushArray("trackedPeers");
+		for (const auto &row : tekkenRoomChat.tracker.Stats(now)) {
+			SceNetEtherAddr tracked; memcpy(&tracked, row.peer.data(), sizeof(tracked));
+			j.pushDict();
+			j.writeString("mac", mac2str(&tracked));
+			j.writeUint("sent3s", (u32)row.sent);
+			j.writeUint("received3s", (u32)row.received);
+			j.writeFloat("twoWaySeconds", row.twoWaySeconds);
+			j.pop();
+		}
+		j.pop();
+	}
+	j.end();
+	File::WriteStringToFile(true, j.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "tekken6-room-chat.json");
+}
+// CPU thread, from the game's own receive calls (live only, never a replay).
+static void PumpTekkenRoomChat() {
+	if (!TekkenRoomChatTransport()) return;
+	const double now = time_now_d();
+	const int64_t wall = (int64_t)time(nullptr);
+	Tekken6Chat::RoomTracker::Room room;
+	bool evaluate = false;
+	{
+		std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+		while (!tekkenRoomChat.inbound.empty()) {
+			const auto entry = std::move(tekkenRoomChat.inbound.front());
+			tekkenRoomChat.inbound.pop_front();
+			tekkenRoomChat.room.Receive(entry.first, entry.second.data(), entry.second.size(), now, wall);
+		}
+		if (now >= tekkenRoomChat.nextEvaluate) {
+			tekkenRoomChat.nextEvaluate = now + 0.25;
+			room = tekkenRoomChat.tracker.Evaluate(now);
+			evaluate = true;
+		}
+	}
+	if (evaluate) {
+		bool onServer = false;
+		std::string name;
+		if (room.kind == Tekken6Chat::RoomTracker::Room::Kind::One) {
+			std::lock_guard<std::recursive_mutex> guard(peerlock);
+			SceNetEtherAddr mac; memcpy(&mac, room.peer.data(), sizeof(mac));
+			if (const SceNetAdhocctlPeerInfo *peer = findFriend(&mac)) {
+				onServer = true;
+				const char *nick = reinterpret_cast<const char *>(peer->nickname.data);
+				name.assign(nick, strnlen(nick, ADHOCCTL_NICKNAME_LEN));
+			}
+		}
+		std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+		tekkenRoomChat.room.SetLocalName(g_Config.sNickName);
+		tekkenRoomChat.room.Update(room, onServer, name, now, wall, TekkenRoomChatNonce());
+	}
+	bool report = false;
+	{
+		std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+		for (int budget = 0; budget < 2; ++budget) {
+			Tekken6Chat::Wire::Bytes bytes; size_t size = 0;
+			Tekken6Chat::MAC to; int socket = 0; u16 port = 0;
+			if (!tekkenRoomChat.room.Next(now, &bytes, &size, &to, &socket, &port)) break;
+			if (SendTekkenRoomChat(socket, to, port, bytes.data(), size) != AEMU_POSTOFFICE_CLIENT_OK) {
+				++tekkenRoomChat.sendFailures;
+				break;
+			}
+			tekkenRoomChat.room.Commit(now, wall);
+		}
+		// A small diagnostics file when the room state changes (never per frame).
+		const int state = (int)tekkenRoomChat.room.Status(now).state;
+		const int rooms = (int)tekkenRoomChat.room.GetStats().rooms;
+		if (state != tekkenRoomChat.reportedState || rooms != tekkenRoomChat.reportedRooms) {
+			if (tekkenRoomChat.reportedState >= 0) {
+				INFO_LOG(Log::sceNet, "Tekken 6 room chat: state %d -> %d (rooms %d)", tekkenRoomChat.reportedState, state, rooms);
+			}
+			tekkenRoomChat.reportedState = state; tekkenRoomChat.reportedRooms = rooms;
+			tekkenRoomChat.reportDirty = true;
+		}
+		if (tekkenRoomChat.reportDirty && now >= tekkenRoomChat.reportAt) {
+			tekkenRoomChat.reportDirty = false;
+			tekkenRoomChat.reportAt = now + 2.0;
+			report = true;
+		}
+	}
+	if (report) WriteTekkenRoomChatReport(now);
+}
+static void ResetTekkenRoomChat() {
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	tekkenRoomChat.room.Reset((int64_t)time(nullptr));
+	tekkenRoomChat.tracker.Reset();
+	tekkenRoomChat.inbound.clear();
+}
+
+bool __NetAdhocTekkenRoomChatGame() {
+	return tekkenRoomChatGame.load(std::memory_order_relaxed);
+}
+TekkenLobbyChatStatus __NetAdhocTekkenLobbyStatus() {
+	TekkenLobbyChatStatus out;
+	out.relay = serverHasRelay;
+	out.adhoc = netAdhocInited && tekkenRoomChatGame.load(std::memory_order_relaxed);
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	out.status = tekkenRoomChat.room.Status(time_now_d());
+	out.canSend = out.relay && out.adhoc && tekkenRoomChat.room.CanSend();
+	return out;
+}
+Tekken6Chat::SendResult __NetAdhocTekkenSendLobby(std::string_view text) {
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	const auto result = tekkenRoomChat.room.Queue(text, time_now_d());
+	const int64_t wall = (int64_t)time(nullptr);
+	if (result == Tekken6Chat::SendResult::RATE_LIMITED)
+		tekkenRoomChat.room.AddInfo("Slow down: wait a moment before sending again.", wall);
+	else if (result == Tekken6Chat::SendResult::NO_ROOM || result == Tekken6Chat::SendResult::NOT_READY)
+		tekkenRoomChat.room.AddInfo("Not sent: you are not in a confirmed match room.", wall);
+	return result;
+}
+std::vector<ChatLogEntry> __NetAdhocTekkenLobbyLog() {
+	std::vector<ChatLogEntry> out;
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	for (const auto &entry : tekkenRoomChat.room.Log()) out.push_back(ChatLogEntry{entry.text, (time_t)entry.timestamp});
+	return out;
+}
+int __NetAdhocTekkenLobbyChangeID() {
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	return tekkenRoomChat.room.ChangeID();
+}
+void __NetAdhocTekkenServerChat(std::string_view name, std::string_view text) {
+	if (!tekkenRoomChatGame.load(std::memory_order_relaxed)) return;
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	tekkenRoomChat.room.MirrorServerChat(name, text, (int64_t)time(nullptr));
+}
+int __NetAdhocTekkenLobbyIncoming() {
+	std::lock_guard<std::mutex> lock(tekkenRoomChat.mutex);
+	return tekkenRoomChat.room.IncomingCount();
+}
+
+void *__NetAdhocTekkenSenderRelaySession() {
+	if (ownedSenderHandle) return ownedSenderHandle;
+	for (int i = 0; i < MAX_SOCKET; ++i) {
+		const auto &witness = nativeSenderWitness[i];
+		const AdhocSocket *socket = adhocSockets[i];
+		if (witness.socket && socket && (uintptr_t)socket == witness.socket && socket->type == SOCK_PDP && socket->postofficeHandle)
+			return socket->postofficeHandle;
+	}
+	return nullptr;
+}
+
+std::array<u64, 5> __NetAdhocTekkenInbandControlStats() {
+	std::lock_guard<std::mutex> lock(tekkenInbandControl.mutex);
+	return {tekkenInbandControl.sent, tekkenInbandControl.received, tekkenInbandControl.dropped, tekkenInbandControl.rejected,
+		tekkenInbandControl.behindNative};
+}
+static void StopTekkenRollbackControl(uint64_t token) {
+	std::lock_guard<std::mutex> lock(tekkenRelayControl.mutex);
+	if (!token || token == tekkenRelayControl.token) tekkenRelayControl.Close();
+}
+static bool OpenTekkenRollbackControl(uint64_t token, const Tekken6Rollback::OnlineInbox::Route &route) {
+	auto &control = tekkenRelayControl;
+	if (!g_Config.bEnableTekken6Rollback || !g_Config.bEnableWlan || !serverHasRelay || !netAdhocInited ||
+		route.socket < 1 || route.socket > MAX_SOCKET || !adhocSockets[route.socket - 1] ||
+		adhocSockets[route.socket - 1]->type != SOCK_PDP || !route.ControlEpoch()) return false;
+	if (control.channel && (control.token != token || control.epoch != route.epoch)) control.Close();
+	if (control.channel) return control.channel->MaintainConnection();
+	const u16 localPort = Tekken6Rollback::RelayControlDatagram::CONTROL_PORT;
+	const u16 peerPort = localPort;
+	if (!localPort || !peerPort) return false;
+	for (const auto *socket : adhocSockets) {
+		if (socket && ((socket->type == SOCK_PDP && offset_port_simple(socket->data.pdp.lport) == localPort) ||
+			(socket->type == SOCK_PTP && offset_port_simple(socket->data.ptp.lport) == localPort))) return false;
+	}
+	SceNetEtherAddr local; getLocalMac(&local);
+	SceNetEtherAddr peer; memcpy(&peer, route.peer.data(), sizeof(peer)); fixGameMac(&peer);
+	GGPORollback::RelayControlChannel::MAC localMAC, peerMAC;
+	memcpy(localMAC.data(), &local, sizeof(local)); memcpy(peerMAC.data(), &peer, sizeof(peer));
+	auto channel = std::make_unique<GGPORollback::RelayControlChannel>();
+	if (!channel->Open(g_adhocServerIP.in.sin_addr.s_addr, htons(AEMU_POSTOFFICE_PORT), localMAC, localPort,
+		peerMAC, peerPort, route.ControlRoom(), route.ControlEpoch())) return false;
+	control.channel = std::move(channel); control.token = token; control.epoch = route.epoch;
+	return true;
+}
+static void *TekkenInbandSession(const Tekken6Rollback::OnlineInbox::Route &route) {
+	if (!g_Config.bEnableTekken6Rollback || !serverHasRelay || route.socket < 1 || route.socket > MAX_SOCKET) return nullptr;
+	const AdhocSocket *socket = adhocSockets[route.socket - 1];
+	if (!socket || socket->type != SOCK_PDP || !socket->postofficeHandle) return nullptr;
+	const auto *session = static_cast<const pdp_session *>(socket->postofficeHandle);
+	if (session->dead || session->abort || session->sending || session->recving) return nullptr;
+	return socket->postofficeHandle;
+}
+static Tekken6Rollback::OnlineInbox::MAC TekkenControlPeer(const Tekken6Rollback::OnlineInbox::Route &route) {
+	SceNetEtherAddr peer; memcpy(&peer, route.peer.data(), sizeof(peer)); fixGameMac(&peer);
+	Tekken6Rollback::OnlineInbox::MAC out; memcpy(out.data(), &peer, out.size());
+	return out;
+}
+// Send through the game's receive session to the peer's same receive port.
+static TekkenRollbackControlSend SendTekkenInbandControl(const Tekken6Rollback::OnlineInbox::Route &route, const uint8_t *bytes, size_t size) {
+	void *handle = TekkenInbandSession(route);
+	if (!handle) return TekkenRollbackControlSend::Unavailable;
+	Tekken6Rollback::RelayControlDatagram::Bytes packet;
+	size_t written = 0;
+	if (!Tekken6Rollback::RelayControlDatagram::Encode(route.ControlRoom(), route.ControlEpoch(), bytes, size, &packet, &written))
+		return TekkenRollbackControlSend::Unavailable;
+	const auto peer = TekkenControlPeer(route);
+	const u16 port = (u16)static_cast<const pdp_session *>(handle)->pdp_port;
+	const int status = pdp_send(handle, reinterpret_cast<const char *>(peer.data()), port,
+		reinterpret_cast<const char *>(packet.data()), (int)written, true);
+	if (status == AEMU_POSTOFFICE_CLIENT_OK) {
+		std::lock_guard<std::mutex> lock(tekkenInbandControl.mutex);
+		++tekkenInbandControl.sent;
+		return TekkenRollbackControlSend::Sent;
+	}
+	return status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK ? TekkenRollbackControlSend::WouldBlock : TekkenRollbackControlSend::Unavailable;
+}
+TekkenRollbackControlSend __NetAdhocSendTekkenRollbackControl(uint64_t token, const uint8_t *bytes, size_t size) {
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (!tekkenInputInbox.RouteForSend(token, pdpCheckpointEpoch.load(), &route)) return TekkenRollbackControlSend::Unavailable;
+	// Every relay forwards the game's own sessions; the dedicated port is a
+	// second path for relays that allow it (and for older builds). Always send
+	// both: Test 79 skipped the in-game copy after any dedicated delivery, but
+	// a relay that keeps the dedicated session for ~5 s at a time delivers one
+	// way only, and a carried-over round then missed its start (back to menu).
+	const auto inband = SendTekkenInbandControl(route, bytes, size);
+	std::lock_guard<std::mutex> lock(tekkenRelayControl.mutex);
+	auto dedicated = TekkenRollbackControlSend::Unavailable;
+	if (OpenTekkenRollbackControl(token, route) && tekkenInputInbox.RouteForSend(token, pdpCheckpointEpoch.load(), &route)) {
+		const auto status = tekkenRelayControl.channel->Send(bytes, size);
+		dedicated = status == GGPORollback::RelayControlChannel::SendResult::Sent ? TekkenRollbackControlSend::Sent :
+			status == GGPORollback::RelayControlChannel::SendResult::WouldBlock ? TekkenRollbackControlSend::WouldBlock : TekkenRollbackControlSend::Unavailable;
+	}
+	if (inband == TekkenRollbackControlSend::Sent || dedicated == TekkenRollbackControlSend::Sent) return TekkenRollbackControlSend::Sent;
+	if (inband == TekkenRollbackControlSend::WouldBlock || dedicated == TekkenRollbackControlSend::WouldBlock) return TekkenRollbackControlSend::WouldBlock;
+	return TekkenRollbackControlSend::Unavailable;
+}
+bool __NetAdhocPopTekkenRollbackControl(uint64_t token, Tekken6Rollback::OnlineInbox::ControlPacket *out) {
+	if (!out) return false;
+	const u64 epoch = pdpCheckpointEpoch.load();
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (!tekkenInputInbox.RouteForSend(token, epoch, &route)) return false;
+	if (void *handle = TekkenInbandSession(route)) {
+		if (DivertTekkenInbandControl(handle) == InbandHead::Native) TakeQueuedTekkenInbandControl(handle);
+	}
+	{
+		const auto peer = TekkenControlPeer(route);
+		std::lock_guard<std::mutex> lock(tekkenInbandControl.mutex);
+		while (!tekkenInbandControl.queue.empty()) {
+			const auto entry = tekkenInbandControl.queue.front();
+			const size_t length = tekkenInbandControl.sizes.front();
+			tekkenInbandControl.queue.pop_front(); tekkenInbandControl.sizes.pop_front();
+			const uint8_t *body = nullptr; size_t bodySize = 0;
+			if (entry.first != peer || !Tekken6Rollback::RelayControlDatagram::Decode(route.ControlRoom(), route.ControlEpoch(),
+				entry.second.data(), length, &body, &bodySize) || bodySize > out->bytes.size()) {
+				++tekkenInbandControl.rejected;  // Stale scope or another opponent.
+				continue;
+			}
+			Tekken6Rollback::OnlineInbox::ControlPacket result;
+			std::copy_n(body, bodySize, result.bytes.begin()); result.size = bodySize;
+			result.receivedUs = (uint64_t)(time_now_d() * 1000000.0);
+			*out = result;
+			return true;
+		}
+	}
+	std::lock_guard<std::mutex> lock(tekkenRelayControl.mutex);
+	if (!OpenTekkenRollbackControl(token, route)) return false;
+	Tekken6Rollback::OnlineInbox::ControlPacket result;
+	if (tekkenRelayControl.channel->Receive(&result.bytes, &result.size) != GGPORollback::RelayControlChannel::ReceiveResult::Packet) return false;
+	if (!tekkenInputInbox.RouteForSend(token, pdpCheckpointEpoch.load(), &route)) return false;
+	result.receivedUs = (uint64_t)(time_now_d() * 1000000.0);
+	*out = result;
+	return true;
+}
+
 static void handle_relay_connect_failure() {
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
 	if (!trackingRelayFailure) {
@@ -695,6 +2630,293 @@ static void handle_relay_connect_success() {
 	trackingRelayFailure = false;
 }
 
+bool __NetAdhocArmTekkenRoundWire(uint64_t token, const Tekken6Rollback::RoundInputDatagram::Session &session, u32 epoch) {
+	if (!Core_IsExecutionBoundary() || pdpEffects || !serverHasRelay ||
+		!Tekken6Rollback::OwnsAgreedRoundReset(token, session, epoch) ||
+		!epoch || session == Tekken6Rollback::RoundInputDatagram::Session{}) return false;
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (!tekkenInputInbox.RouteForSend(token, pdpCheckpointEpoch.load(), &route) ||
+		epoch != route.ControlEpoch() + 1 || !epoch) return false;
+	tekkenRoundWire = {};
+	tekkenRoundWire.transportEpoch = pdpCheckpointEpoch.load(); tekkenRoundWire.token = token;
+	tekkenRoundWire.session = session; tekkenRoundWire.peer = route.peer;
+	tekkenRoundWire.epoch = epoch; tekkenRoundWire.socket = route.socket;
+	roundWirePeerMac.store(PackMac(route.peer.data())); roundWirePeerEpoch.store(tekkenRoundWire.transportEpoch);
+	return true;
+}
+bool __NetAdhocActivateTekkenRoundWire(uint64_t token) {
+	if (!Core_IsExecutionBoundary() || !tekkenRoundWire.Live() ||
+		tekkenRoundWire.token != token || tekkenRoundWire.receiveEnabled) return false;
+	tekkenRoundWire.receiveEnabled = true; return true;
+}
+std::array<u64, 4> __NetAdhocTekkenRoundWireStats() {
+	return {tekkenRoundWire.Live() ? tekkenRoundWire.epoch : 0,
+		tekkenRoundWire.sent, tekkenRoundWire.received, tekkenRoundWire.discarded};
+}
+TekkenRoundWireIngressDiagnostics __NetAdhocTekkenRoundWireIngressDiagnostics() {
+	auto diagnostics = tekkenRoundWire.ingress;
+	diagnostics.liveEpoch = tekkenRoundWire.Live() ? tekkenRoundWire.epoch : 0;
+	diagnostics.selectedSocket = tekkenRoundWire.socket;
+	return diagnostics;
+}
+
+std::vector<std::array<s64, 16>> __NetAdhocTekkenRelaySocketDiagnostics() {
+	std::vector<std::array<s64, 16>> rows;
+	for (int i = 0; i < MAX_SOCKET; ++i) {
+		const auto *socket = adhocSockets[i];
+		if (!socket || socket->type != SOCK_PDP) continue;
+		const auto *session = RelaySessionInfo(socket);
+		if (!session) continue;
+		s64 availableBytes = -1;
+		if (session->sock >= 0 && !session->dead && !session->abort) {
+#if PPSSPP_PLATFORM(WINDOWS)
+			u_long available = 0;
+			if (!ioctlsocket(session->sock, FIONREAD, &available)) availableBytes = available;
+#else
+			int available = 0;
+			if (!ioctl(session->sock, FIONREAD, &available)) availableBytes = available;
+#endif
+		}
+		s64 frontPayloadBytes = -1;
+		const int capacity = sizeof(session->recv_ring_buf);
+		if (session->recv_ring_buf_start >= 0 && session->recv_ring_buf_start < capacity &&
+			session->recv_ring_buf_used >= (int)sizeof(aemu_postoffice_pdp) && session->recv_ring_buf_used <= capacity) {
+			aemu_postoffice_pdp header{};
+			for (size_t j = 0; j < sizeof(header); ++j)
+				reinterpret_cast<char *>(&header)[j] = session->recv_ring_buf[(session->recv_ring_buf_start + j) % capacity];
+			frontPayloadBytes = header.size;
+		}
+		rows.push_back({i + 1, tekkenRoundWire.socket == i + 1 ? 1 : 0,
+			OwnedRelaySenderValid(ownedRelaySender, i) ? 1 : 0, session->sock, (u16)session->pdp_port,
+			session->dead ? 1 : 0, session->abort ? 1 : 0, session->sending ? 1 : 0, session->recving ? 1 : 0,
+			session->recv_ring_buf_start, session->recv_ring_buf_used, session->buffered_data,
+			session->bytes_till_next_header, session->last_block_size, availableBytes, frontPayloadBytes});
+	}
+	return rows;
+}
+
+std::vector<std::array<s64, 16>> __NetAdhocTekkenRelayTCPDiagnostics() {
+	std::vector<std::array<s64, 16>> rows;
+	for (int i = 0; i < MAX_SOCKET; ++i) {
+		const auto *socket = adhocSockets[i];
+		if (!socket || socket->type != SOCK_PDP) continue;
+		const auto *session = RelaySessionInfo(socket);
+		if (!session) continue;
+		std::array<s64, 16> row;
+		row.fill(-1);
+		row[0] = i + 1; row[1] = session->sock;
+#if PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(LINUX)
+		if (session->sock >= 0 && !session->dead && !session->abort) {
+			tcp_info info{};
+			socklen_t size = sizeof(info);
+			if (!getsockopt(session->sock, IPPROTO_TCP, TCP_INFO, &info, &size)) {
+				row[2] = size;
+				if (size >= offsetof(tcp_info, tcpi_total_retrans) + sizeof(info.tcpi_total_retrans)) {
+					row[3] = info.tcpi_state; row[4] = info.tcpi_unacked;
+					row[5] = info.tcpi_lost; row[6] = info.tcpi_retrans;
+					row[7] = info.tcpi_total_retrans; row[8] = info.tcpi_rtt;
+					row[9] = info.tcpi_last_data_sent; row[10] = info.tcpi_last_data_recv;
+					row[11] = info.tcpi_last_ack_recv;
+				}
+#if PPSSPP_PLATFORM(ANDROID)
+				// Older kernels may return only the original TCP_INFO prefix.
+				if (size >= offsetof(tcp_info, tcpi_bytes_received) + sizeof(info.tcpi_bytes_received)) {
+					row[13] = info.tcpi_bytes_acked; row[14] = info.tcpi_bytes_received;
+				}
+				if (size >= offsetof(tcp_info, tcpi_notsent_bytes) + sizeof(info.tcpi_notsent_bytes))
+					row[15] = info.tcpi_notsent_bytes;
+#endif
+			} else {
+				row[2] = -2;
+			}
+#ifdef TIOCOUTQ
+			int queued = 0;
+			if (!ioctl(session->sock, TIOCOUTQ, &queued)) row[12] = queued;
+#endif
+		}
+#endif
+		rows.push_back(row);
+	}
+	return rows;
+}
+
+// v1.0.4 crowded Battle Lobby. The relay closes a session once ~500 KB waits
+// for it, and in a full lobby every player sends to every other several times
+// a second. The game reads relay data only through its own receive calls, so
+// while it is busy (or reads slower than a crowded lobby sends) the data piled
+// up on the relay until it dropped us. This thread keeps every relay session
+// read into the client buffer; a full buffer drops the oldest queued lobby
+// datagrams instead (see aemu_post_office_pdp_pump). It also writes
+// tekken6-relay-lobby.json so a crowded-lobby test shows what happened.
+struct RelayPumpEvent {
+	double atSeconds;
+	std::string time;
+	u16 port;
+	std::string what;
+};
+static std::thread relayPumpThread;
+static std::atomic<bool> relayPumpRunning{false};
+static std::mutex relayPumpStartMutex;
+
+static std::atomic<int> netSimDelayMs{0};
+
+int __NetAdhocNetSimDelayMs() {
+	return netSimDelayMs.load();
+}
+
+static std::string RelayPumpClock() {
+	const time_t now = time(nullptr);
+	struct tm local{};
+#ifdef _WIN32
+	localtime_s(&local, &now);
+#else
+	localtime_r(&now, &local);
+#endif
+	char text[32];
+	strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local);
+	return text;
+}
+
+static void RelayPumpLoop() {
+	SetCurrentThreadName("RelayPump");
+	// Writing tekken6-relay-lobby.json goes through Android scoped storage
+	// (JNI) when the memory stick is a content URI; an unattached thread aborts
+	// in getEnv() (v1.0.5 test crash on entering the Battle Lobby, 2026-11-11).
+	AndroidJNIThreadContext jniContext;
+	struct Seen { bool live = false; struct aemu_post_office_pdp_stats stats{}; };
+	std::vector<Seen> seen(NUM_PDP_SESSIONS);
+	std::deque<RelayPumpEvent> events;
+	const double started = time_now_d();
+	double nextReport = started + 5.0;
+	u64 pumpCalls = 0, lockBusy = 0;
+	bool wroteIdle = false;
+	int simDelay = -1, simLoss = -1;
+	while (relayPumpRunning.load()) {
+		const int pumped = aemu_post_office_pdp_pump();
+		aemu_post_office_netsim_tick();
+		++pumpCalls;
+		if (pumped < 0) ++lockBusy;
+		const double now = time_now_d();
+		{
+			// Network test simulator (off unless ppsspp.ini sets NetSim*).
+			const int base = std::clamp(g_Config.iNetSimBaseMs, 0, 2000);
+			const int spike = std::clamp(g_Config.iNetSimSpikeMs, 0, 2000);
+			const int period = std::max(1, g_Config.iNetSimPeriodSeconds);
+			const int spikeSeconds = std::clamp(g_Config.iNetSimSpikeSeconds, 0, period);
+			const bool inSpike = spike > 0 && fmod(now - started, (double)period) < spikeSeconds;
+			const int delay = base + (inSpike ? spike : 0);
+			const int loss = std::clamp(g_Config.iNetSimLossPermille, 0, 1000);
+			if (delay != simDelay || loss != simLoss) {
+				aemu_post_office_set_send_netsim(delay, loss);
+				if (simDelay >= 0 || delay != 0 || loss != 0) {
+					NOTICE_LOG(Log::sceNet, "Network test simulator: send delay %d ms, resend %d per mille", delay, loss);
+					events.push_back({now - started, RelayPumpClock(), 0, StringFromFormat("network test simulator: send delay %d ms, resend %d per mille", delay, loss)});
+					while (events.size() > 64) events.pop_front();
+				}
+				simDelay = delay;
+				simLoss = loss;
+				netSimDelayMs.store(delay);
+			}
+		}
+		if (now >= nextReport) {
+			nextReport = now + 5.0;
+			auto addEvent = [&](u16 port, std::string what) {
+				NOTICE_LOG(Log::sceNet, "Relay lobby: port %u %s", (unsigned)port, what.c_str());
+				events.push_back({now - started, RelayPumpClock(), port, std::move(what)});
+				while (events.size() > 64) events.pop_front();
+			};
+			json::JsonWriter j;
+			j.begin();
+			j.writeString("app", ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION);
+			j.writeString("time", RelayPumpClock());
+			j.writeFloat("uptimeSeconds", now - started);
+			j.writeUint("pumpCalls", (u32)pumpCalls);
+			j.writeUint("lockBusy", (u32)lockBusy);
+			j.writeUint("revives", aemu_post_office_pdp_revives());
+			int live = 0;
+			j.pushArray("sessions");
+			for (int i = 0; i < NUM_PDP_SESSIONS; ++i) {
+				struct aemu_post_office_pdp_stats stats{};
+				const bool isLive = aemu_post_office_pdp_stats_at(i, &stats);
+				Seen &before = seen[i];
+				if (isLive) {
+					++live;
+					if (!before.live) {
+						addEvent(stats.port, "opened");
+					} else {
+						if (stats.dropped_datagrams > before.stats.dropped_datagrams)
+							addEvent(stats.port, StringFromFormat("buffer full: dropped %u old lobby datagrams (%u bytes) in 5 s",
+								stats.dropped_datagrams - before.stats.dropped_datagrams, stats.dropped_bytes - before.stats.dropped_bytes));
+						if (stats.failures > before.stats.failures)
+							addEvent(stats.port, StringFromFormat("relay connection closed or broke (%u so far)", stats.failures));
+						if (stats.dead && !before.stats.dead)
+							addEvent(stats.port, "session ended");
+					}
+					j.pushDict();
+					j.writeInt("slot", i);
+					j.writeUint("port", stats.port);
+					j.writeBool("dead", stats.dead);
+					j.writeInt("queuedBytes", stats.queued_bytes);
+					j.writeInt("peakQueuedBytes", stats.peak_queued_bytes);
+					j.writeInt("limitBytes", stats.limit_bytes);
+					j.writeUint("droppedDatagrams", stats.dropped_datagrams);
+					j.writeUint("droppedBytes", stats.dropped_bytes);
+					j.writeUint("receivedBytes", stats.received_bytes);
+					j.writeUint("pumpedBytes", stats.pumped_bytes);
+					j.writeUint("failures", stats.failures);
+					j.pop();
+				} else if (before.live) {
+					addEvent(before.stats.port, "closed by the game");
+				}
+				before.live = isLive;
+				if (isLive) before.stats = stats;
+			}
+			j.pop();
+			j.writeInt("liveSessions", live);
+			j.pushArray("events");
+			for (const auto &event : events) {
+				j.pushDict();
+				j.writeString("time", event.time);
+				j.writeFloat("atSeconds", event.atSeconds);
+				j.writeUint("port", event.port);
+				j.writeString("what", event.what);
+				j.pop();
+			}
+			j.pop();
+			j.end();
+			// Only while relay sessions exist, plus once after the last closes.
+			if (live > 0 || !wroteIdle) {
+				File::WriteStringToFile(true, j.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "tekken6-relay-lobby.json");
+				wroteIdle = live == 0;
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(4));
+	}
+}
+
+static void StartRelayPump() {
+	std::lock_guard<std::mutex> guard(relayPumpStartMutex);
+	if (relayPumpRunning.load()) return;
+	if (relayPumpThread.joinable()) relayPumpThread.join();
+	// T6RC host controls (rollback round agreement, chat) are never dropped.
+	static const char keepMagic[4] = {'T', '6', 'R', 'C'};
+	aemu_post_office_set_pdp_keep_magic(keepMagic);
+	relayPumpRunning.store(true);
+	relayPumpThread = std::thread(RelayPumpLoop);
+}
+
+static void StopRelayPump() {
+	std::lock_guard<std::mutex> guard(relayPumpStartMutex);
+	relayPumpRunning.store(false);
+	if (relayPumpThread.joinable()) relayPumpThread.join();
+}
+
+// Quitting without an emulator shutdown (or a test that only created relay
+// sockets) must not leave a joinable thread behind: that ends the process.
+static struct RelayPumpExitGuard {
+	~RelayPumpExitGuard() { StopRelayPump(); }
+} relayPumpExitGuard;
+
 static void *pdp_postoffice_recover(int idx) {
 	if (relayDisabled) {
 		return NULL;
@@ -715,7 +2937,18 @@ static void *pdp_postoffice_recover(int idx) {
 	getLocalMac(&local_mac);
 
 	int state;
-	internal->postofficeHandle = pdp_create_v4(&addr, (const char *)&local_mac, offset_port_simple(internal->data.pdp.lport), &state);
+	const bool owned = OwnedRelaySenderValid(ownedRelaySender, idx);
+	if (!owned) __NetAdhocInvalidatePdpCheckpoints(__func__);
+	else { addr = ownedRelaySender->endpoint; local_mac = ownedRelaySender->localMAC; }
+	internal->postofficeHandle = pdp_create_v4(&addr, (const char *)&local_mac,
+		owned ? ownedRelaySender->wirePort : offset_port_simple(internal->data.pdp.lport), &state);
+	if (owned) {
+		ownedSenderHandle = internal->postofficeHandle;
+		const auto *session = RelaySessionInfo(internal);
+		ownedSenderHostID = session ? session->identity : -1;
+		if (!OwnedRelaySenderValid(ownedRelaySender, idx)) __NetAdhocInvalidatePdpCheckpoints("Owned sender replacement identity changed");
+		else if (state == AEMU_POSTOFFICE_CLIENT_OK) ++ownedSenderRecoveries;
+	}
 	if (state != AEMU_POSTOFFICE_CLIENT_OK) {
 		ERROR_LOG(Log::sceNet, "%s: failed creating pdp socket on aemu postoffice library, %d", __func__, state);
 		handle_relay_connect_failure();
@@ -727,25 +2960,120 @@ static void *pdp_postoffice_recover(int idx) {
 	return internal->postofficeHandle;
 }
 
+static void pdp_postoffice_retire(int idx, const char *operation) {
+	AdhocSocket *socket = adhocSockets[idx];
+	const u32 pc = currentMIPS ? currentMIPS->pc : 0;
+	pdpRetirementRoundSocket.store(tekkenRoundWire.socket);
+	pdpRetirementContext.store((u64)pc << 32 | (u64)socket->data.pdp.lport << 16 | (u32)(idx + 1));
+	ERROR_LOG(Log::sceNet, "Relay PDP retired by %s: socket=%d port=%u pc=%08x roundSocket=%d epoch=%llu",
+		operation, idx + 1, (unsigned)socket->data.pdp.lport, pc, tekkenRoundWire.socket, (unsigned long long)pdpCheckpointEpoch.load());
+	const bool owned = OwnedRelaySenderValid(ownedRelaySender, idx);
+	if (!owned) __NetAdhocInvalidatePdpCheckpoints(operation);
+	pdp_delete(socket->postofficeHandle);
+	socket->postofficeHandle = nullptr;
+	if (owned) { ownedSenderHandle = nullptr; ownedSenderHostID = -1; ++ownedSenderRetirements; }
+}
+
 static int pdp_peek_next_size_postoffice(int idx) {
+	auto *diagnostics = RoundWireIngressForSocket(idx + 1);
+	if (diagnostics) ++diagnostics->peekCalls;
+	if (OwnedRelaySenderValid(ownedRelaySender, idx)) {
+		if (diagnostics) ++diagnostics->peekErrors;
+		__NetAdhocInvalidatePdpCheckpoints("Owned transmitting socket used for receive preflight");
+		return 0;
+	}
 	AdhocSocket *internal = adhocSockets[idx];
 	void *pdp_sock = pdp_postoffice_recover(idx);
 	if (pdp_sock == NULL) {
+		if (diagnostics) ++diagnostics->peekHandleUnavailable;
+		return 0;
+	}
+	const bool inband = TekkenInbandLiftEnabled();
+	if (inband && DivertTekkenInbandControl(pdp_sock) == InbandHead::Empty) {
+		if (diagnostics) ++diagnostics->peekWouldBlock;
+		return 0;
+	}
+	if (tekkenRoundWire.transportEpoch) {
+		const bool bound = tekkenRoundWire.Live() && tekkenRoundWire.socket == idx + 1;
+		if (bound && !tekkenRoundWire.receiveEnabled) {
+			if (diagnostics) ++diagnostics->peekDisabled;
+			return 0;
+		}
+		for (int budget = 0; budget < 16; ++budget) {
+			// A discard below can expose a host control at the head.
+			if (inband && budget && DivertTekkenInbandControl(pdp_sock) == InbandHead::Empty) {
+				if (diagnostics) ++diagnostics->peekWouldBlock;
+				return 0;
+			}
+			std::array<u8, AEMU_POSTOFFICE_PDP_BLOCK_MAX> bytes;
+			Tekken6Rollback::OnlineInbox::MAC peer{}; int port = 0, length = (int)bytes.size();
+			const int status = pdp_peek_packet(pdp_sock, reinterpret_cast<char *>(peer.data()), &port,
+				reinterpret_cast<char *>(bytes.data()), &length);
+			if (diagnostics) {
+				diagnostics->lastPeekStatus = status;
+				diagnostics->lastPeekBytes = status == AEMU_POSTOFFICE_CLIENT_OK ? length : 0;
+			}
+			if (status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) {
+				if (diagnostics) ++diagnostics->peekWouldBlock;
+				return 0;
+			}
+			if (status != AEMU_POSTOFFICE_CLIENT_OK) {
+				if (diagnostics) {
+					++diagnostics->peekErrors; diagnostics->lastErrorStage = 1; diagnostics->lastErrorStatus = status;
+				}
+				pdp_postoffice_retire(idx, __func__); return 0;
+			}
+			const u8 *payload = nullptr; size_t payloadSize = 0;
+			const bool envelope = Tekken6Rollback::RoundInputDatagram::IsEnvelope(bytes.data(), length);
+			if (bound && peer == tekkenRoundWire.peer && envelope) {
+				if (Tekken6Rollback::RoundInputDatagram::Decode(
+					tekkenRoundWire.session, tekkenRoundWire.epoch, bytes.data(), length, &payload, &payloadSize)) {
+					if (diagnostics) ++diagnostics->peekAccepted;
+					return (int)payloadSize;
+				}
+				if (diagnostics) ++diagnostics->peekDecodeRejected;
+			} else if (bound && envelope && diagnostics) {
+				++diagnostics->peekWrongPeer;
+			}
+			if (!envelope && (!bound || peer != tekkenRoundWire.peer || !Tekken6Rollback::RoundInputDatagram::HasInput(bytes.data(), length))) {
+				if (diagnostics) ++diagnostics->peekAccepted;
+				return length;
+			}
+			if (!envelope && diagnostics) ++diagnostics->peekRawRejected;
+			// Old raw inputs, wrong generations and foreign host envelopes cannot
+			// enter the PSP parser. Bounded draining keeps native polling responsive.
+			const int discardStatus = pdp_recv(pdp_sock, reinterpret_cast<char *>(peer.data()), &port, reinterpret_cast<char *>(bytes.data()), &length, true);
+			if (diagnostics) diagnostics->lastDiscardStatus = discardStatus;
+			if (discardStatus != AEMU_POSTOFFICE_CLIENT_OK) {
+				if (diagnostics) {
+					++diagnostics->discardErrors; diagnostics->lastErrorStage = 2; diagnostics->lastErrorStatus = discardStatus;
+				}
+				return 0;
+			}
+			++tekkenRoundWire.discarded;
+		}
 		return 0;
 	}
 	int peek_status = pdp_peek_next_size(pdp_sock);
 	if (peek_status == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
-		pdp_delete(internal->postofficeHandle);
-		internal->postofficeHandle = NULL;
+		pdp_postoffice_retire(idx, __func__);
 		return 0;
 	}
 	return peek_status;
 }
 
 static int pdp_recv_postoffice(int idx, SceNetEtherAddr *saddr, uint16_t *sport, void *data, int *len) {
+	auto *diagnostics = RoundWireIngressForSocket(idx + 1);
+	if (diagnostics) { ++diagnostics->unwrapCalls; diagnostics->lastCapacity = *len; }
+	if (OwnedRelaySenderValid(ownedRelaySender, idx)) {
+		if (diagnostics) ++diagnostics->unwrapErrors;
+		__NetAdhocInvalidatePdpCheckpoints("Owned transmitting socket used for reception");
+		return SOCKET_ERROR;
+	}
 	AdhocSocket *internal = adhocSockets[idx];
 	void *pdp_sock = pdp_postoffice_recover(idx);
 	if (pdp_sock == NULL) {
+		if (diagnostics) ++diagnostics->unwrapHandleUnavailable;
 		return SOCKET_ERROR;
 	}
 
@@ -753,17 +3081,67 @@ static int pdp_recv_postoffice(int idx, SceNetEtherAddr *saddr, uint16_t *sport,
 	SceNetEtherAddr saddr_copy = {0};
 	int len_copy = *len;
 
-	int pdp_recv_status = pdp_recv(pdp_sock, (char *)&saddr_copy, &sport_copy, (char *)data, &len_copy, true);
+	std::array<u8, AEMU_POSTOFFICE_PDP_BLOCK_MAX> scopedBytes;
+	const bool scoped = tekkenRoundWire.Live() && tekkenRoundWire.socket == idx + 1;
+	if (scoped && !tekkenRoundWire.receiveEnabled) {
+		if (diagnostics) ++diagnostics->unwrapDisabled;
+		return SOCKET_ERROR;
+	}
+	if (scoped) len_copy = (int)scopedBytes.size();
+	// Host controls never reach the PSP receive or its journal.
+	if (TekkenInbandLiftEnabled() && DivertTekkenInbandControl(pdp_sock) == InbandHead::Empty) {
+		if (diagnostics) ++diagnostics->unwrapWouldBlock;
+		return SOCKET_ERROR;
+	}
+	int pdp_recv_status = pdp_recv(pdp_sock, (char *)&saddr_copy, &sport_copy,
+		scoped ? reinterpret_cast<char *>(scopedBytes.data()) : (char *)data, &len_copy, true);
+	if (diagnostics) {
+		diagnostics->lastUnwrapStatus = pdp_recv_status;
+		diagnostics->lastUnwrapBytes = pdp_recv_status == AEMU_POSTOFFICE_CLIENT_OK ? len_copy : 0;
+		if (pdp_recv_status != AEMU_POSTOFFICE_CLIENT_OK && pdp_recv_status != AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) {
+			diagnostics->lastErrorStage = 3; diagnostics->lastErrorStatus = pdp_recv_status;
+		}
+	}
 	if (pdp_recv_status == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
+		if (diagnostics) ++diagnostics->unwrapErrors;
 		handle_relay_connect_failure();
-		pdp_delete(internal->postofficeHandle);
-		internal->postofficeHandle = NULL;
+		pdp_postoffice_retire(idx, __func__);
 		return SOCKET_ERROR;
 	}
 	if (pdp_recv_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) {
+		if (diagnostics) ++diagnostics->unwrapWouldBlock;
 		return SOCKET_ERROR;
 	}
+	if (pdp_recv_status == AEMU_POSTOFFICE_CLIENT_OK && DropMutedReceive(&saddr_copy)) return SOCKET_ERROR;
 
+	if (scoped) {
+		if (pdp_recv_status != AEMU_POSTOFFICE_CLIENT_OK || len_copy <= 0) {
+			if (diagnostics) ++diagnostics->unwrapErrors;
+			return SOCKET_ERROR;
+		}
+		const u8 *payload = scopedBytes.data(); size_t payloadSize = len_copy;
+		if (Tekken6Rollback::RoundInputDatagram::IsEnvelope(payload, payloadSize)) {
+			if (memcmp(&saddr_copy, tekkenRoundWire.peer.data(), 6)) {
+				if (diagnostics) ++diagnostics->unwrapWrongPeer;
+				return SOCKET_ERROR;
+			}
+			if (!Tekken6Rollback::RoundInputDatagram::Decode(
+				tekkenRoundWire.session, tekkenRoundWire.epoch, scopedBytes.data(), len_copy, &payload, &payloadSize)) {
+				if (diagnostics) ++diagnostics->unwrapDecodeRejected;
+				return SOCKET_ERROR;
+			}
+			++tekkenRoundWire.received;
+		} else if (!memcmp(&saddr_copy, tekkenRoundWire.peer.data(), 6) && Tekken6Rollback::RoundInputDatagram::HasInput(payload, payloadSize)) {
+			if (diagnostics) ++diagnostics->unwrapRawRejected;
+			return SOCKET_ERROR;
+		}
+		if (payloadSize > (size_t)*len) {  // Native size preflight used the same peeked datagram.
+			if (diagnostics) ++diagnostics->oversized;
+			return SOCKET_ERROR;
+		}
+		memcpy(data, payload, payloadSize); len_copy = (int)payloadSize;
+		if (diagnostics) ++diagnostics->unwrapAccepted;
+	}
 	*len = len_copy;
 	if (saddr != NULL) {
 		*saddr = saddr_copy;
@@ -774,7 +3152,9 @@ static int pdp_recv_postoffice(int idx, SceNetEtherAddr *saddr, uint16_t *sport,
 	return 0;
 }
 
-int DoBlockingPdpRecv(AdhocSocketRequest& req, s64& result) {
+static int DoBlockingPdpRecvLive(AdhocSocketRequest& req, s64& result) {
+	if (tekkenRoundWire.Live()) tekkenRoundWire.ingress.lastReceiveSocket = req.id;
+	if (auto *diagnostics = RoundWireIngressForSocket(req.id)) ++diagnostics->blockingRecvPolls;
 	auto sock = adhocSockets[req.id - 1];
 	if (!sock) {
 		result = SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
@@ -806,6 +3186,9 @@ int DoBlockingPdpRecv(AdhocSocketRequest& req, s64& result) {
 				break;
 			}
 			if (next_size > *req.length) {
+				if (auto *diagnostics = RoundWireIngressForSocket(req.id)) {
+					++diagnostics->oversized; diagnostics->lastCapacity = *req.length;
+				}
 				// next is larger than current buffer
 				result = SCE_NET_ADHOC_ERROR_NOT_ENOUGH_SPACE;
 				*req.length = next_size;
@@ -856,7 +3239,11 @@ int DoBlockingPdpRecv(AdhocSocketRequest& req, s64& result) {
 	if (ret >= 0 && ret <= *req.length) {
 		sinlen = sizeof(sin);
         memset(&sin, 0, sinlen);
-		ret = recvfrom(pdpsocket.id, (char*)req.buffer, std::max(0, *req.length), MSG_NOSIGNAL, (struct sockaddr*)&sin, &sinlen);
+		{
+			// Kernel write into PSP RAM: must not race a rollback checkpoint.
+			RollbackWriteTracker::HostWriteScope hostWrite(req.buffer, (size_t)std::max(0, *req.length));
+			ret = recvfrom(pdpsocket.id, (char*)req.buffer, std::max(0, *req.length), MSG_NOSIGNAL, (struct sockaddr*)&sin, &sinlen);
+		}
 		// UDP can also receives 0 data, while on TCP receiving 0 data = connection gracefully closed, but not sure whether PDP can send/recv 0 data or not tho
 		*req.length = 0;
 		if (ret >= 0) {
@@ -926,21 +3313,107 @@ int DoBlockingPdpRecv(AdhocSocketRequest& req, s64& result) {
 	return 0;
 }
 
+static void PinOwnedRelaySender(int idx, const SceNetEtherAddr &peer, u16 destinationPort) {
+	// Roles must be witnessed before the effect baseline. Never weaken an old
+	// strict checkpoint because a later SEND happens to fail.
+	if (ownedRelaySender || pdpEffects || !serverHasRelay || !g_Config.bEnableTekken6Rollback) return;
+	const auto inbox = tekkenInputInbox.Status(pdpCheckpointEpoch.load());
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (!tekkenInputInbox.RouteForSend(inbox.token, pdpCheckpointEpoch.load(), &route) || route.socket < 1 || route.socket > MAX_SOCKET || route.socket == idx + 1 ||
+		memcmp(&peer, route.peer.data(), sizeof(peer)) ||
+		!OwnsRelaySender(inbox.token, route.socket)) return;
+	const auto *sender = adhocSockets[idx], *receiver = adhocSockets[route.socket - 1];
+	int txFD = -1, rxFD = -1;
+	if (!sender || !receiver || sender->type != SOCK_PDP || receiver->type != SOCK_PDP ||
+		sender->data.pdp.lport != route.port || destinationPort != receiver->data.pdp.lport ||
+		!PdpRelayTransportID(sender, &txFD) || !PdpRelayTransportID(receiver, &rxFD)) return;
+	const auto *session = RelaySessionInfo(sender);
+	const auto *receiverSession = RelaySessionInfo(receiver);
+	aemu_post_office_sock_addr txEndpoint, rxEndpoint;
+	// txFD/rxFD are stable session identities; query the live sockets.
+	if (!session || !receiverSession || memcmp(session->pdp_mac, &sender->data.pdp.laddr, sizeof(SceNetEtherAddr)) ||
+		(u16)session->pdp_port != offset_port_simple(sender->data.pdp.lport) ||
+		!RelayEndpoint(session->sock, &txEndpoint) || !RelayEndpoint(receiverSession->sock, &rxEndpoint) ||
+		txEndpoint.addr != rxEndpoint.addr || txEndpoint.port != rxEndpoint.port) return;
+	auto pin = std::make_shared<OwnedRelaySenderPin>();
+	pin->token = inbox.token; pin->route = route; pin->sender = idx + 1;
+	pin->senderIdentity = (uintptr_t)sender; pin->senderHostID = sender->data.pdp.id;
+	pin->receiverIdentity = (uintptr_t)receiver; pin->receiverHandle = (uintptr_t)receiver->postofficeHandle; pin->receiverHostID = rxFD;
+	pin->receiverSocketID = receiver->data.pdp.id; pin->receiverPort = receiver->data.pdp.lport; pin->receiverMAC = receiver->data.pdp.laddr;
+	pin->localMAC = sender->data.pdp.laddr; pin->localPort = sender->data.pdp.lport; pin->wirePort = (u16)session->pdp_port;
+	pin->endpoint = txEndpoint; pin->offset = portOffset; pin->controlSocket = metasocket.load(); pin->group = parameter.group_name;
+	ownedSenderHandle = sender->postofficeHandle; ownedSenderHostID = txFD; ownedRelaySender = std::move(pin);
+}
+static void PrepareOwnedRelaySender() {
+	if (ownedRelaySender || pdpEffects || !tekkenInputInbox.MightBeActive()) return;
+	for (int i = 0; i < MAX_SOCKET; ++i) {
+		const auto &witness = nativeSenderWitness[i];
+		int fd = -1;
+		if (witness.epoch == pdpCheckpointEpoch.load() && adhocSockets[i] && (uintptr_t)adhocSockets[i] == witness.socket &&
+			PdpRelayTransportID(adhocSockets[i], &fd) && fd == witness.hostFD)
+			PinOwnedRelaySender(i, witness.peer, witness.destination);
+		if (ownedRelaySender) break;
+	}
+}
 static int pdp_send_postoffice(int idx, const SceNetEtherAddr *daddr, uint16_t dport, const void *data, int len) {
+	SceNetEtherAddr fixed_daddr = *daddr;
+	fixGameMac(&fixed_daddr);
+	if (__NetAdhocRollbackPeerMuted(reinterpret_cast<const uint8_t *>(&fixed_daddr))) {
+		mutedPeerSendDrops.fetch_add(1);
+		return 0;  // Ended rollback match: the opponent hears nothing.
+	}
+	const bool ownedSend = OwnedRelaySenderValid(ownedRelaySender, idx);
+	const bool toOpponent = ownedSend && !memcmp(&fixed_daddr, ownedRelaySender->route.peer.data(), sizeof(fixed_daddr));
+	if (ownedSend && !toOpponent) {
+		// Another lobby player, not the opponent. The plain Tekken 6 ISO keeps
+		// sending 28-byte status packets to the other players in a public Battle
+		// Lobby during a fight (2026-11-12 14:09: every round fell back to the
+		// game's own netcode at each such send). It is one more datagram on the
+		// same relay session, recorded once by the PDP effect journal and never
+		// resent by a replay, so it does not change the owned route.
+		ownedSenderOtherPlayerSends.fetch_add(1, std::memory_order_relaxed);
+	} else if (ownedSend && dport != ownedRelaySender->receiverPort) {
+		// Say exactly where the game sent (v1.0.5: both players' matches stopped
+		// at the same frame with only this reason). Kept in a static buffer: the
+		// invalidation reason is stored as a pointer and read by the round report.
+		static char detail[320];
+		SceNetEtherAddr pinned; memcpy(&pinned, ownedRelaySender->route.peer.data(), sizeof(pinned));
+		const u8 *head = static_cast<const u8 *>(data);
+		char headHex[3 * 8 + 1] = "";
+		for (int i = 0; i < 8 && head && i < len; ++i) snprintf(headHex + 3 * i, 4, "%02X ", head[i]);
+		const bool broadcast = !memcmp(&fixed_daddr, "\xFF\xFF\xFF\xFF\xFF\xFF", 6);
+		snprintf(detail, sizeof(detail),
+			"Owned native sender destination changed: socket %d pinned %s port %u, sent to %s%s port %u, %d bytes, head %s",
+			idx + 1, mac2str(&pinned).c_str(), (unsigned)ownedRelaySender->receiverPort, mac2str(&fixed_daddr).c_str(),
+			broadcast ? " (broadcast)" : "", (unsigned)dport, len, headHex);
+		ERROR_LOG(Log::sceNet, "%s", detail);
+		__NetAdhocInvalidatePdpCheckpoints(detail);
+		return SOCKET_ERROR;
+	}
 	AdhocSocket *internal = adhocSockets[idx];
 	void *pdp_sock = pdp_postoffice_recover(idx);
 	if (pdp_sock == NULL) {
 		return SOCKET_ERROR;
 	}
 
-	SceNetEtherAddr fixed_daddr = *daddr;
-	fixGameMac(&fixed_daddr);
+	PinOwnedRelaySender(idx, fixed_daddr, dport);
 
-	int pdp_send_status = pdp_send(pdp_sock, (const char *)&fixed_daddr, offset_port_simple(dport), (char *)data, len, true);
+	Tekken6Rollback::RoundInputDatagram::Bytes scopedBytes;
+	size_t scopedSize = 0;
+	const bool scoped = tekkenRoundWire.Live() && !memcmp(&fixed_daddr, tekkenRoundWire.peer.data(), 6) &&
+		len > 0 && Tekken6Rollback::RoundInputDatagram::HasInput(static_cast<const u8 *>(data), len);
+	if (scoped && !Tekken6Rollback::RoundInputDatagram::Encode(tekkenRoundWire.session, tekkenRoundWire.epoch,
+		static_cast<const u8 *>(data), len, &scopedBytes, &scopedSize)) return SOCKET_ERROR;
+	int pdp_send_status = pdp_send(pdp_sock, (const char *)&fixed_daddr, offset_port_simple(dport),
+		scoped ? reinterpret_cast<char *>(scopedBytes.data()) : (char *)data, scoped ? (int)scopedSize : len, true);
+	if (pdp_send_status == AEMU_POSTOFFICE_CLIENT_OK && !pdpEffects && g_Config.bEnableTekken6Rollback) {
+		int fd = -1;
+		if (PdpRelayTransportID(internal, &fd)) nativeSenderWitness[idx] = {pdpCheckpointEpoch.load(), (uintptr_t)internal, fd, fixed_daddr, dport};
+	}
+	if (scoped && pdp_send_status == AEMU_POSTOFFICE_CLIENT_OK) ++tekkenRoundWire.sent;
 	if (pdp_send_status == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
 		handle_relay_connect_failure();
-		pdp_delete(internal->postofficeHandle);
-		internal->postofficeHandle = NULL;
+		pdp_postoffice_retire(idx, __func__);
 		return SOCKET_ERROR;
 	}
 	if (pdp_send_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) {
@@ -953,7 +3426,7 @@ static int pdp_send_postoffice(int idx, const SceNetEtherAddr *daddr, uint16_t d
 	return 0;
 }
 
-int DoBlockingPdpSend(AdhocSocketRequest& req, s64& result, AdhocSendTargets& targetPeers) {
+static int DoBlockingPdpSendLive(AdhocSocketRequest& req, s64& result, AdhocSendTargets& targetPeers) {
 	auto sock = adhocSockets[req.id - 1];
 	if (!sock) {
 		result = SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
@@ -1196,7 +3669,10 @@ int DoBlockingPtpRecv(AdhocSocketRequest& req, s64& result) {
 		ret = SOCKET_ERROR;
 		sockerr = EAGAIN;
 	} else {
-		ret = recv(ptpsocket.id, (char*)req.buffer, std::max(0, *req.length), MSG_NOSIGNAL);
+		{
+			RollbackWriteTracker::HostWriteScope hostWrite(req.buffer, (size_t)std::max(0, *req.length));
+			ret = recv(ptpsocket.id, (char*)req.buffer, std::max(0, *req.length), MSG_NOSIGNAL);
+		}
 		sockerr = socket_errno;
 	}
 
@@ -1785,7 +4261,18 @@ int WaitBlockingAdhocSocket(u64 threadSocketId, int type, int pspSocketId, void*
 	return SCE_NET_ADHOC_ERROR_TIMEOUT;
 }
 
-void __NetAdhocDoState(PointerWrap &p) {
+void __NetAdhocDoState(PointerWrap &p, const AdhocPdpEffectWindow *pdpWindow) {
+	const bool retain = pdpEffects && pdpWindow == pdpEffects.get() && pdpEffects->phase == AdhocPdpEffectWindow::Phase::Restoring;
+	if (p.mode == p.MODE_READ && (pdpEffects || pdpWindow) && !retain) {
+		PdpEffectsFailure("Ordinary savestate restore cannot retain an active PDP effect window");
+		p.SetError(p.ERROR_FAILURE);
+		return;
+	}
+	if (p.mode == p.MODE_READ && !retain) {
+		tekkenInputInbox.Reset();
+		StopTekkenRollbackControl();
+		StopOwnedRelaySender(0);
+	}
 	auto s = p.Section("sceNetAdhoc", 1, 9);
 	if (!s)
 		return;
@@ -1877,7 +4364,7 @@ void __NetAdhocDoState(PointerWrap &p) {
 		adhocctlRequests.clear();
 	}
 
-	if (p.mode == p.MODE_READ) {
+	if (p.mode == p.MODE_READ && !retain) {
 		// Discard leftover events
 		{
 			std::lock_guard<std::recursive_mutex> adhocGuard(adhocEvtMtx);
@@ -1900,6 +4387,7 @@ void __NetAdhocDoState(PointerWrap &p) {
 
 void __UpdateAdhocctlHandlers(u32 flag, u32 error) {
 	std::lock_guard<std::recursive_mutex> adhocGuard(adhocEvtMtx);
+	__NetAdhocInvalidatePdpCheckpoints(__func__);
 	adhocctlEvents.push_back({ flag, error });
 }
 
@@ -1938,6 +4426,8 @@ u32 sceNetAdhocInit() {
 	if (!netAdhocInited) {
 		// Library initialized
 		netAdhocInited = true;
+		ResetTekkenRoomChat();
+		tekkenRoomChatGame = Tekken6Chat::IsTekken6DiscID(g_paramSFO.GetDiscID());
 		isAdhocctlBusy = false;
 
 		// FIXME: It seems official prx is using sceNetAdhocGameModeDeleteMaster in here?
@@ -1968,7 +4458,12 @@ u32 sceNetAdhocInit() {
 		}
 
 		if (serverHasRelay) {
+			__NetAdhocInvalidatePdpCheckpoints(__func__);
 			aemu_post_office_init();
+			// A Wi-Fi blip can leave a relay connection closed on the server
+			// only; without this a rollback match waits forever for input.
+			aemu_post_office_set_pdp_revive(g_Config.bEnableTekken6Rollback);
+			StartRelayPump();
 		}
 
 		auto n = GetI18NCategory(I18NCat::NETWORKING);
@@ -1985,6 +4480,7 @@ u32 sceNetAdhocInit() {
 }
 
 int sceNetAdhocctlInit(int stackSize, int prio, u32 productAddr) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	INFO_LOG(Log::sceNet, "sceNetAdhocctlInit(%i, %i, %08x) at %08x", stackSize, prio, productAddr, currentMIPS->pc);
 
 	// FIXME: Returning 0x8002013a (SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED) without adhoc module loaded first?
@@ -2057,7 +4553,7 @@ int sceNetAdhocctlGetState(u32 ptrToStatus) {
 	return hleLogVerbose(Log::sceNet, 0, "state = %d", state);
 }
 
-static int pdp_create_postoffice(const SceNetEtherAddr *saddr, int sport, int bufsize) {
+static int pdp_create_postoffice(const SceNetEtherAddr *saddr, int sport, int bufsize, u32 flag, bool isClient) {
 	if (relayDisabled) {
 		return hleLogDebug(Log::sceNet, ERROR_NET_NO_SPACE, "relay disabled");
 	}
@@ -2067,7 +4563,11 @@ static int pdp_create_postoffice(const SceNetEtherAddr *saddr, int sport, int bu
 		return hleLogDebug(Log::sceNet, ERROR_NET_NO_SPACE, "net no space");
 	}
 
+	memset(internal, 0, sizeof(*internal));
 	internal->type = SOCK_PDP;
+	internal->nonblocking = flag;
+	internal->buffer_size = bufsize;
+	internal->isClient = isClient;
 	internal->postofficeHandle = NULL;
 	internal->data.pdp.laddr = *saddr;
 	internal->data.pdp.lport = sport;
@@ -2092,6 +4592,7 @@ static int pdp_create_postoffice(const SceNetEtherAddr *saddr, int sport, int bu
 	internal->data.pdp.id = AEMU_POSTOFFICE_ID_BASE + i;
 
 	*free_slot = internal;
+	StartRelayPump();
 	pdp_postoffice_recover(i);
 	INFO_LOG(Log::sceNet, "%s: created pdp socket with id %d %p", __func__, i + 1, internal->postofficeHandle);
 	return i + 1;
@@ -2107,6 +4608,10 @@ static int pdp_create_postoffice(const SceNetEtherAddr *saddr, int sport, int bu
  */
 // When choosing AdHoc menu in Wipeout Pulse sometimes it's saying that "WLAN is turned off" on game screen and getting "kUnityCommandCode_MediaDisconnected" error in the Log Console when calling sceNetAdhocPdpCreate, probably it needed to wait something from the thread before calling this (ie. need to receives 7 bytes from adhoc server 1st?)
 int sceNetAdhocPdpCreate(const char *mac, int port, int bufferSize, u32 flag) {
+	if (PdpEffectsBlockUnrecorded("New PDP socket during a pending-callback effect window")) {
+		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+	}
+	__NetAdhocInvalidatePdpCheckpoints(__func__);
 	INFO_LOG(Log::sceNet, "sceNetAdhocPdpCreate(%s, %u, %u, %u) at %08x", mac2str((SceNetEtherAddr*)mac).c_str(), port, bufferSize, flag, currentMIPS->pc);
 	if (!g_Config.bEnableWlan) {
 		return hleLogError(Log::sceNet, -1, "WLAN");
@@ -2138,8 +4643,9 @@ int sceNetAdhocPdpCreate(const char *mac, int port, int bufferSize, u32 flag) {
 			}
 			// Valid MAC supplied. FIXME: MAC only valid after successful attempt to Create/Connect/Join a Group? (ie. adhocctlCurrentMode != ADHOCCTL_MODE_NONE)
 			if ((adhocctlCurrentMode != ADHOCCTL_MODE_NONE) && isLocalMAC(saddr)) {
-				if (serverHasRelay)
-					return pdp_create_postoffice(saddr, port, bufferSize);
+				if (serverHasRelay) {
+					return pdp_create_postoffice(saddr, port, bufferSize, flag, isClient);
+				}
 
 				// Create Internet UDP Socket
 				// Socket is remapped through adhocSockets
@@ -2308,7 +4814,14 @@ static int sceNetAdhocctlGetParameter(u32 paramAddr) {
  * @param flag Nonblocking Flag
  * @return 0 on success or... ADHOC_INVALID_ARG, ADHOC_NOT_INITIALIZED, ADHOC_INVALID_SOCKET_ID, ADHOC_SOCKET_DELETED, ADHOC_INVALID_ADDR, ADHOC_INVALID_PORT, ADHOC_INVALID_DATALEN, ADHOC_SOCKET_ALERTED, ADHOC_TIMEOUT, ADHOC_THREAD_ABORTED, ADHOC_WOULD_BLOCK, NET_NO_SPACE, NET_INTERNAL
  */
-int sceNetAdhocPdpSend(int id, const char *mac, u32 port, void *data, int len, int timeout, int flag) {
+static int NetAdhocPdpSendLiveNative(int id, const char *mac, u32 port, void *data, int len, int timeout, int flag);
+// v0.8: the game's own unicast sends tell the room chat who the room partner is.
+static int NetAdhocPdpSendLive(int id, const char *mac, u32 port, void *data, int len, int timeout, int flag) {
+	const int result = NetAdhocPdpSendLiveNative(id, mac, port, data, len, timeout, flag);
+	if (result == 0 && mac) NoteTekkenRoomChatSend(reinterpret_cast<const SceNetEtherAddr *>(mac), (u16)port);
+	return result;
+}
+static int NetAdhocPdpSendLiveNative(int id, const char *mac, u32 port, void *data, int len, int timeout, int flag) {
 	if (flag == 0) { // Prevent spamming Debug Log with retries of non-bocking socket
 		DEBUG_LOG(Log::sceNet, "sceNetAdhocPdpSend(%i, %s, %i, %p, %i, %i, %i) at %08x", id, mac2str((SceNetEtherAddr*)mac).c_str(), port, data, len, timeout, flag, currentMIPS->pc);
 	} else {
@@ -2319,6 +4832,10 @@ int sceNetAdhocPdpSend(int id, const char *mac, u32 port, void *data, int len, i
 	}
 	SceNetEtherAddr * daddr = (SceNetEtherAddr *)mac;
 	uint16_t dport = (uint16_t)port;
+	if (daddr && __NetAdhocRollbackPeerMuted(reinterpret_cast<const uint8_t *>(daddr))) {
+		mutedPeerSendDrops.fetch_add(1);
+		return 0;  // Ended rollback match: the opponent hears nothing.
+	}
 
 	//if (dport < 7) dport += 1341;
 
@@ -2556,7 +5073,18 @@ int sceNetAdhocPdpSend(int id, const char *mac, u32 port, void *data, int len, i
  * @param flag Nonblocking Flag
  * @return 0 (or Number of bytes received?) on success or... ADHOC_INVALID_ARG, ADHOC_NOT_INITIALIZED, ADHOC_INVALID_SOCKET_ID, ADHOC_SOCKET_DELETED, ADHOC_SOCKET_ALERTED, ADHOC_WOULD_BLOCK, ADHOC_TIMEOUT, ADHOC_NOT_ENOUGH_SPACE, ADHOC_THREAD_ABORTED, NET_INTERNAL
  */
-int sceNetAdhocPdpRecv(int id, void *addr, void * port, void *buf, void *dataLength, u32 timeout, int flag) {
+static int NetAdhocPdpRecvLiveNative(int id, void *addr, void * port, void *buf, void *dataLength, u32 timeout, int flag);
+// v0.8: room chat sends and receives ride on the game's own receive polling.
+static int NetAdhocPdpRecvLive(int id, void *addr, void * port, void *buf, void *dataLength, u32 timeout, int flag) {
+	PumpTekkenRoomChat();
+	return NetAdhocPdpRecvLiveNative(id, addr, port, buf, dataLength, timeout, flag);
+}
+static int NetAdhocPdpRecvLiveNative(int id, void *addr, void * port, void *buf, void *dataLength, u32 timeout, int flag) {
+	if (tekkenRoundWire.Live()) tekkenRoundWire.ingress.lastReceiveSocket = id;
+	if (auto *diagnostics = RoundWireIngressForSocket(id)) {
+		if (flag == 0) ++diagnostics->blockingRecvCalls;
+		else ++diagnostics->nonblockingRecvCalls;
+	}
 	if (flag == 0) { // Prevent spamming Debug Log with retries of non-bocking socket
 		DEBUG_LOG(Log::sceNet, "sceNetAdhocPdpRecv(%i, %p, %p, %p, %p, %i, %i) at %08x", id, addr, port, buf, dataLength, timeout, flag, currentMIPS->pc);
 	} else {
@@ -2634,6 +5162,9 @@ int sceNetAdhocPdpRecv(int id, void *addr, void * port, void *buf, void *dataLen
 							break;
 						}
 						if (next_size > *len) {
+							if (auto *diagnostics = RoundWireIngressForSocket(id)) {
+								++diagnostics->oversized; diagnostics->lastCapacity = *len;
+							}
 							// next is larger than current buffer
 							*len = next_size;
 							return SCE_NET_ADHOC_ERROR_NOT_ENOUGH_SPACE;
@@ -2665,7 +5196,7 @@ int sceNetAdhocPdpRecv(int id, void *addr, void * port, void *buf, void *dataLen
 						//       We may also need to implement encryption (or a simple checksum will do) in order to validate the packet to findout whether it came from PPSSPP or a different App that may be sending/broadcasting data to the same port being used by a game
 						//       (in case the IP was resolvable but came from a different App, which will need to be discarded too)
 						// Note: Looping to check too many packets (ie. contiguous) to discard per one non-blocking PdpRecv syscall may cause a slow down
-						if (received != SOCKET_ERROR && !resolveIP(sin.sin_addr.s_addr, &mac)) {
+						if (received != SOCKET_ERROR && (!resolveIP(sin.sin_addr.s_addr, &mac) || DropMutedReceive(&mac))) {
 							// Remove the packet from socket buffer
 							sinlen = sizeof(sin);
 							memset(&sin, 0, sinlen);
@@ -2712,7 +5243,10 @@ int sceNetAdhocPdpRecv(int id, void *addr, void * port, void *buf, void *dataLen
 					sinlen = sizeof(sin);
 					memset(&sin, 0, sinlen);
 					// On Windows: Socket Error 10014 may happen when buffer size is less than the minimum allowed/required (ie. negative number on Vulcanus Seek and Destroy), the address is not a valid part of the user address space (ie. on the stack or when buffer overflow occurred), or the address is not properly aligned (ie. multiple of 4 on 32bit and multiple of 8 on 64bit) https://stackoverflow.com/questions/861154/winsock-error-code-10014
-					received = recvfrom(pdpsocket.id, (char*)buf, std::max(0, *len), MSG_NOSIGNAL, (struct sockaddr*)&sin, &sinlen);
+					{
+						RollbackWriteTracker::HostWriteScope hostWrite(buf, (size_t)std::max(0, *len));
+						received = recvfrom(pdpsocket.id, (char*)buf, std::max(0, *len), MSG_NOSIGNAL, (struct sockaddr*)&sin, &sinlen);
+					}
 					error = socket_errno;
 				}
 
@@ -2852,8 +5386,7 @@ static bool postoffice_can_recv_or_listen_has_request(int idx) {
 		}
 		int peek_len = pdp_buffered_data_size(pdp_handle);
 		if (peek_len == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
-			internal->postofficeHandle = NULL;
-			pdp_delete(pdp_handle);
+			pdp_postoffice_retire(idx, __func__);
 			return false;
 		}
 		if (peek_len > 0) {
@@ -2880,8 +5413,7 @@ static bool postoffice_can_send(int idx) {
 			return false;
 		}
 		if (pdp_is_dead(pdp_handle)) {
-			internal->postofficeHandle = NULL;
-			pdp_delete(pdp_handle);
+			pdp_postoffice_retire(idx, __func__);
 			return false;
 		}
 		return pdp_send_buf_not_full(pdp_handle);
@@ -2890,6 +5422,9 @@ static bool postoffice_can_send(int idx) {
 }
 
 int PollAdhocSocket(SceNetAdhocPollSd* sds, int count, int timeout, int nonblock) {
+	if (PdpEffectsBlockUnrecorded("Socket poll during a pending-callback effect window")) {
+		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+	}
 	//WSAPoll only available for Vista or newer, so we'll use an alternative way for XP since Windows doesn't have poll function like *NIX
 	fd_set readfds, writefds, exceptfds;
 	int fd;
@@ -3096,6 +5631,13 @@ static int pdp_delete_postoffice(int idx) {
 }
 
 int NetAdhocPdp_Delete(int id, int unknown) {
+	if (PdpEffectsBlockUnrecorded("PDP socket deletion during a pending-callback effect window")) {
+		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+	}
+	// The game closes its match socket after the disconnect: the next match
+	// (even against the same player) talks normally.
+	__NetAdhocMuteRollbackPeer(nullptr);
+	__NetAdhocInvalidatePdpCheckpoints(__func__);
 	// Library is initialized
 	if (netAdhocInited) {
 		// Valid Arguments
@@ -3174,6 +5716,7 @@ static int sceNetAdhocctlGetAdhocId(u32 productStructAddr) {
 
 // FIXME: Scan probably not a blocking function since there is ADHOCCTL_STATE_SCANNING state that can be polled by the game, right? But apparently it need to be delayed for Naruto Shippuden Ultimate Ninja Heroes 3
 int sceNetAdhocctlScan() {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	INFO_LOG(Log::sceNet, "sceNetAdhocctlScan() at %08x", currentMIPS->pc);
 	if (!g_Config.bEnableWlan) {
 		return hleLogError(Log::sceNet, -1, "WLAN off");
@@ -3335,6 +5878,7 @@ int sceNetAdhocctlGetScanInfo(u32 sizeAddr, u32 bufAddr) {
 // TODO: Should we allow the same handler to be added more than once?
 // FIXME: Do all Adhocctl HLE returning 0 and expecting error code through callback handler if there were error, instead of returning error code through the HLE ?
 static u32 sceNetAdhocctlAddHandler(u32 handlerPtr, u32 handlerArg) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	bool foundHandler = false;
 	u32 retval = 0;
 	AdhocctlHandler handler;
@@ -3374,6 +5918,7 @@ static u32 sceNetAdhocctlAddHandler(u32 handlerPtr, u32 handlerArg) {
 }
 
 u32 NetAdhocctl_Disconnect() {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	// Library initialized
 	if (netAdhocctlInited) {
 		int iResult, error;
@@ -3467,6 +6012,7 @@ int sceNetAdhocctlDisconnect() {
 }
 
 static u32 sceNetAdhocctlDelHandler(u32 handlerID) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	if (!netAdhocctlInited)
 		return hleLogError(Log::sceNet, SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED, "adhocctl not initialized");
 
@@ -3479,6 +6025,7 @@ static u32 sceNetAdhocctlDelHandler(u32 handlerID) {
 }
 
 int NetAdhocctl_Term() {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	if (netAdhocctlInited) {
 		if (adhocctlState != ADHOCCTL_STATE_DISCONNECTED) {
 			// Note: This might block current thread if the first attempt to send OPCODE_DISCONNECT to AdhocServer failed with EAGAIN error
@@ -3520,6 +6067,7 @@ int NetAdhocctl_Term() {
 			__KernelDeleteThread(threadAdhocID, SCE_KERNEL_ERROR_THREAD_TERMINATED, "AdhocThread deleted");
 		}
 		threadAdhocID = 0;
+		adhocctlState = ADHOCCTL_STATE_DISCONNECTED;
 		adhocctlCurrentMode = ADHOCCTL_MODE_NONE;
 		isAdhocctlBusy = false;
 		netAdhocctlInited = false;
@@ -3604,7 +6152,7 @@ static int sceNetAdhocctlGetNameByAddr(const char *mac, u32 nameAddr) {
 	return hleLogError(Log::sceNet, SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED);
 }
 
-int sceNetAdhocctlGetPeerInfo(const char *mac, int size, u32 peerInfoAddr) {
+static int NetAdhocctlGetPeerInfoLive(const char *mac, int size, u32 peerInfoAddr) {
 	VERBOSE_LOG(Log::sceNet, "sceNetAdhocctlGetPeerInfo(%s, %i, %08x) at %08x", mac2str((SceNetEtherAddr*)mac).c_str(), size, peerInfoAddr, currentMIPS->pc);
 	if (!g_Config.bEnableWlan) {
 		return hleLogError(Log::sceNet, -1);
@@ -3671,7 +6219,65 @@ int sceNetAdhocctlGetPeerInfo(const char *mac, int size, u32 peerInfoAddr) {
 	return hleLogError(Log::sceNet, SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED);
 }
 
+int sceNetAdhocctlGetPeerInfo(const char *mac, int size, u32 peerInfoAddr) {
+	if (!pdpEffects)
+		return NetAdhocctlGetPeerInfoLive(mac, size, peerInfoAddr);
+	auto &window = *pdpEffects;
+	u32 macAddress;
+	PdpEffectRequest input;
+	if ((window.phase != AdhocPdpEffectWindow::Phase::Recording && window.phase != AdhocPdpEffectWindow::Phase::Replaying) ||
+		window.baseline->epoch != pdpCheckpointEpoch.load() || !netAdhocctlInited || !currentMIPS ||
+		size < (int)sizeof(SceNetAdhocctlPeerInfoEmu) || !Memory::IsValidRange(peerInfoAddr, sizeof(SceNetAdhocctlPeerInfoEmu)) ||
+		!PdpGuestAddress(mac, sizeof(SceNetEtherAddr), &macAddress) || !HLEGetImmediateCallState(&input.logStackDepth)) {
+		PdpEffectsFailure("Peer-info replay requires a mapped immediate query on the retained controller");
+		return SCE_NET_ADHOCCTL_ERROR_INVALID_ARG;
+	}
+	input.peerInfo = true;
+	input.queryThread = __KernelGetCurThread();
+	input.queryPC = currentMIPS->pc;
+	input.queryCaller = currentMIPS->r[MIPS_REG_RA];
+	input.queryClockHz = CoreTiming::GetClockFrequencyHz();
+	input.destination = peerInfoAddr;
+	input.memory.remoteMAC = macAddress;
+	input.memory.bufferBytes = size;
+	input.ticks = CoreTiming::GetTicks(currentMIPS);
+	memcpy(&input.sender, mac, sizeof(input.sender));
+	PdpEffectResult output;
+	const auto status = window.journal.Call(input, &output, [&]() noexcept {
+		PdpEffectResult live;
+		const int before = currentMIPS->downcount;
+		live.value = NetAdhocctlGetPeerInfoLive(mac, size, peerInfoAddr);
+		int depth = 0;
+		const s64 cycles = (s64)before - currentMIPS->downcount;
+		live.immediate = HLEGetImmediateCallState(&depth) && cycles >= 0 && cycles <= INT_MAX &&
+			depth <= input.logStackDepth && depth >= input.logStackDepth - 1;
+		if (live.immediate) {
+			live.cycles = (int)cycles;
+			live.logLeaves = input.logStackDepth - depth;
+		}
+		if (live.value == 0 && !live.payload.Capture(Memory::GetPointerUnchecked(peerInfoAddr), sizeof(SceNetAdhocctlPeerInfoEmu))) {
+			live.immediate = false;
+		}
+		return live;
+	});
+	if (window.baseline->epoch != pdpCheckpointEpoch.load() || !output.immediate ||
+		(status != AdhocPdpEffectWindow::Journal::Status::Live && status != AdhocPdpEffectWindow::Journal::Status::Replayed)) {
+		PdpEffectsQueryMismatch(window, input, status, output.value);
+		PdpEffectsFailure("Peer-info query diverged from the recorded immediate effect stream");
+		return SCE_NET_ADHOCCTL_ERROR_INVALID_ARG;
+	}
+	if (status == AdhocPdpEffectWindow::Journal::Status::Replayed) {
+		// Host peer timestamps and liveness are deliberately not rewound.
+		if (output.value == 0)
+			Memory::MemcpyUnchecked(peerInfoAddr, output.payload.data(), sizeof(SceNetAdhocctlPeerInfoEmu));
+		hleEatCycles(output.cycles);
+		if (output.logLeaves) output.value = hleNoLog(output.value);
+	}
+	return (int)output.value;
+}
+
 int NetAdhocctl_Create(const char *groupName) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	// Library initialized
 	if (netAdhocctlInited) {
 		// Valid Argument
@@ -3744,6 +6350,7 @@ int NetAdhocctl_Create(const char *groupName) {
  * @return 0 on success or... ADHOCCTL_NOT_INITIALIZED, ADHOCCTL_INVALID_ARG, ADHOCCTL_BUSY
  */
 int sceNetAdhocctlCreate(const char *groupName) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	char grpName[ADHOCCTL_GROUPNAME_LEN + 1] = { 0 };
 	if (groupName)
 		strncpy(grpName, groupName, ADHOCCTL_GROUPNAME_LEN); // For logging purpose, must not be truncated
@@ -3759,6 +6366,7 @@ int sceNetAdhocctlCreate(const char *groupName) {
 }
 
 int sceNetAdhocctlConnect(const char* groupName) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	char grpName[ADHOCCTL_GROUPNAME_LEN + 1] = { 0 };
 	if (groupName)
 		strncpy(grpName, groupName, ADHOCCTL_GROUPNAME_LEN); // For logging purpose, must not be truncated
@@ -3774,6 +6382,7 @@ int sceNetAdhocctlConnect(const char* groupName) {
 }
 
 int sceNetAdhocctlJoin(u32 scanInfoAddr) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	INFO_LOG(Log::sceNet, "sceNetAdhocctlJoin(%08x) at %08x", scanInfoAddr, currentMIPS->pc);
 	if (!g_Config.bEnableWlan) {
 		return -1;
@@ -3806,6 +6415,7 @@ int sceNetAdhocctlJoin(u32 scanInfoAddr) {
 }
 
 int NetAdhocctl_CreateEnterGameMode(const char* group_name, int game_type, int num_members, u32 membersAddr, u32 timeout, int flag) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	if (!netAdhocctlInited)
 		return SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED;
 
@@ -3877,6 +6487,7 @@ static int sceNetAdhocctlCreateEnterGameMode(const char * group_name, int game_t
 * @return 0 on success, < 0 on error.
 */
 static int sceNetAdhocctlJoinEnterGameMode(const char * group_name, const char *hostMac, int timeout, int flag) {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	char grpName[ADHOCCTL_GROUPNAME_LEN + 1] = { 0 };
 	if (group_name)
 		memcpy(grpName, group_name, ADHOCCTL_GROUPNAME_LEN); // For logging purpose, must not be truncated
@@ -3938,6 +6549,8 @@ int NetAdhoc_Term() {
 
 		// Delete Adhoc Sockets
 		deleteAllAdhocSockets();
+		ResetTekkenRoomChat();
+		tekkenRoomChatGame = false;
 
 		// Terminate Internet Library
 		//sceNetInetTerm();
@@ -3967,6 +6580,9 @@ int sceNetAdhocTerm() {
 }
 
 static int sceNetAdhocGetPdpStat(u32 structSize, u32 structAddr) {
+	if (PdpEffectsBlockUnrecorded("PDP receive-stat polling during a pending-callback effect window")) {
+		return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
+	}
 	VERBOSE_LOG(Log::sceNet, "sceNetAdhocGetPdpStat(%08x, %08x) at %08x", structSize, structAddr, currentMIPS->pc);
 
 	// Library is initialized
@@ -4007,13 +6623,21 @@ static int sceNetAdhocGetPdpStat(u32 structSize, u32 structAddr) {
 				// Valid Socket Entry
 				auto sock = adhocSockets[j];
 				if (sock != NULL && sock->type == SOCK_PDP) {
+					auto *diagnostics = RoundWireIngressForSocket(j + 1);
+					if (diagnostics) ++diagnostics->statCalls;
 					// Set available bytes to be received. With FIONREAD There might be ghosting 1 byte in recv buffer when remote peer's socket got closed (ie. Warriors Orochi 2) Attempting to recv this ghost 1 byte will result to socket error 10054 (may need to disable SIO_UDP_CONNRESET error)
 					// It seems real PSP respecting the socket buffer size arg, so we may need to cap the value up to the buffer size arg since we use larger buffer, for PDP/UDP the total size must not contains partial/truncated message to avoid data loss.
 					// TODO: We may need to manage PDP messages ourself by reading each msg 1-by-1 and moving it to our internal buffer(msg array) in order to calculate the correct messages size that can fit into buffer size when there are more than 1 messages in the recv buffer (simulate FIONREAD)
 					if (serverHasRelay) {
 						void *postofficeHandle = pdp_postoffice_recover(j);
 						if (postofficeHandle != NULL) {
-							sock->data.pdp.rcv_sb_cc = pdp_buffered_data_size(postofficeHandle);
+							const int buffered = pdp_buffered_data_size(postofficeHandle);
+							// The relay client now queues up to 128 KiB; report no more
+							// than the game's buffer (or the old one-datagram buffer) held.
+							const int reportCap = std::max((int)sock->buffer_size, AEMU_POSTOFFICE_PDP_BLOCK_MAX + (int)sizeof(aemu_postoffice_pdp));
+							sock->data.pdp.rcv_sb_cc = buffered > reportCap ? reportCap : buffered;
+						} else if (diagnostics) {
+							++diagnostics->statHandleUnavailable;
 						}
 					} else {
 						sock->data.pdp.rcv_sb_cc = getAvailToRecv(sock->data.pdp.id, sock->buffer_size);
@@ -4031,6 +6655,10 @@ static int sceNetAdhocGetPdpStat(u32 structSize, u32 structAddr) {
 						}
 					}
 
+					if (diagnostics) {
+						diagnostics->lastBufferedBytes = sock->data.pdp.rcv_sb_cc;
+						if (diagnostics->lastBufferedBytes > 0) ++diagnostics->statNonempty;
+					}
 					// Copy Socket Data from Internal Memory
 					memcpy(&buf[i], &sock->data.pdp, sizeof(SceNetAdhocPdpStat));
 
@@ -5414,7 +8042,10 @@ static int sceNetAdhocPtpRecv(int id, u32 dataAddr, u32 dataSizeAddr, int timeou
 						error = EAGAIN;
 					} else {
 						// Receive Data. POSIX: May received 0 bytes when the remote peer already closed the connection.
-						received = recv(ptpsocket.id, (char*)buf, std::max(0, *len), MSG_NOSIGNAL);
+						{
+							RollbackWriteTracker::HostWriteScope hostWrite(buf, (size_t)std::max(0, *len));
+							received = recv(ptpsocket.id, (char*)buf, std::max(0, *len), MSG_NOSIGNAL);
+						}
 						error = socket_errno;
 					}
 
@@ -5946,6 +8577,7 @@ const HLEFunction sceNetAdhoc[] = {
 };
 
 int NetAdhocctl_ExitGameMode() {
+	if (PdpEffectsBlockUnrecorded("Controller mutation during a PDP effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	if (gameModeSocket > 0) {
 		NetAdhocPdp_Delete(gameModeSocket, 0);
 		gameModeSocket = (int)INVALID_SOCKET;
@@ -5988,7 +8620,7 @@ static int sceNetAdhocctlGetGameModeInfo(u32 infoAddr) {
 	return 0;
 }
 
-static int sceNetAdhocctlGetPeerList(u32 sizeAddr, u32 bufAddr) {
+static int NetAdhocctlGetPeerListFill(u32 sizeAddr, u32 bufAddr) {
 	s32_le *buflen = NULL;
 	if (Memory::IsValidAddress(sizeAddr)) {
 		buflen = (s32_le *)Memory::GetPointerOrException(sizeAddr);
@@ -6075,7 +8707,7 @@ static int sceNetAdhocctlGetPeerList(u32 sizeAddr, u32 bufAddr) {
 			peerlock.unlock();
 
 			// Return Success
-			return hleDelayResult(0, "delay 100 ~ 1000us", 100); // seems to have different thread running within the delay duration
+			return 0;  // The public wrapper applies the existing HLE delay after filling outputs.
 		}
 
 		// Invalid Arguments
@@ -6086,7 +8718,67 @@ static int sceNetAdhocctlGetPeerList(u32 sizeAddr, u32 bufAddr) {
 	return hleLogDebug(Log::sceNet, SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED, "not initialized");
 }
 
+static int sceNetAdhocctlGetPeerList(u32 sizeAddr, u32 bufAddr) {
+	if (!pdpEffects) {
+		const int result = NetAdhocctlGetPeerListFill(sizeAddr, bufAddr);
+		if (result == 0) return hleDelayResult(0, "delay 100 ~ 1000us", 100);
+		return result;
+	}
+	auto &window = *pdpEffects;
+	if ((window.phase != AdhocPdpEffectWindow::Phase::Recording && window.phase != AdhocPdpEffectWindow::Phase::Replaying) ||
+		window.baseline->epoch != pdpCheckpointEpoch.load() || !netAdhocctlInited || !g_Config.bEnableWlan || !currentMIPS ||
+		!Memory::IsValidRange(sizeAddr, 4)) {
+		PdpEffectsFailure("Peer-list replay requires a mapped query on the retained controller");
+		return SCE_NET_ADHOCCTL_ERROR_INVALID_ARG;
+	}
+	const s32 capacity = bufAddr ? (s32)Memory::ReadUnchecked_U32(sizeAddr) : 0;
+	if (capacity < 0 || (bufAddr && ((u32)capacity > PDP_PEER_LIST_BYTES || !Memory::IsValidRange(bufAddr, capacity)))) {
+		PdpEffectsFailure("Peer-list output exceeds the retained query bound");
+		return SCE_NET_ADHOCCTL_ERROR_INVALID_ARG;
+	}
+	PdpEffectRequest input;
+	input.peerList = true;
+	input.queryThread = __KernelGetCurThread();
+	input.queryPC = currentMIPS->pc;
+	input.queryCaller = currentMIPS->r[MIPS_REG_RA];
+	input.queryClockHz = CoreTiming::GetClockFrequencyHz();
+	input.destination = bufAddr;
+	input.memory.length = sizeAddr;
+	input.memory.bufferBytes = capacity;
+	input.ticks = CoreTiming::GetTicks(currentMIPS);
+	const auto *recorded = window.journal.NextReplayRequest();
+	if (recorded && input.ticks != recorded->ticks && input == *recorded) {
+		WARN_LOG(Log::sceNet, "PDP peer-list replay execution drift: ticks=%llu/%llu thread=%08x pc=%08x",
+			(unsigned long long)input.ticks, (unsigned long long)recorded->ticks, input.queryThread, input.queryPC);
+	}
+	PdpEffectResult output;
+	const auto status = window.journal.Call(input, &output, [&]() noexcept {
+		PdpEffectResult live;
+		live.value = NetAdhocctlGetPeerListFill(sizeAddr, bufAddr);
+		live.length = Memory::ReadUnchecked_U32(sizeAddr);
+		if (live.value == 0 && bufAddr && !live.peerListPayload.Capture(Memory::GetPointerUnchecked(bufAddr), capacity)) {
+			live.immediate = false;
+		}
+		return live;
+	});
+	if (window.baseline->epoch != pdpCheckpointEpoch.load() || !output.immediate || output.value != 0 ||
+		(status != AdhocPdpEffectWindow::Journal::Status::Live && status != AdhocPdpEffectWindow::Journal::Status::Replayed)) {
+		PdpEffectsQueryMismatch(window, input, status, output.value);
+		PdpEffectsFailure("Peer-list query diverged from its recorded effect stream");
+		return SCE_NET_ADHOCCTL_ERROR_INVALID_ARG;
+	}
+	if (status == AdhocPdpEffectWindow::Journal::Status::Replayed) {
+		if (bufAddr && capacity)
+			Memory::MemcpyUnchecked(bufAddr, output.peerListPayload.data(), capacity);
+		Memory::WriteUnchecked_U32(output.length, sizeAddr);
+	}
+	// Preserve the ordinary scheduling behavior on both recording and replay.
+	// Only the host-dependent query output is journaled, not its HLE epilogue.
+	return hleDelayResult(0, "delay 100 ~ 1000us", 100);
+}
+
 static int sceNetAdhocctlGetAddrByName(const char *nickName, u32 sizeAddr, u32 bufAddr) {
+	if (PdpEffectsBlockUnrecorded("Peer-name query during a retained effect window")) return SCE_NET_ADHOCCTL_ERROR_BUSY;
 	s32_le *buflen = NULL; //int32_t
 	if (Memory::IsValidAddress(sizeAddr)) buflen = (s32_le *)Memory::GetPointerOrException(sizeAddr);
 

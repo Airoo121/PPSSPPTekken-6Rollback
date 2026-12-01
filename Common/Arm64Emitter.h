@@ -1062,5 +1062,6 @@ class ARM64CodeBlock : public CodeBlock<ARM64XEmitter>
 {
 private:
 	void PoisonMemory(int offset) override;
+	bool PoisonMemoryRange(int offset, size_t bytes) override;
 };
 }

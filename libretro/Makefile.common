@@ -706,6 +706,11 @@ SOURCES_CXX += \
 	       $(COREDIR)/ConfigSettings.cpp \
 	       $(COREDIR)/ControlMapper.cpp \
 	       $(COREDIR)/Core.cpp \
+	       $(CORE_DIR)/Core/GGPORollback.cpp \
+	       $(CORE_DIR)/Core/Tekken6RollbackSession.cpp \
+	       $(CORE_DIR)/ext/ggpo/sync.cpp \
+	       $(CORE_DIR)/ext/ggpo/input_queue.cpp \
+	       $(CORE_DIR)/ext/ggpo/game_input.cpp \
 	       $(COREDIR)/WaveFile.cpp \
 	       $(COREDIR)/KeyMap.cpp \
 	       $(COREDIR)/KeyMapDefaults.cpp \

@@ -1136,7 +1136,7 @@ add_subdirectory(Core)
 
 if(ANDROID AND NOT LIBRETRO)
 	add_library(ppsspp_jni SHARED ${AndroidJniSource})
-	target_link_libraries(ppsspp_jni Core log EGL OpenSLES)
+	target_link_libraries(ppsspp_jni Core log EGL OpenSLES mediandk)
 	if(TARGET ppsspp_ui)
 		target_link_libraries(ppsspp_jni ppsspp_ui)
 	endif()

@@ -62,6 +62,7 @@
 #include "Core/HW/Display.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
+#include "Core/RollbackMetrics.h"
 #include "Core/Util/PathUtil.h"
 #include "Core/Util/PSARUnpack.h"
 #include "Core/CoreTiming.h"
@@ -618,6 +619,7 @@ static bool CPU_Init(FileLoader *fileLoader, IdentifiedFileType type, std::strin
 }
 
 void CPU_Shutdown(bool success) {
+	GetRollbackMetrics().Reset();
 	// Held across the whole teardown, not just Memory::Shutdown() further down. Everything below
 	// frees state the debugger UIs read from other threads - kernel objects, the symbol map, the
 	// memory map - and this is the lock they take to be sure none of it goes away mid-read. See

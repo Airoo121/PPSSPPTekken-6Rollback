@@ -771,6 +771,21 @@ void atrac3_flush_buffers(ATRAC3Context *c) {
 	memset(c->temp_buf, 0, sizeof(c->temp_buf));
 }
 
+bool atrac3_copy_state(ATRAC3Context *dst, const ATRAC3Context *src) {
+    if (!dst || !src || dst->channels != src->channels || dst->block_align != src->block_align ||
+        dst->coding_mode != src->coding_mode || dst->scrambled_stream != src->scrambled_stream)
+        return false;
+    // Keep the destination's FFT allocations and input bitreader ownership.
+    // Each decode initializes its bitreader and decoded_bytes_buffer anew.
+    memcpy(dst->units, src->units, sizeof(ChannelUnit) * src->channels);
+    memcpy(dst->matrix_coeff_index_prev, src->matrix_coeff_index_prev, sizeof(src->matrix_coeff_index_prev));
+    memcpy(dst->matrix_coeff_index_now, src->matrix_coeff_index_now, sizeof(src->matrix_coeff_index_now));
+    memcpy(dst->matrix_coeff_index_next, src->matrix_coeff_index_next, sizeof(src->matrix_coeff_index_next));
+    memcpy(dst->weighting_delay, src->weighting_delay, sizeof(src->weighting_delay));
+    memcpy(dst->temp_buf, src->temp_buf, sizeof(src->temp_buf));
+    return true;
+}
+
 static void atrac3_init_static_data(void)
 {
     int i;

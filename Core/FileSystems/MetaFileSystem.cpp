@@ -20,6 +20,7 @@
 #include "Common/Serialize/SerializeMap.h"
 #include "Common/StringUtils.h"
 #include "Core/FileSystems/MetaFileSystem.h"
+#include "Core/RollbackWriteTracker.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/Reporting.h"
 #include "Core/System.h"
@@ -562,6 +563,9 @@ void MetaFileSystem::CloseFile(u32 handle)
 size_t MetaFileSystem::ReadFile(u32 handle, u8 *pointer, s64 size)
 {
 	std::lock_guard<std::recursive_mutex> guard(lock);
+	// A kernel read into a tracked (read-only) RAM page fails rather than faults;
+	// the scope also keeps a checkpoint from re-protecting RAM mid-read.
+	RollbackWriteTracker::HostWriteScope hostWrite(pointer, size > 0 ? (size_t)size : 0);
 	IFileSystem *sys = GetHandleOwner(handle);
 	if (sys)
 		return sys->ReadFile(handle, pointer, size);
@@ -582,6 +586,7 @@ size_t MetaFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size)
 size_t MetaFileSystem::ReadFile(u32 handle, u8 *pointer, s64 size, int &usec)
 {
 	std::lock_guard<std::recursive_mutex> guard(lock);
+	RollbackWriteTracker::HostWriteScope hostWrite(pointer, size > 0 ? (size_t)size : 0);
 	IFileSystem *sys = GetHandleOwner(handle);
 	if (sys)
 		return sys->ReadFile(handle, pointer, size, usec);

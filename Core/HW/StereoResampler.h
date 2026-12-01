@@ -38,6 +38,9 @@ public:
 	// This clamps the samples to 16-bit before starting to work on them.
 	// Volume is a multiplier from 0.0f to 1.0f.
 	void PushSamples(const s32* samples, unsigned int num_samples, float volume);
+	// After a rollback: crossfade the last queued (not yet played) samples into
+	// the start of these, instead of jumping. Plain push when too little is queued.
+	void PushSplicedSamples(const s32* samples, unsigned int num_samples, float volume);
 
 	void Clear();
 
@@ -70,6 +73,14 @@ private:
 	int overrunCountTotal_ = 0;
 
 	int droppedSamples_ = 0;
+
+	// De-click state. Output side (audio thread): last sample sent and whether the
+	// next real sample must be eased in after running dry. Input side (emulator
+	// thread): last sample written and whether a block was dropped before it.
+	int16_t lastOut_[2] = {};
+	bool rampIn_ = false;
+	int16_t lastWritten_[2] = {};
+	bool rampWrite_ = false;
 
 	int64_t inputSampleCount_ = 0;
 	int64_t outputSampleCount_ = 0;

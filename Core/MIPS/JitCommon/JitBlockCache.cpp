@@ -38,6 +38,8 @@
 #include "Core/MIPS/MIPSAnalyst.h"
 
 #include "Core/MIPS/JitCommon/JitBlockCache.h"
+#include "Core/RollbackHeadDelta.h"
+#include "Core/RollbackRestoreSkip.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 
 constexpr u32 INVALID_EXIT = 0xFFFFFFFF;
@@ -95,12 +97,14 @@ void JitBlockCache::Shutdown() {
 // This clears the JIT cache. It's called from JitCache.cpp when the JIT cache
 // is full and when saving and loading states.
 void JitBlockCache::Clear() {
-	// Note: We intentionally clear the block_map_ first to avoid O(N^2) behavior in RemoveBlockMap
+	// All blocks are retired together. Clear both indexes before walking them
+	// so DestroyBlock skips individual map removal and incoming-link updates.
 	block_map_.clear();
+	links_to_.clear();
 	for (int i = 0; i < num_blocks_; i++) {
 		DestroyBlock(i, DestroyType::CLEAR);
 	}
-	links_to_.clear();
+	rollbackSources_.clear();
 	num_blocks_ = 0;
 
 	blockMemRanges_[JITBLOCK_RANGE_SCRATCH] = std::make_pair(0xFFFFFFFF, 0x00000000);
@@ -121,6 +125,7 @@ int JitBlockCache::AllocateBlock(u32 startAddress) {
 	JitBlock &b = blocks_[numBlocks];
 
 	b.invalid = false;
+	b.checkedEntry = nullptr;
 	b.originalAddress = startAddress;
 	for (int i = 0; i < MAX_JIT_BLOCK_EXITS; ++i) {
 		b.exitAddress[i] = INVALID_EXIT;
@@ -167,6 +172,133 @@ void JitBlockCache::RemoveBlockMap(int block_num) {
 static void ExpandRange(std::pair<u32, u32> &range, u32 newStart, u32 newEnd) {
 	range.first = std::min(range.first, newStart);
 	range.second = std::max(range.second, newEnd);
+}
+
+void JitBlockCache::SetRollbackSource(int block_num, std::vector<Memory::InstructionRead> reads, u32 policy) {
+	if ((size_t)block_num < rollbackSources_.size()) rollbackSources_[block_num] = {};
+	if (reads.empty()) return;
+	if (rollbackSources_.size() <= (size_t)block_num) rollbackSources_.resize(block_num + 1);
+	auto &source = rollbackSources_[block_num];
+	source.reads = std::move(reads);
+	source.policy = policy;
+	source.readLo = 0xFFFFFFFF;
+	source.readHi = 0;
+	for (const auto &read : source.reads) {
+		source.readLo = std::min(source.readLo, read.address);
+		source.readHi = std::max(source.readHi, read.address);
+	}
+	// A contiguous ordinary source can use one exact byte comparison. Keep
+	// every original read for gaps, changed words and semantic tag resolution.
+	if (source.reads.size() < 4 || source.reads.size() > MAX_BLOCK_INSTRUCTIONS) return;
+	std::sort(source.reads.begin(), source.reads.end(), [](const auto &a, const auto &b) { return a.address < b.address; });
+	const u32 start = source.reads.front().address;
+	for (size_t i = 0; i < source.reads.size(); ++i) {
+		const auto &read = source.reads[i];
+		if ((read.address & 3) || (u64)start + i * sizeof(u32) != read.address || MIPS_IS_EMUHACK(read.value)) return;
+	}
+	source.rawWords.reserve(source.reads.size());
+	for (const auto &read : source.reads) source.rawWords.push_back(read.value);
+}
+
+bool JitBlockCache::VerifyKeptRollbackTags(const uint8_t *root, const uint8_t *guest, const uint8_t *marks, size_t bytes, size_t emuhackDiffs) const {
+	using namespace RollbackRestoreSkip;
+	size_t tags = 0;
+	for (int i = 0; i < num_blocks_; ++i) {
+		const JitBlock &b = blocks_[i];
+		if (b.invalid) continue;
+		const u32 phys = b.originalAddress & 0x1FFFFFFF;
+		if (phys < RAM_BASE || (size_t)(phys - RAM_BASE) + 4 > bytes) continue;
+		const size_t offset = phys - RAM_BASE;
+		if (marks[offset / BLOCK_BYTES] != RollbackHeadDelta::KEPT_EMUHACK_ONLY) continue;
+		u32 live, original;
+		memcpy(&live, guest + offset, 4);
+		memcpy(&original, root + offset, 4);
+		if (live != GetEmuHackOpForBlock(i).encoding) continue;
+		// The tag hides the instruction it replaced; the checkpoint must hold it.
+		if (original != b.originalFirstOpcode.encoding) return false;
+		++tags;
+	}
+	RollbackRestoreSkip::Counters().verifiedTags.fetch_add(tags, std::memory_order_relaxed);
+	return tags == emuhackDiffs;
+}
+
+int JitBlockCache::RestoreRollbackSources(u32 policy) {
+	int retained = 0;
+	lastRollbackCandidates_ = 0;
+	lastRollbackRawMatches_ = 0;
+	lastRollbackRawCandidates_ = 0;
+	// v1.0.6 kept-code restore: blocks whose every read and own range lie in
+	// RAM the restore left untouched are exactly as before the correction.
+	auto &skip = RollbackRestoreSkip::Current();
+	std::vector<uint8_t> kept;
+	if (skip.active) kept.assign(num_blocks_, 0);
+	int fast = 0, proven = 0;
+	// Reject changed blocks and unlink incoming branches before restoring tags.
+	for (int i = 0; i < num_blocks_; ++i) {
+		if (blocks_[i].invalid) continue;
+		++lastRollbackCandidates_;
+		bool matches = (size_t)i < rollbackSources_.size() && rollbackSources_[i].policy == policy && !rollbackSources_[i].reads.empty();
+		if (matches && skip.active) {
+			const auto &source = rollbackSources_[i];
+			const JitBlock &b = blocks_[i];
+			if (source.readHi >= source.readLo && skip.RangeKept(source.readLo, source.readHi - source.readLo + 4) &&
+				skip.RangeKept(b.originalAddress, 4u * b.originalSize)) {
+				kept[i] = 1;
+				++fast;
+				++retained;
+				continue;
+			}
+			++proven;
+		}
+		bool rawMatch = false;
+		if (matches && !rollbackSources_[i].rawWords.empty()) {
+			const auto &source = rollbackSources_[i];
+			const u32 start = source.reads.front().address;
+			const u32 bytes = (u32)(source.rawWords.size() * sizeof(u32));
+			++lastRollbackRawCandidates_;
+			rawMatch = Memory::IsValidRange(start, bytes) &&
+				memcmp(Memory::GetPointerUnchecked(start), source.rawWords.data(), bytes) == 0;
+			if (rawMatch) ++lastRollbackRawMatches_;
+		}
+		if (matches && !rawMatch) {
+			for (const auto &read : rollbackSources_[i].reads) {
+				if (!Memory::IsValid4AlignedAddress(read.address)) {
+					matches = false;
+					break;
+				}
+				// Ordinary instructions need only an exact word comparison. Tagged
+				// code must still resolve its current JIT/replacement metadata.
+				const u32 raw = Memory::ReadUnchecked_U32(read.address);
+				const u32 value = MIPS_IS_EMUHACK(raw) ? Memory::ReadUnchecked_Instruction(read.address, read.resolveReplacements).encoding : raw;
+				if (value != read.value) {
+					matches = false;
+					break;
+				}
+			}
+		}
+		if (!matches) DestroyBlock(i, DestroyType::INVALIDATE);
+		else ++retained;
+	}
+	for (int i = 0; i < num_blocks_; ++i) {
+		if (blocks_[i].invalid) continue;
+		const MIPSOpcode tag = GetEmuHackOpForBlock(i);
+		// Kept blocks usually still hold their tag; writing it again changes nothing.
+		if (!kept.empty() && kept[i] && Memory::ReadUnchecked_U32(blocks_[i].originalAddress) == tag.encoding) continue;
+		Memory::Write_Opcode_JIT(blocks_[i].originalAddress, tag);
+	}
+	// Hashes include neighboring tags, so refresh after all tags are restored.
+	// A kept block's bytes are those it had before the correction: same hash.
+	for (int i = 0; i < num_blocks_; ++i) {
+		if (blocks_[i].invalid || (!kept.empty() && kept[i])) continue;
+		blocks_[i].compiledHash = HashJitBlock(blocks_[i]);
+	}
+	if (skip.active) {
+		RollbackRestoreSkip::Counters().fastJitBlocks.fetch_add(fast, std::memory_order_relaxed);
+		RollbackRestoreSkip::Counters().provenJitBlocks.fetch_add(proven, std::memory_order_relaxed);
+		skip = RollbackRestoreSkip::Info{};  // one load only
+	}
+	lastRollbackRetained_ = retained;
+	return retained;
 }
 
 void JitBlockCache::FinalizeBlock(int block_num, bool block_link) {
@@ -394,13 +526,18 @@ void JitBlockCache::RestoreSavedEmuHackOps(const std::vector<u32> &saved) {
 	}
 
 	for (int block_num = 0; block_num < num_blocks_; ++block_num) {
+		// Most entries can be empty after invalidation. Scan their compact
+		// saved words before touching the larger, strided block records.
+		const u32 op = saved[block_num];
+		if (op == 0)
+			continue;
 		const JitBlock &b = blocks_[block_num];
-		if (b.invalid || saved[block_num] == 0)
+		if (b.invalid)
 			continue;
 
 		// Only if we restored it, write it back.
 		if (Memory::ReadUnchecked_U32(b.originalAddress) == b.originalFirstOpcode.encoding)
-			Memory::Write_Opcode_JIT(b.originalAddress, MIPSOpcode(saved[block_num]));
+			Memory::Write_Opcode_JIT(b.originalAddress, MIPSOpcode(op));
 	}
 }
 

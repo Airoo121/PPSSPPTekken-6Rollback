@@ -29,6 +29,7 @@
 #include "Core/Config.h"
 #include "Core/Debugger/MemBlockInfo.h"
 #include "Core/HW/BufferQueue.h"
+#include "Core/HW/SimpleAudioDec.h"
 
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceUtility.h"
@@ -115,6 +116,48 @@ static int AtracDecodeDelay(const AtracBase *atrac) {
 static bool atracInited = true;
 static AtracBase *atracContexts[PSP_MAX_ATRAC_IDS];
 static u32 atracContextTypes[PSP_MAX_ATRAC_IDS];
+
+bool __AtracCaptureRollbackDecoders(AtracRollbackDecoders *state) {
+	if (!state) {
+		return false;
+	}
+	AtracRollbackDecoders captured(PSP_MAX_ATRAC_IDS);
+	for (int i = 0; i < PSP_MAX_ATRAC_IDS; ++i) {
+		if (atracContexts[i] && atracContexts[i]->Decoder()) {
+			auto copy = atracContexts[i]->Decoder()->Clone();
+			if (!copy) {
+				return false;
+			}
+			captured[i] = std::move(copy);
+		}
+	}
+	*state = std::move(captured);
+	return true;
+}
+
+bool __AtracRestoreRollbackDecoders(const AtracRollbackDecoders &state) {
+	if (state.size() != PSP_MAX_ATRAC_IDS) {
+		return false;
+	}
+	std::vector<std::unique_ptr<AudioDecoder>> copies(PSP_MAX_ATRAC_IDS);
+	for (int i = 0; i < PSP_MAX_ATRAC_IDS; ++i) {
+		if (state[i]) {
+			if (!atracContexts[i] || atracContexts[i]->CodecType() != state[i]->GetAudioType()) {
+				return false;
+			}
+			copies[i] = state[i]->Clone();
+			if (!copies[i]) {
+				return false;
+			}
+		}
+	}
+	for (int i = 0; i < PSP_MAX_ATRAC_IDS; ++i) {
+		if (atracContexts[i]) {
+			atracContexts[i]->ReplaceDecoder(copies[i].release());
+		}
+	}
+	return true;
+}
 static int atracLibVersion = 0;
 static u32 atracLibCrc = 0;
 static int g_atracMaxContexts = 6;

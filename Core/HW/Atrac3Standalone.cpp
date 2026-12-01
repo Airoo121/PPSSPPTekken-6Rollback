@@ -1,4 +1,5 @@
 #include "SimpleAudioDec.h"
+#include <vector>
 #include "Common/LogReporting.h"
 #include "ext/at3_standalone/at3_decoders.h"
 
@@ -18,6 +19,9 @@ public:
 	Atrac3Audio(PSPAudioType audioType, int channels, size_t blockAlign, const uint8_t *extraData, size_t extraDataSize)
 		: audioType_(audioType), channels_(channels) {
 		blockAlign_ = (int)blockAlign;
+		if (extraDataSize) {
+			extraData_.assign(extraData, extraData + extraDataSize);
+		}
 		if (audioType_ == PSP_CODEC_AT3) {
 			at3Ctx_ = atrac3_alloc(channels, &blockAlign_, extraData, (int)extraDataSize);
 			if (at3Ctx_) {
@@ -159,12 +163,29 @@ public:
 
 	PSPAudioType GetAudioType() const override { return audioType_; }
 
+	std::unique_ptr<AudioDecoder> Clone() const override {
+		auto copy = std::make_unique<Atrac3Audio>(audioType_, channels_, blockAlign_, extraData_.data(), extraData_.size());
+		if (at3Ctx_ && !atrac3_copy_state(copy->at3Ctx_, at3Ctx_)) {
+			return nullptr;
+		}
+		if (at3pCtx_) {
+			copy->at3pCtx_ = atrac3p_alloc(channels_, &copy->blockAlign_);
+			if (!atrac3p_copy_state(copy->at3pCtx_, at3pCtx_)) {
+				return nullptr;
+			}
+		}
+		copy->codecOpen_ = codecOpen_;
+		copy->codecFailed_ = codecFailed_;
+		return copy;
+	}
+
 private:
 	ATRAC3PContext *at3pCtx_ = nullptr;
 	ATRAC3Context *at3Ctx_ = nullptr;
 
 	int channels_ = 0;
 	int blockAlign_ = 0;
+	std::vector<uint8_t> extraData_;
 
 	float *buffers_[2]{};
 

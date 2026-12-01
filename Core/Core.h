@@ -22,6 +22,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Core/ConfigValues.h"
@@ -195,6 +197,22 @@ bool Core_GetPowerSaving();
 void Core_RunLoopUntil(u64 globalticks);
 void Core_ReenterDispatcher();  // If you've done things that mess with caches, call this so we can run deferred operations.
 
+// CPU-thread-only internal execution cut. The callback runs from Core_RunLoopUntil,
+// after the interpreter/JIT has returned, before the instruction at address executes.
+// It must not run the CPU recursively or take g_frameMutex. One owner at a time;
+// a nonzero token removes only its own registration. Not a user/debugger breakpoint.
+// The caller verifies the game's instruction signature and excludes delay slots.
+// Teardown or memory reinitialization invalidates the token. User pauses are
+// respected; the callback never resumes a paused CPU automatically.
+u64 Core_SetExecutionBoundary(u32 address, std::function<void()> callback);
+// One owner for a bounded set of distinct cuts, including both reset barriers.
+inline constexpr u32 CORE_MAX_EXECUTION_BOUNDARIES = 11;
+u64 Core_SetExecutionBoundaries(const std::vector<u32> &addresses, std::function<void(u32)> callback);
+bool Core_ClearExecutionBoundary(u64 token);
+bool Core_IsExecutionBoundary();  // True only inside the CPU owner's callback.
+// Called by execution checks. Queues a cut and requests dispatcher reentry.
+bool Core_QueueExecutionBoundary(u32 address);
+
 // Runs a function on the CPU thread - the thread that calls Core_RunLoopUntil (and thus, indirectly,
 // NativeFrame). Useful for code running on unrelated threads (like the WebSocket debugger) that needs to
 // safely touch state that's otherwise only ever touched from that thread (breakpoints, stepping, etc.),
@@ -230,6 +248,13 @@ CoreShutdownLock Core_LockAgainstShutdown();
 // waiting for a CPU loop that isn't running (e.g. from the main menu with no game loaded).
 // Called from the CPU thread only - which is whatever thread NativeFrame() itself runs on.
 void Core_ProcessCPUQueue();
+
+// Rollback histories remember the thread that created them. Android replaces the
+// CPU/render thread whenever the app returns from the background (a new
+// VulkanEmuThread), so the original owner is gone. True when `owner` is this
+// thread, or when this thread is the current CPU owner and `owner` was an
+// earlier CPU owner thread that it replaced (they never run at the same time).
+bool Core_IsCPUOwnerThread(std::thread::id owner);
 
 // While the CPU is stopped with nothing pending, the CPU thread blocks briefly rather than
 // spinning (see Core_IdleWaitWhileStepping() in Core.cpp). Call this after making state changes

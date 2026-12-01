@@ -57,6 +57,7 @@
 #include "UI/EmuScreen.h"
 #include "UI/GameSettingsScreen.h"
 #include "UI/MainScreen.h"
+#include "Core/RollbackBuildInfo.h"
 #include "UI/MiscScreens.h"
 #include "UI/MemStickScreen.h"
 #include "UI/MiscViews.h"
@@ -452,20 +453,41 @@ void LogoScreen::DrawForeground(UIContext &dc) {
 
 	// Manually formatting UTF-8 is fun.  \xXX doesn't work everywhere.
 	snprintf(temp, sizeof(temp), "%s Henrik Rydg%c%crd", cr->T_cstr("created", "Created by"), 0xC3, 0xA5);
-	if (System_GetPropertyBool(SYSPROP_APP_GOLD)) {
-		UI::DrawIconShine(dc, Bounds::FromCenter(bounds.centerX() - 125, startY, 60.0f), 0.7f, true);
-		dc.Draw()->DrawImage(ImageID("I_ICON_GOLD"), bounds.centerX() - 125, startY, 1.2f, 0xFFFFFFFF, ALIGN_CENTER);
-	} else {
-		dc.Draw()->DrawImage(ImageID("I_ICON"), bounds.centerX() - 125, startY, 1.2f, 0xFFFFFFFF, ALIGN_CENTER);
+	// Icon + RollbackTekken6 as one group, centered over the lines below.
+	{
+		const ImageID iconID = System_GetPropertyBool(SYSPROP_APP_GOLD) ? ImageID("I_ICON_GOLD") : ImageID("I_ICON");
+		const AtlasImage *iconImg = dc.Draw()->GetAtlas()->getImage(iconID);
+		const AtlasImage *logoImg = dc.Draw()->GetAtlas()->getImage(ImageID("I_LOGO"));
+		const float iconScale = 1.2f;
+		const float iconW = iconImg ? iconImg->w * iconScale : 0.0f;
+		const float gap = 12.0f;
+		const FontStyle *big = UI::GetTextStyle(dc, UI::TextSize::Big);
+		float textW = 0.0f, textH = 0.0f;
+		dc.MeasureText(*big, 1.0f, 1.0f, ROLLBACK_BRAND_NAME, &textW, &textH);
+		float scale = logoImg && textH > 0.0f ? logoImg->h * 1.5f / textH : 2.0f;
+		const float available = bounds.w - 32.0f - iconW - gap;
+		if (textW * scale > available && textW > 0.0f) scale = available / textW;
+		const float groupW = iconW + gap + textW * scale;
+		const float left = bounds.centerX() - groupW * 0.5f;
+		if (System_GetPropertyBool(SYSPROP_APP_GOLD))
+			UI::DrawIconShine(dc, Bounds::FromCenter(left + iconW * 0.5f, startY, 60.0f), 0.7f, true);
+		dc.Draw()->DrawImage(iconID, left + iconW * 0.5f, startY, iconScale, 0xFFFFFFFF, ALIGN_CENTER);
+		dc.Flush();
+		dc.SetFontStyle(*big);
+		dc.SetFontScale(scale, scale);
+		dc.DrawText(ROLLBACK_BRAND_NAME, left + iconW + gap, startY, colorAlpha(0xFFFFFFFF, alpha), ALIGN_LEFT | ALIGN_VCENTER);
+		dc.Flush();
 	}
-	dc.Draw()->DrawImage(ImageID("I_LOGO"), bounds.centerX() + 45, startY, 1.5f, 0xFFFFFFFF, ALIGN_CENTER);
-	//dc.Draw()->DrawTextShadow(UBUNTU48, "PPSSPP", bounds.w / 2, bounds.h / 2 - 30, textColor, ALIGN_CENTER);
+	(void)temp;
 	dc.SetFontScale(1.0f, 1.0f);
 	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawText(temp, bounds.centerX(), startY + 70, textColor, ALIGN_CENTER);
-	dc.DrawText(cr->T_cstr("license", "Free Software under GPL 2.0+"), bounds.centerX(), startY + 110, textColor, ALIGN_CENTER);
-
-	dc.DrawText("www.ppsspp.org", bounds.centerX(), startY + 160, textColor, ALIGN_CENTER);
+	dc.DrawText(ROLLBACK_APP_VERSION, bounds.centerX(), startY + 70, textColor, ALIGN_CENTER);
+	// PPSSPP is GPL 2.0+: a modified version that shows a start-up notice must
+	// keep a license notice (GPLv2 section 2c). One small line.
+	(void)temp;
+	dc.DrawText("Based on PPSSPP - Free Software under GPL 2.0+", bounds.centerX(), startY + 110, textColor, ALIGN_CENTER);
+	// What this build is, same font and size as the lines above.
+	dc.DrawText(ROLLBACK_TAGLINE, bounds.centerX(), startY + 150, textColor, ALIGN_CENTER);
 
 #if !PPSSPP_PLATFORM(UWP) || defined(_DEBUG)
 	// Draw the graphics API, except on UWP where it's always D3D11
@@ -475,7 +497,7 @@ void LogoScreen::DrawForeground(UIContext &dc) {
 	// Add some emoji for testing.
 	apiName += CodepointToUTF8(0x1F41B) + CodepointToUTF8(0x1F41C) + CodepointToUTF8(0x1F914);
 #endif
-	dc.DrawText(apiName, bounds.centerX(), startY + 200, textColor, ALIGN_CENTER);
+	dc.DrawText(apiName, bounds.centerX(), startY + 210, textColor, ALIGN_CENTER);
 #endif
 
 	dc.Flush();

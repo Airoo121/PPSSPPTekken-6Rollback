@@ -33,6 +33,7 @@
 #include "Common/GPU/thin3d.h"
 #include "Core/HDRemaster.h"
 #include "Core/Config.h"
+#include "Core/ELF/ParamSFO.h"
 #include "Core/Debugger/MemBlockInfo.h"
 #include "Core/System.h"
 #include "Core/HW/Display.h"
@@ -606,9 +607,10 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 
 		// Validate the texture still matches the cache entry.
 		bool match = entry->MatchesProperties(dim, texFormat, maxLevel);
-		const char *reason = "(matches)";
-		if (match == false) {
-			reason = "different params";
+		const char *reason = match ? "(matches)" : "different params";
+		if (match && !CheckRollbackTextureBeforeBind(entry)) {
+			match = false;
+			reason = "rollback source changed";
 		}
 
 		// Check for dynamic CLUT status
@@ -938,6 +940,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 	VERBOSE_LOG(Log::TexCache, "%08x: Creating new texture, hash %08x (maxSeenV=%d), w: %d h: %d, creating", texaddr, entry->fullhash, entry->maxSeenV, w, h);
 
 	BuildTexture(entry);
+	RememberRollbackTexture(entry);
 	ForgetLastTexture();  // is this needed?
 	return ApplyTextureFinish(entry, doBind);
 }
@@ -2725,7 +2728,145 @@ void TextureCacheCommon::DeviceRestore(Draw::DrawContext *draw) {
 	clutTextureCache_.DeviceRestore(draw);
 }
 
+bool TextureCacheCommon::DescribeRollbackTextureLevel(unsigned level, GETextureFormat format, RollbackTextureSource::Level *out) const {
+	if (!out || level >= 8) return false;
+	const u32 address = gstate.getTextureAddress(level);
+	const u16 dim = gstate.getTextureDimension(level);
+	const u32 bufw = GetTextureBufw(level, address, format);
+	if (bufw < (u32)dimWidth(dim) || bufw > UINT16_MAX) return false;
+	const u32 rowBytes = (textureBitsPerPixel[format] * bufw + 7) / 8;
+	const u32 bytes = ((rowBytes + 15) & ~15U) * ((dimHeight(dim) + 7) & ~7U);
+	if (!bytes || bytes > 1024 * 1024 || !Memory::IsValidRange(address, bytes)) return false;
+	*out = {address, bytes, dim, (u16)bufw, 0};
+	return true;
+}
+
+void TextureCacheCommon::RememberRollbackTexture(const TexCacheEntry *entry) {
+	if (!g_Config.bEnableTekken6Rollback || g_paramSFO.GetDiscID() != "ULUS10466") return;
+	const u64 key = entry->CacheKey();
+	rollbackTextureSources_.erase(key);
+	if (entry->maxLevel >= 8 || entry->replacedTexture || IsFakeMipmapChange() || (entry->status &
+		(TexStatus::VIDEO | TexStatus::IS_3D | TexStatus::IS_SCALED_OR_REPLACED | TexStatus::FRAMEBUFFER_OVERLAP |
+		 TexStatus::IS_PPGE_ATLAS | TexStatus::CLUT_GPU))) return;
+	// Stale metadata never owns a texture. Keep its memory bounded independently
+	// of cache churn; entries lacking a full source proof use normal rebuilding.
+	if (rollbackTextureSources_.size() >= 512) {
+		for (auto it = rollbackTextureSources_.begin(); it != rollbackTextureSources_.end();) {
+			const auto live = cache_.find(it->first);
+			if (live == cache_.end() || live->second.get() != it->second.entry) it = rollbackTextureSources_.erase(it);
+			else ++it;
+		}
+		if (rollbackTextureSources_.size() >= 512) return;
+	}
+	RollbackTextureSource proof;
+	proof.entry = entry; proof.count = (entry->status & TexStatus::NO_MIPS) ? 1 : entry->maxLevel + 1;
+	proof.requestedMaxLevel = gstate.getTextureMaxLevel(); proof.swizzled = gstate.isTextureSwizzled();
+	proof.indexed = gstate.isTextureFormatIndexed();
+	u32 total = 0;
+	for (unsigned level = 0; level < proof.count; ++level) {
+		auto &source = proof.levels[level];
+		if (!DescribeRollbackTextureLevel(level, entry->format, &source)) return;
+		total += source.bytes;
+		if (total > 2 * 1024 * 1024) return;
+		source.hash = XXH3_64bits(Memory::GetPointerUnchecked(source.address), source.bytes);
+	}
+	proof.paletteFormat = gstate.clutformat; proof.textureMode = gstate.texmode;
+	proof.paletteLoadBlocks = gstate.getClutLoadBlocks();
+	if (proof.indexed) memcpy(proof.palette.data(), clutBufRaw_, proof.palette.size());
+	rollbackTextureSources_.emplace(key, std::move(proof));
+}
+
+bool TextureCacheCommon::CheckRollbackTextureBeforeBind(const TexCacheEntry *entry) {
+	auto it = rollbackTextureSources_.find(entry->CacheKey());
+	if (it == rollbackTextureSources_.end() || it->second.entry != entry || !it->second.checkBeforeBind) return true;
+	auto &proof = it->second;
+	proof.checkBeforeBind = false;
+	if (proof.textureMode != gstate.texmode || proof.requestedMaxLevel != gstate.getTextureMaxLevel() ||
+		proof.swizzled != gstate.isTextureSwizzled() ||
+		proof.indexed != gstate.isTextureFormatIndexed() ||
+		(proof.indexed && (proof.paletteFormat != gstate.clutformat || proof.paletteLoadBlocks != gstate.getClutLoadBlocks() ||
+		 memcmp(proof.palette.data(), clutBufRaw_, proof.palette.size())))) return false;
+	// Recheck every mip's address/layout and full contents at the first bind,
+	// including any guest writes since restore. The normal cache only hashes
+	// the base level, which is insufficient for this cross-restore reuse.
+	for (unsigned level = 0; level < proof.count; ++level) {
+		RollbackTextureSource::Level now;
+		const auto &saved = proof.levels[level];
+		if (!DescribeRollbackTextureLevel(level, entry->format, &now) ||
+			now.address != saved.address || now.bytes != saved.bytes || now.dim != saved.dim || now.bufw != saved.bufw ||
+			XXH3_64bits(Memory::GetPointerUnchecked(now.address), now.bytes) != saved.hash) return false;
+	}
+	return true;
+}
+
+void TextureCacheCommon::BeginRollbackRestore() {
+	rollbackRestoreUnchanged_.clear();
+	for (auto &[key, source] : rollbackTextureSources_) source.matched = 0;
+	rollbackRestoreActive_ = true;
+}
+
+void TextureCacheCommon::CancelRollbackRestore() {
+	rollbackRestoreActive_ = false;
+	rollbackRestoreUnchanged_.clear();
+}
+
+void TextureCacheCommon::InspectRollbackRestoreMemory(const u8 *current, const u8 *incoming, size_t bytes) {
+	if (!rollbackRestoreActive_) return;
+	for (const auto &[key, entry] : cache_) {
+		if (entry->replacedTexture || (entry->status & (TexStatus::VIDEO | TexStatus::IS_3D |
+			TexStatus::IS_SCALED_OR_REPLACED | TexStatus::FRAMEBUFFER_OVERLAP | TexStatus::IS_PPGE_ATLAS |
+			TexStatus::CLUT_GPU))) continue;
+		auto it = rollbackTextureSources_.find(key);
+		if (it == rollbackTextureSources_.end() || it->second.entry != entry.get()) continue;
+		auto &proof = it->second;
+		for (unsigned level = 0; level < proof.count; ++level) {
+			const auto &source = proof.levels[level];
+			if (!Memory::IsValidRange(source.address, source.bytes)) continue;
+			if (RollbackRangeUnchanged(current, incoming, bytes, Memory::GetPointerUnchecked(source.address), source.bytes)) {
+				proof.matched |= 1U << level;
+				rollbackRestoreStats_[3] += source.bytes;
+			}
+		}
+		if (proof.count && proof.matched == (1U << proof.count) - 1) rollbackRestoreUnchanged_.insert(key);
+	}
+}
+
+bool TextureCacheCommon::ClearForRollbackRestore() {
+	if (!rollbackRestoreActive_) return false;
+	rollbackRestoreActive_ = false;
+	TexCache retained;
+	std::map<u64, RollbackTextureSource> retainedSources;
+	for (auto it = cache_.begin(); it != cache_.end();) {
+		if (rollbackRestoreUnchanged_.count(it->first)) {
+			// Still run the normal content hash/property check at the first bind;
+			// cached host handles never authorize stale texture data.
+			it->second->status |= TexStatus::HASH_RECHECK;
+			it->second->lastSyncDomain = -1;
+			it->second->lastFrame = gpuStats.totals.numFlips;
+			auto keep = it++;
+			const auto source = rollbackTextureSources_.find(keep->first);
+			source->second.checkBeforeBind = true;
+			retainedSources.insert(rollbackTextureSources_.extract(source));
+			retained.insert(cache_.extract(keep));
+		} else {
+			++it;
+		}
+	}
+	++rollbackRestoreStats_[0];
+	rollbackRestoreStats_[1] += retained.size();
+	rollbackRestoreStats_[2] += cache_.size() + secondCache_.size();
+	// Keep the usual palette, secondary-cache and backend cleanup. Retained
+	// texture objects are temporarily outside the cache and cannot be freed.
+	Clear(true);
+	cache_.swap(retained);
+	rollbackTextureSources_.swap(retainedSources);
+	ForgetLastTexture();
+	return true;
+}
+
 void TextureCacheCommon::Clear(bool delete_them) {
+	CancelRollbackRestore();
+	rollbackTextureSources_.clear();
 	textureShaderCache_.Clear();
 	for (TexCache::iterator iter = cache_.begin(); iter != cache_.end(); ++iter) {
 		ReleaseTexture(iter->second.get(), delete_them);

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "Core/HW/MediaEngine.h"
 #include "Core/HLE/sceAudiocodec.h"
 
@@ -39,6 +41,8 @@ public:
 	// NOTE: This can come late (MediaEngine::getAudioSample)! But it will come before the first Decode.
 	virtual void SetChannels(int channels) = 0;
 	virtual void FlushBuffers() {}
+	// In-process offline rollback checkpoints only. Unsupported codecs fail closed.
+	virtual std::unique_ptr<AudioDecoder> Clone() const { return nullptr; }
 
 	// Just metadata.
 	void SetCtxPtr(uint32_t ptr) { ctxPtr = ptr; }

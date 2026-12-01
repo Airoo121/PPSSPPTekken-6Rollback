@@ -659,6 +659,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			return;
 		}
 
+		// A downloaded update that is now installed is no longer needed.
+		RollbackUpdateInstaller.cleanupInstalledUpdate(this);
+
 		WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
 
 		// In case app launched from homescreen shortcut, get shortcut parameter
@@ -1055,6 +1058,8 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	protected void onResume() {
 		super.onResume();
 		lifeCycle.onResume();
+		// Back from the "Install unknown apps" screen: continue a pending update.
+		RollbackUpdateInstaller.resumeIfPending(this);
 
 		updateSustainedPerformanceMode();
 		sizeManager.onResume();
@@ -1501,6 +1506,10 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 					return false;
 				}
 			}
+		} else if (command.equals("install_update_apk")) {
+			return RollbackUpdateInstaller.install(this, params);
+		} else if (command.equals("publish_capture_video")) {
+			return RollbackCaptureSaver.publish(this, params);
 		} else if (command.equals("launchEmail")) {
 			try {
 				Intent send = new Intent(Intent.ACTION_SENDTO);

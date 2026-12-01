@@ -191,7 +191,8 @@ public:
 	void Reset();
 	void UpdateCore(CPUCore desired);
 
-	void DoState(PointerWrap &p);
+	// Internal rollback loads keep the same CPU core and memory mapping.
+	void DoState(PointerWrap &p, bool reuseJitAllocation = false, bool retainJitCode = false);
 
 	// MUST start with r and be followed by f, v, and t!
 	u32 r[32];
@@ -290,6 +291,8 @@ public:
 	void ProcessPendingInvalidates();
 
 private:
+	void ResetRegisters();
+
 	// Doesn't need save stating.
 	std::vector<PendingCacheOperation> pendingInvalidates_;
 	bool invalidateAll_ = false;

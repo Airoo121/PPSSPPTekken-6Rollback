@@ -220,6 +220,11 @@ void DrawEngineGLES::Flush() {
 	if (!numDrawVerts_) {
 		return;
 	}
+	if (DiscardRollbackReplayFlush()) {
+		framebufferManager_->SetColorUpdated(gstate_c.skipDrawReason);
+		gpuCommon_->NotifyFlush();
+		return;
+	}
 	PROFILE_THIS_SCOPE("flush");
 	FrameData &frameData = frameData_[render_->GetCurFrame()];
 	VShaderID vsid;

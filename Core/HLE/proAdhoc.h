@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <climits>
 #include <ctime>
@@ -734,7 +735,8 @@ class PointerWrap;
 
 class AfterAdhocMipsCall : public PSPAction {
 public:
-	AfterAdhocMipsCall() {}
+	AfterAdhocMipsCall();
+	~AfterAdhocMipsCall() override;
 	static PSPAction* Create() { return new AfterAdhocMipsCall(); }
 	void DoState(PointerWrap& p) override;
 	void run(MipsCall& call) override;
@@ -772,6 +774,33 @@ extern std::atomic<int> metasocket;
 extern SceNetAdhocctlParameter parameter;
 extern SceNetAdhocctlAdhocId product_code;
 extern std::thread friendFinderThread;
+// Lock before adhocEvtMtx/peerlock. Checkpoints use a nonblocking CPU-owner
+// lease; the control worker drops this lock while sleeping or paused.
+// An explicit bounded host wait keeps lock contention out of guest timing.
+class AdhocControlLease {
+public:
+	explicit AdhocControlLease(int waitMs = 0);
+	~AdhocControlLease();
+	AdhocControlLease(const AdhocControlLease &) = delete;
+	AdhocControlLease &operator=(const AdhocControlLease &) = delete;
+	bool Held() const { return lock_.owns_lock(); }
+	bool Waited() const { return waited_; }
+	static bool HeldOnCurrentThread();
+	// Owned replay only: pin the current control socket until this lease ends.
+	// A waiting worker may send PING, without receiving or changing peer state.
+	bool RetainServerHeartbeat();
+	static bool RetainedServerHeartbeatHealthy();
+private:
+	std::unique_lock<std::recursive_mutex> lock_;
+	bool waited_ = false;
+	bool heartbeat_ = false;
+};
+struct AdhocControlWorkerWaitStats {
+	u64 requests = 0, maximumUs = 0, currentUs = 0;
+	u64 replayPings = 0, replayPingFailures = 0;
+};
+std::unique_lock<std::recursive_mutex> LockAdhocControlWorker(const std::atomic<bool> &running);
+AdhocControlWorkerWaitStats GetAdhocControlWorkerWaitStats();
 extern std::recursive_mutex peerlock;
 extern AdhocSocket* adhocSockets[MAX_SOCKET];
 
@@ -893,6 +922,34 @@ struct ChatLogEntry {
 std::vector<ChatLogEntry> getChatLog();
 int GetChatChangeID();
 int GetChatMessageCount();
+int GetServerChatMessageCount();  // Server (GLOBAL) messages only.
+
+// v0.8 Tekken 6 GLOBAL chat: the server chat of the shared BTLLOBBY group.
+struct TekkenGlobalChatStatus {
+	bool connected = false;  // Signed in to the Ad Hoc server.
+	bool inGlobal = false;   // In the BTLLOBBY group itself.
+	bool canSend = false;    // In any group: the server delivers to that group's players.
+	bool bridged = false;    // In another lobby, with the BTLLOBBY chat connection up.
+	std::string group;       // Current Ad Hoc group (empty when none).
+	int players = 0;         // Players in this group, including this one.
+};
+TekkenGlobalChatStatus GetTekkenGlobalChatStatus();
+
+// v0.8 Tekken 6 LOBBY: the server chat of the room group this player is in.
+struct TekkenLobbyChatStatus2 {
+	bool connected = false;  // Signed in to the Ad Hoc server.
+	bool inRoom = false;     // In a room group (not BTLLOBBY).
+	std::string group;
+	int players = 0;         // Players in this room, including this one.
+};
+TekkenLobbyChatStatus2 GetTekkenLobbyChatStatus();
+bool sendTekkenLobbyChat(std::string_view chatString);
+std::vector<ChatLogEntry> getTekkenLobbyLog();
+int GetTekkenLobbyChangeID();
+int GetTekkenLobbyIncoming();
+// Sends to GLOBAL only while in BTLLOBBY, with the same spam limits as LOBBY.
+// Returns false (and logs why) when it was not sent.
+bool sendTekkenGlobalChat(std::string_view chatString);
 
 /*
  * Find a Peer/Friend by MAC address

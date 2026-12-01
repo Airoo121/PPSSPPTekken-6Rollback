@@ -17,6 +17,15 @@
 
 #pragma once
 
+#include "Core/HW/SasReverb.h"
+
+struct SasRollbackState {
+	bool instancePresent = false;
+	SasReverb::RollbackState reverb;
+};
+bool __SasCaptureRollbackState(SasRollbackState *state);
+bool __SasRestoreRollbackState(const SasRollbackState &state);
+
 void __SasInit();
 void __SasDoState(PointerWrap &p);
 void __SasShutdown();

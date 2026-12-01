@@ -199,6 +199,13 @@ void GLRenderManager::BindFramebufferAsRenderTarget(GLRFramebuffer *fb, GLRRende
 		VLOG("Empty render step. Usually happens after uploading pixels.");
 	}
 
+	// A later whole-target clear can also replace the immediately preceding
+	// pass to this same target. No copy/readback or other target intervened.
+	if (!steps_.empty() && steps_.back()->stepType == GLRStepType::RENDER &&
+		steps_.back()->render.framebuffer == fb && color == GLRRenderPassAction::CLEAR &&
+		depth == GLRRenderPassAction::CLEAR && stencil == GLRRenderPassAction::CLEAR) {
+		DiscardOverwrittenDrawsForClear(steps_.back(), GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, 0xF, 0);
+	}
 	GLRStep *step = new GLRStep{ GLRStepType::RENDER };
 	// This is what queues up new passes, and can end previous ones.
 	step->render.framebuffer = fb;

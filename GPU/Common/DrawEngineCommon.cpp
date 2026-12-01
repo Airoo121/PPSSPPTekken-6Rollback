@@ -39,6 +39,10 @@
 #include "GPU/ge_constants.h"
 #include "GPU/GPUState.h"
 
+std::atomic<bool> DrawEngineCommon::g_discardRollbackReplayDraws{false};
+std::atomic<bool> DrawEngineCommon::g_discardRollbackLiveDraws{false};
+std::atomic<uint64_t> DrawEngineCommon::g_discardedRollbackReplayFlushes{0};
+
 enum {
 	TRANSFORMED_VERTEX_BUFFER_SIZE = VERTEX_BUFFER_MAX * sizeof(TransformedVertex),
 };

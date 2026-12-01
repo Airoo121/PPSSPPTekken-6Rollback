@@ -23,6 +23,7 @@
 
 #include "Common/StringUtils.h"
 #include "Common/MachineContext.h"
+#include "Core/RollbackWriteTracker.h"
 
 #if PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86)
 #include "Common/x64Analyzer.h"
@@ -114,6 +115,10 @@ static bool DisassembleNativeAt(const uint8_t *codePtr, int instructionSize, std
 }
 
 bool HandleFault(uintptr_t hostAddress, void *ctx) {
+	// v1.0.6: a write to a RAM page tracked since the last rollback checkpoint
+	// (read-only until its first write). Recorded and retried; never a crash.
+	if (RollbackWriteTracker::HandleFault(hostAddress))
+		return true;
 	if (inCrashHandler)
 		return false;
 	inCrashHandler = true;

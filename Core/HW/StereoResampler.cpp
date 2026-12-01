@@ -235,17 +235,79 @@ void StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_f
 	// Let's not count the underrun padding here.
 	outputSampleCount_ += currentSample / 2;
 
-	// Padding with the last value to reduce clicking
-	short s[2];
-	s[0] = clamp_s16(buffer_[(indexR - 1) & INDEX_MASK]);
-	s[1] = clamp_s16(buffer_[(indexR - 2) & INDEX_MASK]);
-	for (; currentSample < numSamples * 2; currentSample += 2) {
-		samples[currentSample] = s[0];
-		samples[currentSample + 1] = s[1];
+	constexpr int RAMP = 64;  // ~1.5 ms
+	const unsigned int produced = currentSample / 2;
+
+	// After running dry, ease from the last sample we sent into the new data
+	// instead of jumping to it.
+	if (rampIn_ && produced > 0) {
+		const int offL = lastOut_[0] - samples[0];
+		const int offR = lastOut_[1] - samples[1];
+		const unsigned int n = std::min<unsigned int>(RAMP, produced);
+		for (unsigned int i = 0; i < n; ++i) {
+			const int w = RAMP - (int)i;
+			samples[i * 2] = clamp_s16(samples[i * 2] + offL * w / RAMP);
+			samples[i * 2 + 1] = clamp_s16(samples[i * 2 + 1] + offR * w / RAMP);
+		}
+		rampIn_ = false;
+	}
+
+	// Running dry (e.g. while a rollback correction holds the emulator): fade
+	// the last sample to silence. Holding it and then jumping back clicks.
+	if (currentSample < numSamples * 2) {
+		const int startL = produced > 0 ? samples[(produced - 1) * 2] : lastOut_[0];
+		const int startR = produced > 0 ? samples[(produced - 1) * 2 + 1] : lastOut_[1];
+		int i = 0;
+		for (; currentSample < numSamples * 2; currentSample += 2, ++i) {
+			const int w = std::max(0, RAMP - i);
+			samples[currentSample] = (s16)(startL * w / RAMP);
+			samples[currentSample + 1] = (s16)(startR * w / RAMP);
+		}
+		rampIn_ = true;
+	}
+	if (numSamples > 0) {
+		lastOut_[0] = samples[(numSamples - 1) * 2];
+		lastOut_[1] = samples[(numSamples - 1) * 2 + 1];
 	}
 
 	// Flush cached variable
 	indexR_.store(indexR);
+}
+
+// Executes on the emulator thread. A rollback correction resumes from a
+// different game state, so its sound does not continue what is queued. Blend
+// the queued tail into the new sound (equal-length overlap), then queue the
+// rest. Only samples well ahead of the reader are touched; the reader only
+// moves forward, so it cannot reach them while this runs.
+void StereoResampler::PushSplicedSamples(const s32 *samples, unsigned int numSamples, float multiplier) {
+	constexpr unsigned int MAX_FADE = 256;    // ~5.8 ms
+	constexpr unsigned int MIN_FADE = 16;
+	constexpr unsigned int READER_MARGIN = 128;  // ~2.9 ms the reader cannot cover meanwhile
+	const int INDEX_MASK = (maxBufsize_ * 2 - 1);
+	const u32 indexW = indexW_.load();
+	const unsigned int queued = ((indexW - indexR_.load()) & INDEX_MASK) / 2;
+	unsigned int fade = std::min(numSamples, MAX_FADE);
+	fade = std::min(fade, queued > READER_MARGIN ? queued - READER_MARGIN : 0u);
+	if (fade < MIN_FADE || rampWrite_) {
+		PushSamples(samples, numSamples, multiplier);
+		return;
+	}
+	s16 incoming[MAX_FADE * 2];
+	ClampBufferToS16WithVolume(incoming, samples, fade * 2, (int)(multiplier * 4096.0f));
+	// Overlap: queued tail [indexW - fade, indexW) with incoming [0, fade).
+	for (unsigned int i = 0; i < fade; ++i) {
+		const u32 pos = indexW - (fade - i) * 2;
+		const int w = (int)(((i + 1) << 12) / (fade + 1));  // 0..4096
+		for (int ch = 0; ch < 2; ++ch) {
+			s16 &old = buffer_[(pos + ch) & INDEX_MASK];
+			old = clamp_s16((old * (4096 - w) + incoming[i * 2 + ch] * w) >> 12);
+		}
+	}
+	lastWritten_[0] = buffer_[(indexW - 2) & INDEX_MASK];
+	lastWritten_[1] = buffer_[(indexW - 1) & INDEX_MASK];
+	inputSampleCount_ += fade;
+	if (numSamples > fade)
+		PushSamples(samples + fade * 2, numSamples - fade, multiplier);
 }
 
 // Executes on the emulator thread, pushing sound into the buffer.
@@ -272,6 +334,8 @@ void StereoResampler::PushSamples(const s32 *samples, unsigned int numSamples, f
 			overrunCount_++;
 		}
 		// TODO: "Timestretch" by doing a windowed overlap with existing buffer content?
+		// The next block written must not jump from what is already queued.
+		rampWrite_ = true;
 		return;
 	}
 
@@ -285,6 +349,27 @@ void StereoResampler::PushSamples(const s32 *samples, unsigned int numSamples, f
 		ClampBufferToS16WithVolume(&buffer_[0], samples + indexW_left_samples, numSamples * 2 - indexW_left_samples, volume);
 	} else {
 		ClampBufferToS16WithVolume(&buffer_[indexW & INDEX_MASK], samples, numSamples * 2, volume);
+	}
+
+	// A block was dropped (buffer full): ease the new block in from the last
+	// queued sample so the gap is not a click.
+	if (rampWrite_ && numSamples > 0) {
+		constexpr unsigned int RAMP = 64;
+		const int offL = lastWritten_[0] - buffer_[indexW & INDEX_MASK];
+		const int offR = lastWritten_[1] - buffer_[(indexW + 1) & INDEX_MASK];
+		const unsigned int n = std::min(RAMP, numSamples);
+		for (unsigned int i = 0; i < n; ++i) {
+			const int w = (int)(RAMP - i);
+			int16_t &l = buffer_[(indexW + i * 2) & INDEX_MASK];
+			int16_t &r = buffer_[(indexW + i * 2 + 1) & INDEX_MASK];
+			l = clamp_s16(l + offL * w / (int)RAMP);
+			r = clamp_s16(r + offR * w / (int)RAMP);
+		}
+		rampWrite_ = false;
+	}
+	if (numSamples > 0) {
+		lastWritten_[0] = buffer_[(indexW + (numSamples - 1) * 2) & INDEX_MASK];
+		lastWritten_[1] = buffer_[(indexW + (numSamples - 1) * 2 + 1) & INDEX_MASK];
 	}
 
 	indexW_ += numSamples * 2;

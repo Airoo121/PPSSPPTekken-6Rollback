@@ -176,6 +176,17 @@ inline void System_ShareText(std::string_view text) {
 	g_requestManager.MakeSystemRequest(SystemRequestType::SHARE_TEXT, NO_REQUESTER_TOKEN, nullptr, nullptr, text, "", 0);
 }
 
+// Android: opens the system installer for a downloaded, verified update APK.
+inline bool System_InstallUpdatePackage(std::string_view apkPath) {
+	return g_requestManager.MakeSystemRequest(SystemRequestType::INSTALL_UPDATE_PACKAGE, NO_REQUESTER_TOKEN, nullptr, nullptr, apkPath, "", 0);
+}
+
+// Android: moves a finished MP4 (param: temp path) into Movies/PPSSPP/<subfolder> via MediaStore,
+// or, when subfolder is "<Movies subfolder>|<folder content URI>", into the chosen folder.
+inline bool System_PublishCaptureVideo(std::string_view path, std::string_view subfolder) {
+	return g_requestManager.MakeSystemRequest(SystemRequestType::PUBLISH_CAPTURE_VIDEO, NO_REQUESTER_TOKEN, nullptr, nullptr, path, subfolder, 0);
+}
+
 inline void System_NotifyUIEvent(UIEventNotification notification) {
 	g_requestManager.MakeSystemRequest(SystemRequestType::NOTIFY_UI_EVENT, NO_REQUESTER_TOKEN, nullptr, nullptr, "", "", (int64_t)notification, 0);
 }

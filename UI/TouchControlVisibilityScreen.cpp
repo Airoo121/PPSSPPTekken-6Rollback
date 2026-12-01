@@ -99,6 +99,8 @@ void TouchControlVisibilityScreen::CreateDialogViews(UI::ViewGroup *parent) {
 	}});
 	toggles_.push_back({ "Fast-forward", &touch.touchFastForwardKey.show, ImageID::invalid(), nullptr});
 	toggles_.push_back({ "Pause", &touch.touchPauseKey.show, ImageID("I_HAMBURGER"), nullptr});
+	toggles_.push_back({ "Save Instant Replay", &touch.touchCaptureReplayKey.show, ImageID("I_ROTATE_LEFT"), nullptr});
+	toggles_.push_back({ "Start/Stop Recording", &touch.touchCaptureRecordKey.show, ImageID::invalid(), nullptr});
 
 	for (int i = 0; i < TouchControlConfig::CUSTOM_BUTTON_COUNT; i++) {
 		char temp[256];

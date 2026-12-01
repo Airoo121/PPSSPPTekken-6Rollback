@@ -46,7 +46,7 @@ void DisplayNotifySleep(double t, int pos = -1);
 bool DisplayIsRunningSlow();
 
 void DisplayFireVblankStart();
-void DisplayFireVblankEnd();
+void DisplayFireVblankEnd(int cyclesLate = 0);
 void DisplayFireFlip();
 void DisplayFireActualFlip();
 

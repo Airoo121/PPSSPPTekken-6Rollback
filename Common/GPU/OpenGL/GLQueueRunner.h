@@ -353,6 +353,52 @@ struct GLRStep {
 	};
 };
 
+// Discard only host draw calls whose color, depth and stencil results will
+// all be replaced before this render pass ends. Copies/readbacks end a pass;
+// framebuffer sampling, mip generation and unknown commands are barriers.
+// Keep state commands and uploads in order, including their owned payloads.
+inline size_t GLRDiscardDrawsOverwrittenByClear(GLRStep *step, int clearMask, int colorMask, int scissorW) {
+	constexpr int all = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+	if (!step || step->stepType != GLRStepType::RENDER || !step->render.framebuffer ||
+		scissorW != 0 || colorMask != 0xF || (clearMask & all) != all)
+		return 0;
+	// glClear obeys depth/stencil write masks. They are inherited unless an
+	// enabled state command sets them; disabled tests do not change the masks.
+	int depthWrite = -1, stencilWrite = -1;
+	for (const auto &c : step->commands) {
+		switch (c.cmd) {
+		case GLRRenderCommand::DEPTH:
+			if (c.depth.enabled) depthWrite = c.depth.write ? 1 : 0;
+			break;
+		case GLRRenderCommand::STENCIL:
+			if (c.stencil.enabled) stencilWrite = c.stencil.writeMask;
+			break;
+		case GLRRenderCommand::BLEND: case GLRRenderCommand::BLENDCOLOR: case GLRRenderCommand::LOGICOP:
+		case GLRRenderCommand::UNIFORM4I: case GLRRenderCommand::UNIFORM4UI: case GLRRenderCommand::UNIFORM4F:
+		case GLRRenderCommand::UNIFORMMATRIX: case GLRRenderCommand::UNIFORMSTEREOMATRIX:
+		case GLRRenderCommand::TEXTURESAMPLER: case GLRRenderCommand::TEXTURELOD:
+		case GLRRenderCommand::VIEWPORT: case GLRRenderCommand::SCISSOR: case GLRRenderCommand::RASTER:
+		case GLRRenderCommand::CLEAR: case GLRRenderCommand::INVALIDATE:
+		case GLRRenderCommand::BINDPROGRAM: case GLRRenderCommand::BINDTEXTURE: case GLRRenderCommand::BIND_VERTEX_BUFFER:
+		case GLRRenderCommand::DRAW: case GLRRenderCommand::TEXTURE_SUBIMAGE:
+			break;
+		default:
+			return 0;
+		}
+	}
+	if (depthWrite != 1 || stencilWrite != 0xFF) return 0;
+	size_t kept = 0;
+	const size_t before = step->commands.size();
+	for (size_t i = 0; i < before; ++i) {
+		if (step->commands[i].cmd != GLRRenderCommand::DRAW) {
+			if (kept != i) step->commands[kept] = step->commands[i];
+			++kept;
+		}
+	}
+	step->commands.resize(kept);
+	return before - kept;
+}
+
 class GLQueueRunner {
 public:
 	GLQueueRunner() {}

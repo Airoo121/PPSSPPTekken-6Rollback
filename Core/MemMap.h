@@ -21,6 +21,7 @@
 
 #include <cstring>
 #include <cstdint>
+#include <vector>
 #ifndef offsetof
 #include <stddef.h>
 #endif
@@ -134,15 +135,50 @@ ENUM_CLASS_BITOPS(MemMapSetupFlags);
 // Init and Shutdown
 bool Init(MemMapSetupFlags flags);
 void Shutdown();
-void DoState(PointerWrap &p);
+// An owned rollback writer may retain immutable pages instead of materializing
+// identical ranges. Normal saves and every restore still use a complete buffer.
+// Copy callbacks finish before returning. On reads they must materialize the
+// complete destination range; returning false rejects the serialized state.
+struct StateMemoryCopy {
+	void *context;
+	bool (*copy)(void *, u8 *, const u8 *, size_t);
+};
+// Frequent rollback captures can avoid worker dispatch while retaining identical bytes.
+void DoState(PointerWrap &p, bool useParallelCopy = true, const StateMemoryCopy *stateCopy = nullptr);
 
 // False when shutdown has already been called.
 bool IsActive();
 
+// Scoped compiler read evidence. This is host-only and never serialized.
+struct InstructionRead {
+	u32 address, value;
+	bool resolveReplacements;
+};
+class InstructionReadScope {
+public:
+	explicit InstructionReadScope(std::vector<InstructionRead> *reads);
+	~InstructionReadScope();
+	InstructionReadScope(const InstructionReadScope &) = delete;
+	InstructionReadScope &operator=(const InstructionReadScope &) = delete;
+private:
+	std::vector<InstructionRead> *previous_;
+	u64 previousGeneration_;
+};
+// The compiler calls this when an opcode depends on non-instruction metadata.
+void RejectInstructionReadProof();
 // used by JIT to read instructions. Does not resolve replacements.
 Opcode Read_Opcode_JIT(const u32 _Address);
 // used by JIT. Reads in the "Locked cache" mode
 void Write_Opcode_JIT(const u32 _Address, const Opcode& _Value);
+// A code marker (JIT emuhack / function replacement) that rollback checkpoints
+// never contain: written without counting as a RAM change (RollbackWriteTracker).
+void WriteMarkerUnchecked_U32(u32 value, u32 address);
+// Host page protection for a range inside one PSP RAM mirror (rollback write
+// tracking). RAM is mapped as views of at most RAM_VIEW_BYTES (31 MiB), and
+// Windows' VirtualProtect cannot cross views (error 487), so the range is
+// protected one view at a time.
+constexpr u32 RAM_VIEW_BYTES = 31 * 1024 * 1024;
+bool ProtectRamRange(void *host, size_t bytes, bool writable);
 
 // Should be used by analyzers, disassemblers etc. Does resolve replacements.
 Opcode Read_Instruction(const u32 _Address, bool resolveReplacements = false);

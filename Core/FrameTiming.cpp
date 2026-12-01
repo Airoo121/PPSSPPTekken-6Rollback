@@ -34,6 +34,10 @@
 #include "Core/HW/Display.h"
 #include "Core/HLE/sceNet.h"
 #include "Core/FrameTiming.h"
+#include "Core/RollbackBuildInfo.h"
+#include "Core/Tekken6RollbackSession.h"
+#include "Common/Data/Format/JSONWriter.h"
+#include "Common/File/FileUtil.h"
 
 FrameTiming g_frameTiming;
 
@@ -67,15 +71,255 @@ void FrameTiming::DeferWaitUntil(double until, double *curTimePtr) {
 	curTimePtr_ = curTimePtr;
 }
 
-void FrameTiming::PostSubmit() {
-	if (waitUntil_ != 0.0) {
-		WaitUntil(time_now_d(), waitUntil_, "post-submit");
+// Ultra Low-Latency Mode (RollbackPSPTekken v1.0.5)
+//
+// The controller is sampled at the end of the emulated vblank, i.e. right at
+// the start of a frame's emulation (step 2 above). Standard PPSSPP then sleeps
+// in step 5, between submitting the finished frame and presenting it, so every
+// frame carries the whole frame-limiter sleep between its input sample and its
+// Present. This mode moves that same sleep to step 8 (after Present = before
+// the next frame's step 1/2): frames keep the same deadlines and rate, the game
+// sees the same per-frame inputs, but they are sampled later in real time and
+// presented as soon as they are rendered. Touch input, which NativeFrame only
+// handles at the start of a frame, also gets in right after the wait.
+// Rollback is unaffected: replays take their inputs from the controller journal.
+//
+// A second version (2026-11-11) kept presenting at the deadline and started
+// frames late by a learned work budget. It was smooth with steady demo work but
+// bunched presents in a real rollback match (present interval p95 ~50 ms vs
+// ~22 ms with this version), so it was reverted. Every host frame is traced
+// (latency-trace.json) to study pacing in real matches.
+void FrameTiming::PostSubmit(bool deferToAfterPresent) {
+	submitTime_ = time_now_d();
+	waitDeferredPastPresent_ = false;
+	waitedBeforePresentMs_ = 0.0;
+	cushionMs_ = 0.0;
+	frameDeadline_ = waitUntil_;
+	if (waitUntil_ == 0.0)
+		return;
+	if (deferToAfterPresent) {
+		waitDeferredPastPresent_ = true;
+		// v1.0.6 steady present (PresentCushion): a fast frame waits until its
+		// start + the recent 90th percentile of work, never past its deadline.
+		if (g_Config.bUltraLowLatencySteadyPresent && frameStart_ > 0.0) {
+			cushionMs_ = cushion_.Ms();
+			const double target = std::min(frameStart_ + cushionMs_ / 1000.0, waitUntil_ - 0.001);
+			if (cushionMs_ > 0.0 && target > submitTime_) {
+				WaitUntil(submitTime_, target, "ull-steady-present");
+				waitedBeforePresentMs_ = (time_now_d() - submitTime_) * 1000.0;
+			}
+		}
+		return;
+	}
+	WaitUntil(submitTime_, waitUntil_, "post-submit");
+	waitedBeforePresentMs_ = (time_now_d() - submitTime_) * 1000.0;
+	if (curTimePtr_) {
+		*curTimePtr_ = waitUntil_;
+		curTimePtr_ = nullptr;
+	}
+	waitUntil_ = 0.0;
+}
+
+void FrameTiming::PostPresent() {
+	const double presented = time_now_d();
+	const bool lowLatency = waitDeferredPastPresent_;
+	double waitedAfterMs = 0.0;
+	if (waitDeferredPastPresent_ && waitUntil_ != 0.0) {
+		WaitUntil(presented, waitUntil_, "post-present");
+		waitedAfterMs = (time_now_d() - presented) * 1000.0;
 		if (curTimePtr_) {
 			*curTimePtr_ = waitUntil_;
 			curTimePtr_ = nullptr;
 		}
 		waitUntil_ = 0.0;
 	}
+	const double sampled = firstSampleTime_.load();
+	FrameTraceEntry e;
+	e.present = presented;
+	e.workMs = frameStart_ > 0.0 && submitTime_ >= frameStart_ ? (float)((submitTime_ - frameStart_) * 1000.0) : -1.0f;
+	e.waitBeforeMs = (float)waitedBeforePresentMs_;
+	e.waitAfterMs = (float)waitedAfterMs;
+	e.deadlineStepMs = frameDeadline_ > 0.0 && lastTraceDeadline_ > 0.0 ? (float)((frameDeadline_ - lastTraceDeadline_) * 1000.0) : 0.0f;
+	e.presentMinusDeadlineMs = frameDeadline_ > 0.0 ? (float)((presented - frameDeadline_) * 1000.0) : 0.0f;
+	e.sampleToPresentMs = sampled > 0.0 ? (float)((presented - sampled) * 1000.0) : -1.0f;
+	e.cushionMs = lowLatency ? (float)waitedBeforePresentMs_ : 0.0f;
+	// Learn from paced frames only (fast-forward and catch-up frames have no deadline).
+	if (frameDeadline_ > 0.0 && e.workMs >= 0.0f)
+		cushion_.Add(e.workMs);
+	lastCushionMs_.store(lowLatency ? cushionMs_ : 0.0);
+	e.flags = (frameDeadline_ > 0.0 ? 1 : 0) | (lowLatency ? 2 : 0) | (sampled > 0.0 ? 4 : 0) |
+		(Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive ? 8 : 0) |
+		(Tekken6Rollback::CoreExperimentReplaying() ? 16 : 0) |
+		frameEvents_.exchange(0, std::memory_order_relaxed);
+	if (frameDeadline_ > 0.0)
+		lastTraceDeadline_ = frameDeadline_;
+	trace_.push_back(e);
+	while (trace_.size() > TRACE_FRAMES)
+		trace_.pop_front();
+	if (e.flags & (8 | FRAME_CORRECTION | FRAME_CAPTURE | FRAME_WAIT | FRAME_PACED)) {
+		rollbackTrace_.push_back(e);
+		while (rollbackTrace_.size() > ROLLBACK_TRACE_FRAMES)
+			rollbackTrace_.pop_front();
+		rollbackTraceDirty_ = true;
+	}
+	frameDeadline_ = 0.0;
+	waitDeferredPastPresent_ = false;
+	waitedBeforePresentMs_ = 0.0;
+	frameStart_ = time_now_d();
+	RecordPresent(presented, e.waitBeforeMs + waitedAfterMs, lowLatency ? e.cushionMs : 0.0);
+}
+
+void FrameTiming::NoteInputSample(double now) {
+	double expected = 0.0;
+	// Keep the frame's first sample (games may sample more than once per frame).
+	firstSampleTime_.compare_exchange_strong(expected, now);
+}
+
+void SummarizeMs(std::vector<float> &values, double *avg, double *p95, double *max) {
+	*avg = *p95 = *max = 0.0;
+	if (values.empty())
+		return;
+	std::sort(values.begin(), values.end());
+	double sum = 0.0;
+	for (float v : values)
+		sum += v;
+	*avg = sum / (double)values.size();
+	size_t index = (size_t)((double)(values.size() - 1) * 0.95 + 0.5);
+	*p95 = values[std::min(index, values.size() - 1)];
+	*max = values.back();
+}
+
+void FrameTiming::RecordPresent(double now, double waitedMs, double cushionMs) {
+	const double sampled = firstSampleTime_.exchange(0.0);
+	if (sampled <= 0.0) {
+		// A menu or UI frame: not a game frame, and it breaks the interval chain.
+		lastGamePresent_ = 0.0;
+		return;
+	}
+	const bool mode = g_Config.bUltraLowLatency;
+	if (mode != windowMode_) {
+		// The setting changed: start a fresh window so on/off never mix.
+		sampleToPresent_.clear(); presentInterval_.clear(); waits_.clear(); cushions_.clear();
+		windowMode_ = mode;
+	}
+	const double latencyMs = (now - sampled) * 1000.0;
+	if (latencyMs >= 0.0 && latencyMs < 1000.0) {
+		sampleToPresent_.push_back((float)latencyMs);
+		lastSampleToPresentMs_.store(latencyMs);
+	}
+	if (lastGamePresent_ > 0.0) {
+		const double intervalMs = (now - lastGamePresent_) * 1000.0;
+		if (intervalMs > 0.0 && intervalMs < 1000.0)
+			presentInterval_.push_back((float)intervalMs);
+	}
+	lastGamePresent_ = now;
+	waits_.push_back((float)std::max(0.0, waitedMs));
+	cushions_.push_back((float)std::max(0.0, cushionMs));
+	if (sampleToPresent_.size() >= LATENCY_WINDOW_FRAMES)
+		FinishWindow();
+}
+
+void FrameTiming::FinishWindow() {
+	LatencySummary summary;
+	summary.frames = (uint32_t)sampleToPresent_.size();
+	summary.ultraLowLatency = windowMode_;
+	SummarizeMs(sampleToPresent_, &summary.sampleToPresentAvgMs, &summary.sampleToPresentP95Ms, &summary.sampleToPresentMaxMs);
+	SummarizeMs(presentInterval_, &summary.presentIntervalAvgMs, &summary.presentIntervalP95Ms, &summary.presentIntervalMaxMs);
+	double waitP95 = 0.0, waitMax = 0.0;
+	SummarizeMs(waits_, &summary.waitAvgMs, &waitP95, &waitMax);
+	SummarizeMs(cushions_, &summary.cushionAvgMs, &waitP95, &waitMax);
+	sampleToPresent_.clear(); presentInterval_.clear(); waits_.clear(); cushions_.clear();
+
+	std::deque<LatencySummary> history;
+	{
+		std::lock_guard<std::mutex> guard(summaryMutex_);
+		lastSummary_ = summary;
+		history_.push_back(summary);
+		while (history_.size() > 60)
+			history_.pop_front();
+		history = history_;
+	}
+	NOTICE_LOG(Log::System, "Latency (%s, %u frames): input sample->present avg %.2f ms p95 %.2f ms max %.2f ms; "
+		"frame interval avg %.2f ms p95 %.2f ms max %.2f ms; limiter wait avg %.2f ms; steady-present hold avg %.2f ms",
+		summary.ultraLowLatency ? "Ultra Low-Latency" : "standard", summary.frames,
+		summary.sampleToPresentAvgMs, summary.sampleToPresentP95Ms, summary.sampleToPresentMaxMs,
+		summary.presentIntervalAvgMs, summary.presentIntervalP95Ms, summary.presentIntervalMaxMs, summary.waitAvgMs, summary.cushionAvgMs);
+
+	// Kept on the memory stick so on/off sessions can be compared later.
+	json::JsonWriter j;
+	j.begin();
+	j.writeString("app", ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION);
+	j.writeString("note", "Host time from the first live PSP controller sample of a frame to its Present call, "
+		"and the interval between game-frame Presents. Each window is " "600 presented game frames.");
+	j.pushArray("windows");
+	for (const auto &w : history) {
+		j.pushDict();
+		j.writeBool("ultraLowLatency", w.ultraLowLatency);
+		j.writeUint("frames", w.frames);
+		j.writeFloat("sampleToPresentAvgMs", w.sampleToPresentAvgMs);
+		j.writeFloat("sampleToPresentP95Ms", w.sampleToPresentP95Ms);
+		j.writeFloat("sampleToPresentMaxMs", w.sampleToPresentMaxMs);
+		j.writeFloat("presentIntervalAvgMs", w.presentIntervalAvgMs);
+		j.writeFloat("presentIntervalP95Ms", w.presentIntervalP95Ms);
+		j.writeFloat("presentIntervalMaxMs", w.presentIntervalMaxMs);
+		j.writeFloat("limiterWaitAvgMs", w.waitAvgMs);
+		j.writeFloat("steadyPresentHoldAvgMs", w.cushionAvgMs);
+		j.pop();
+	}
+	j.pop();
+	j.end();
+	File::WriteStringToFile(true, j.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-stats.json");
+
+	// Per host frame, the last TRACE_FRAMES frames: where the time went.
+	json::JsonWriter t;
+	t.begin();
+	t.writeString("app", ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION);
+	static const char *const columns = "presentMs (since first entry), workMs (frame start->submit), waitBeforePresentMs, waitAfterPresentMs, "
+		"deadlineStepMs, presentMinusDeadlineMs, sampleToPresentMs (-1 = no input sample), flags (1 deadline, 2 ultra low latency, "
+		"4 game frame with input sample, 8 rollback active, 16 rollback replaying at present, 32 rollback correction ran, "
+		"64 checkpoint captured, 128 waited for opponent input, 256 soft-paced/time-synced), "
+		"steadyPresentHoldMs (v1.0.6: Ultra Low-Latency hold before Present for even frame spacing)";
+	auto writeFrames = [](json::JsonWriter &w, const std::deque<FrameTraceEntry> &frames) {
+		w.pushArray("frames");
+		const double base = frames.empty() ? 0.0 : frames.front().present;
+		for (const auto &e : frames) {
+			w.pushArray();
+			w.writeFloat((e.present - base) * 1000.0);
+			w.writeFloat(e.workMs);
+			w.writeFloat(e.waitBeforeMs);
+			w.writeFloat(e.waitAfterMs);
+			w.writeFloat(e.deadlineStepMs);
+			w.writeFloat(e.presentMinusDeadlineMs);
+			w.writeFloat(e.sampleToPresentMs);
+			w.writeInt(e.flags);
+			w.writeFloat(e.cushionMs);
+			w.pop();
+		}
+		w.pop();
+	};
+	t.writeString("columns", columns);
+	writeFrames(t, trace_);
+	t.end();
+	File::WriteStringToFile(true, t.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-trace.json");
+
+	// The last fight, kept until the next one (only rewritten when it grows).
+	if (rollbackTraceDirty_) {
+		rollbackTraceDirty_ = false;
+		json::JsonWriter r;
+		r.begin();
+		r.writeString("app", ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION);
+		r.writeString("note", "Only host frames during a rollback match (the last 1800). Flags 32/64/128/256 are noted by the "
+			"emulation thread and can land on the next presented frame.");
+		r.writeString("columns", columns);
+		writeFrames(r, rollbackTrace_);
+		r.end();
+		File::WriteStringToFile(true, r.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-trace-rollback.json");
+	}
+}
+
+LatencySummary FrameTiming::LastLatencySummary() const {
+	std::lock_guard<std::mutex> guard(summaryMutex_);
+	return lastSummary_;
 }
 
 void FrameTiming::ComputePresentMode(Draw::DrawContext *draw, bool fastForward) {

@@ -96,6 +96,15 @@ AutoDisabledReplacements::~AutoDisabledReplacements() {
 	}
 }
 
+// Must run on the CPU owner, inside the same queued operation as the access.
+// A request queued while a game is alive may execute after its memory is freed.
+static const char *MemoryRequestError(uint32_t addr, uint32_t size, const char *rangeError) {
+	if (!currentDebugMIPS->isAlive() || !Memory::IsActive()) return "CPU not started";
+	if (!Memory::IsValidAddress(addr)) return "Invalid address";
+	if (!Memory::IsValidRange(addr, size)) return rangeError;
+	return nullptr;
+}
+
 // Read a byte from memory (memory.read_u8)
 //
 // Parameters:
@@ -111,16 +120,13 @@ void WebSocketMemoryReadU8(DebuggerRequest &req) {
 		return;
 	}
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr, not on anything CPU-thread-owned, so fail fast here rather than
-	// making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidAddress(addr))
-		return req.Fail("Invalid address");
-
 	// Route the actual memory read to the CPU thread instead of poking at it directly
 	// from this WebSocket handler thread - see Core_RunOnCPUThread() in Core.h.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, 1, "Invalid address")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		JsonWriter &json = req.Respond();
 		json.writeUint("value", Memory::ReadUnchecked_U8(addr));
@@ -144,16 +150,13 @@ void WebSocketMemoryReadU16(DebuggerRequest &req) {
 		return;
 	}
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr, not on anything CPU-thread-owned, so fail fast here rather than
-	// making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidRange(addr, 2))
-		return req.Fail("Invalid address");
-
 	// Route the actual memory read to the CPU thread instead of poking at it directly
 	// from this WebSocket handler thread - see Core_RunOnCPUThread() in Core.h.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, 2, "Invalid address")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		JsonWriter &json = req.Respond();
 		json.writeUint("value", Memory::ReadUnchecked_U16(addr));
@@ -176,16 +179,13 @@ void WebSocketMemoryReadU32(DebuggerRequest &req) {
 		return;
 	}
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr, not on anything CPU-thread-owned, so fail fast here rather than
-	// making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidRange(addr, 4))
-		return req.Fail("Invalid address");
-
 	// Route the actual memory read to the CPU thread instead of poking at it directly
 	// from this WebSocket handler thread - see Core_RunOnCPUThread() in Core.h.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, 4, "Invalid address")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		JsonWriter &json = req.Respond();
 		json.writeUint("value", Memory::ReadUnchecked_U32(addr));
@@ -213,26 +213,25 @@ void WebSocketMemoryRead(DebuggerRequest &req) {
 	if (!req.ParamBool("replacements", &replacements, DebuggerParamType::OPTIONAL))
 		return;
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr/size, not on anything CPU-thread-owned, so fail fast here rather
-	// than making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidAddress(addr))
-		return req.Fail("Invalid address");
-	if (!Memory::IsValidRange(addr, size))
-		return req.Fail("Invalid size");
-
 	// Route the actual memory read to the CPU thread instead of poking at it directly from this
 	// WebSocket handler thread - see Core_RunOnCPUThread() in Core.h. Only the raw copy (which
 	// needs replacements/emuhacks disabled) happens on the CPU thread - the base64 encoding itself
 	// happens back on this WebSocket thread afterward, so it doesn't block the CPU thread's frame
 	// pump for a large 'size'.
-	std::vector<uint8_t> raw(size);
+	std::vector<uint8_t> raw;
+	bool copied = false;
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, size, "Invalid size")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(replacements);
+		raw.resize(size);
 		if (size != 0)
 			memcpy(raw.data(), Memory::GetPointerUnchecked(addr), size);
+		copied = true;
 	});
+	if (!copied) return;
 
 	JsonWriter &json = req.Respond();
 	// Start a value without any actual data yet...
@@ -268,32 +267,31 @@ void WebSocketMemoryReadString(DebuggerRequest &req) {
 	if (!req.ParamU32("address", &addr))
 		return;
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-
 	std::string type = "utf-8";
 	if (!req.ParamString("type", &type, DebuggerParamType::OPTIONAL))
 		return;
 	if (type != "utf-8" && type != "base64")
 		return req.Fail("Invalid type, must be either utf-8 or base64");
 
-	// This only depends on addr, not on anything CPU-thread-owned, so fail fast here rather than
-	// making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidAddress(addr))
-		return req.Fail("Invalid address");
-
 	// Route the actual memory read to the CPU thread instead of poking at it directly from this
 	// WebSocket handler thread - see Core_RunOnCPUThread() in Core.h. Only the raw copy happens on
 	// the CPU thread - the base64 encoding itself happens back on this WebSocket thread afterward.
 	std::string raw;
+	bool copied = false;
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, 1, "Invalid address")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		// Let's try to avoid crashing and get a safe length.
 		const uint8_t *p = Memory::GetPointerUnchecked(addr);
 		size_t longest = Memory::ClampValidSizeAt(addr, Memory::g_MemorySize);
 		size_t len = strnlen((const char *)p, longest);
 		raw.assign((const char *)p, len);
+		copied = true;
 	});
+	if (!copied) return;
 
 	JsonWriter &json = req.Respond();
 	if (type == "utf-8") {
@@ -323,16 +321,13 @@ void WebSocketMemoryWriteU8(DebuggerRequest &req) {
 		return;
 	}
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr, not on anything CPU-thread-owned, so fail fast here rather than
-	// making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidAddress(addr))
-		return req.Fail("Invalid address");
-
 	// Route the actual memory write to the CPU thread instead of poking at it directly
 	// from this WebSocket handler thread - see Core_RunOnCPUThread() in Core.h.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, 1, "Invalid address")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		Memory::WriteUnchecked_U8(val, addr);
 		currentMIPS->InvalidateICacheRangeDeferred(addr, 1);
@@ -362,16 +357,13 @@ void WebSocketMemoryWriteU16(DebuggerRequest &req) {
 		return;
 	}
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr, not on anything CPU-thread-owned, so fail fast here rather than
-	// making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidRange(addr, 2))
-		return req.Fail("Invalid address");
-
 	// Route the actual memory write to the CPU thread instead of poking at it directly
 	// from this WebSocket handler thread - see Core_RunOnCPUThread() in Core.h.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, 2, "Invalid address")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		Memory::WriteUnchecked_U16(val, addr);
 		currentMIPS->InvalidateICacheRangeDeferred(addr, 2);
@@ -400,16 +392,13 @@ void WebSocketMemoryWriteU32(DebuggerRequest &req) {
 		return;
 	}
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr, not on anything CPU-thread-owned, so fail fast here rather than
-	// making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidRange(addr, 4))
-		return req.Fail("Invalid address");
-
 	// Route the actual memory write to the CPU thread instead of poking at it directly
 	// from this WebSocket handler thread - see Core_RunOnCPUThread() in Core.h.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, 4, "Invalid address")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		Memory::WriteUnchecked_U32(val, addr);
 		currentMIPS->InvalidateICacheRangeDeferred(addr, 4);
@@ -436,22 +425,20 @@ void WebSocketMemoryWrite(DebuggerRequest &req) {
 	if (!req.ParamString("base64", &encoded))
 		return;
 
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-
-	// Decoding doesn't touch anything CPU-thread-owned either, so do it - and the address/size
-	// validation that depends on it - here, before we bother queuing to the CPU thread at all.
+	// Decode on the connection thread; validate the resulting memory range on the CPU owner.
 	std::vector<uint8_t> value = Base64Decode(&encoded[0], encoded.size());
 	uint32_t size = (uint32_t)value.size();
 
-	if (!Memory::IsValidAddress(addr))
-		return req.Fail("Invalid address");
-	if (value.size() != (size_t)size || !Memory::IsValidRange(addr, size))
+	if (value.size() != (size_t)size)
 		return req.Fail("Invalid size");
 
 	// Route the actual memory write to the CPU thread instead of poking at it directly
 	// from this WebSocket handler thread - see Core_RunOnCPUThread() in Core.h.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, size, "Invalid size")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 		currentMIPS->InvalidateICacheRangeDeferred(addr, size);
 		if (size != 0) {
@@ -497,15 +484,6 @@ void WebSocketMemorySearch(DebuggerRequest &req) {
 	std::string type;
 	if (!req.ParamString("type", &type))
 		return;
-
-	if (!currentDebugMIPS->isAlive() || !Memory::IsActive())
-		return req.Fail("CPU not started");
-	// This only depends on addr/size, not on anything CPU-thread-owned, so fail fast here rather
-	// than making a round trip through the queue for a request we already know is invalid.
-	if (!Memory::IsValidAddress(addr))
-		return req.Fail("Invalid address");
-	if (!Memory::IsValidRange(addr, size))
-		return req.Fail("Invalid size");
 
 	// None of the rest of the parameter parsing/validation below touches anything CPU-thread-owned
 	// either, so it all happens here too, before we bother queuing to the CPU thread at all.
@@ -570,6 +548,10 @@ void WebSocketMemorySearch(DebuggerRequest &req) {
 	// CPU thread's own frame pump for its duration - at least the parameter validation above no
 	// longer costs a round trip through the queue first.
 	Core_RunOnCPUThread([&] {
+		if (const char *error = MemoryRequestError(addr, size, "Invalid size")) {
+			req.Fail(error);
+			return;
+		}
 		AutoDisabledReplacements memLock = LockMemory(true);
 
 		const uint8_t *base = Memory::GetPointerUnchecked(addr);

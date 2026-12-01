@@ -512,6 +512,11 @@ void ControlLayoutView::CreateViews() {
 	addDragDropButton(touch.touchStartKey, "Start button", rectImage, ImageID("I_START"));
 
 	addDragDropButton(touch.touchFastForwardKey, "Fast-forward button", rectImage, ImageID("I_FAST_FORWARD_LINE"));
+	// Video capture buttons (same move/resize handling as every other button).
+	if (g_Config.bCaptureInstantReplay && g_Config.bCaptureShowReplayButton)
+		addDragDropButton(touch.touchCaptureReplayKey, "Save Instant Replay", roundImage, ImageID("I_ROTATE_LEFT"));
+	if (g_Config.bCaptureShowRecordButton)
+		addDragDropButton(touch.touchCaptureRecordKey, "Start/Stop Recording", roundImage, ImageID("I_CIRCLE"));
 	addDragDropButton(touch.touchLKey, "Left shoulder button", shoulderImage, ImageID("I_L"));
 	if (auto *rbutton = addDragDropButton(touch.touchRKey, "Right shoulder button", shoulderImage, ImageID("I_R"))) {
 		rbutton->FlipImageH(true);

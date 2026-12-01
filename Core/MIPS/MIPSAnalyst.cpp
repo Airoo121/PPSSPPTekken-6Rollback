@@ -37,17 +37,52 @@
 #include "Core/Debugger/SymbolMap.h"
 #include "Core/Debugger/DebugInterface.h"
 #include "Core/HLE/ReplaceTables.h"
+#include "Core/RollbackRestoreSkip.h"
 
 using namespace MIPSCodeUtils;
 
 // Not in a namespace because MSVC's debugger doesn't like it
 typedef std::vector<MIPSAnalyst::AnalyzedFunction> FunctionsVector;
 static FunctionsVector functions;
+// Immutable instruction sources avoid decoding the same restored code on each
+// rollback. A hit still compares every source byte; patches and changed code
+// take the original instruction-reading/normalization path. Bound host memory.
+struct FunctionHashSource {
+	std::vector<u32> instructions;
+	u64 hash = 0;
+};
+static std::unordered_map<u32, FunctionHashSource> functionHashSources;
+static bool functionHashSourcesPrimed = false;
+static size_t functionHashSourceBytes = 0;
+static constexpr size_t MAX_FUNCTION_HASH_SOURCE_BYTES = 8 * 1024 * 1024;
+static constexpr size_t MAX_FUNCTION_HASH_SOURCES = 65536;
 std::recursive_mutex functions_lock;
 
 // One function can appear in multiple copies in memory, and they will all have 
 // the same hash and should all be replaced if possible.
 static std::unordered_multimap<u64, MIPSAnalyst::AnalyzedFunction *> hashToFunction;
+// The lookup map depends on hashes, sizes and the addresses of function records.
+struct FunctionMapSource {
+	u64 hash;
+	u32 size;
+	bool hasHash;
+};
+static std::vector<FunctionMapSource> functionMapSources;
+static const MIPSAnalyst::AnalyzedFunction *functionMapBase = nullptr;
+static MIPSAnalyst::FunctionHashCacheStats functionHashStats;
+struct FunctionCodeRange {
+	u32 start;
+	std::vector<u8> bytes;
+};
+struct FunctionCodeSource {
+	u64 hash;
+	u32 start, end, size;
+	bool hasHash;
+};
+static std::vector<FunctionCodeRange> functionCodeRanges;
+static std::vector<FunctionCodeSource> functionCodeSources;
+static const MIPSAnalyst::AnalyzedFunction *functionCodeBase = nullptr;
+static size_t functionCodeBytes = 0;
 
 struct HashMapFunc {
 	char name[64];
@@ -755,18 +790,33 @@ namespace MIPSAnalyst {
 	void Reset() {
 		std::lock_guard<std::recursive_mutex> guard(functions_lock);
 		functions.clear();
+		functionHashSources.clear();
+		functionHashSourcesPrimed = false;
+		functionHashSourceBytes = 0;
 		hashToFunction.clear();
+		functionMapSources.clear();
+		functionMapBase = nullptr;
+		functionHashStats = {};
+		functionCodeRanges.clear();
+		functionCodeSources.clear();
+		functionCodeBase = nullptr;
+		functionCodeBytes = 0;
 	}
 
 	void UpdateHashToFunctionMap() {
 		std::lock_guard<std::recursive_mutex> guard(functions_lock);
 		hashToFunction.clear();
+		functionMapSources.clear();
+		functionMapSources.reserve(functions.size());
+		functionMapBase = functions.data();
+		++functionHashStats.mapRebuilds;
 		// Really need to detect C++11 features with better defines.
 #if !PPSSPP_PLATFORM(IOS)
 		hashToFunction.reserve(functions.size());
 #endif
 		for (auto iter = functions.begin(); iter != functions.end(); iter++) {
 			AnalyzedFunction &f = *iter;
+			functionMapSources.push_back({f.hash, f.size, f.hasHash});
 			if (f.hasHash && f.size > 16) {
 				hashToFunction.emplace(f.hash, &f);
 			}
@@ -880,9 +930,95 @@ namespace MIPSAnalyst {
 		return DetermineRegisterUsage(reg, addr, instrs) == USAGE_CLOBBERED;
 	}
 
+	static bool FunctionCodeMatches() {
+		if (functionCodeRanges.empty() || functionCodeBase != functions.data() || functionCodeSources.size() != functions.size()) {
+			return false;
+		}
+		for (size_t i = 0; i < functions.size(); ++i) {
+			const auto &source = functionCodeSources[i];
+			const auto &function = functions[i];
+			if (source.start != function.start || source.end != function.end || source.size != function.size ||
+				source.hash != function.hash || source.hasHash != function.hasHash) {
+				return false;
+			}
+		}
+		// During a kept-code rollback restore, RAM still holds verified JIT tags
+		// over unchanged code (Core/RollbackRestoreSkip.h); read them as the code.
+		const auto &kept = RollbackRestoreSkip::Current();
+		for (const auto &range : functionCodeRanges) {
+			if (!Memory::IsValidRange(range.start, (u32)range.bytes.size()) ||
+				!kept.MatchesIgnoringKeptTags(range.bytes.data(), Memory::GetPointerUnchecked(range.start), range.start, range.bytes.size())) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static void CacheFunctionCode() {
+		functionCodeRanges.clear();
+		functionCodeSources.clear();
+		functionCodeBase = nullptr;
+		functionCodeBytes = 0;
+		if (functions.empty() || functions.size() > MAX_FUNCTION_HASH_SOURCES || functionHashStats.sourceHits != functions.size()) {
+			return;
+		}
+		std::vector<const AnalyzedFunction *> ordered;
+		ordered.reserve(functions.size());
+		for (const auto &function : functions) {
+			ordered.push_back(&function);
+		}
+		std::sort(ordered.begin(), ordered.end(), [](const auto *a, const auto *b) { return a->start < b->start; });
+		std::vector<FunctionCodeRange> ranges;
+		size_t totalBytes = 0;
+		for (const auto *function : ordered) {
+			const auto cached = functionHashSources.find(function->start);
+			const size_t bytes = (size_t)function->end - function->start + 4;
+			if (cached == functionHashSources.end() || cached->second.hash != function->hash || cached->second.instructions.size() * sizeof(u32) != bytes) {
+				return;
+			}
+			// Copy the validated canonical source, never a fresh unvalidated RAM read.
+			const u8 *source = (const u8 *)cached->second.instructions.data();
+			if (!ranges.empty() && (u64)function->start <= (u64)ranges.back().start + ranges.back().bytes.size()) {
+				auto &range = ranges.back();
+				const size_t offset = function->start - range.start;
+				const size_t overlap = std::min(bytes, range.bytes.size() - offset);
+				if (memcmp(range.bytes.data() + offset, source, overlap) != 0) {
+					return;
+				}
+				if (bytes - overlap > MAX_FUNCTION_HASH_SOURCE_BYTES - totalBytes) {
+					return;
+				}
+				range.bytes.insert(range.bytes.end(), source + overlap, source + bytes);
+				totalBytes += bytes - overlap;
+			} else {
+				if (bytes > MAX_FUNCTION_HASH_SOURCE_BYTES - totalBytes) {
+					return;
+				}
+				ranges.push_back({function->start, std::vector<u8>(source, source + bytes)});
+				totalBytes += bytes;
+			}
+		}
+		functionCodeRanges = std::move(ranges);
+		functionCodeSources.reserve(functions.size());
+		for (const auto &function : functions) {
+			functionCodeSources.push_back({function.hash, function.start, function.end, function.size, function.hasHash});
+		}
+		functionCodeBase = functions.data();
+		functionCodeBytes = totalBytes;
+	}
+
 	void HashFunctions() {
 		std::lock_guard<std::recursive_mutex> guard(functions_lock);
-		std::vector<u32> buffer;
+		std::vector<u32> buffer, source;
+		const auto &kept = RollbackRestoreSkip::Current();
+		functionHashStats.sourceHits = 0;
+		functionHashStats.decodedFunctions = 0;
+		functionHashStats.decodedBytes = 0;
+		if (FunctionCodeMatches()) {
+			functionHashStats.sourceHits = functions.size();
+			++functionHashStats.bulkHits;
+			return;
+		}
 
 		for (auto iter = functions.begin(), end = functions.end(); iter != end; iter++) {
 			AnalyzedFunction &f = *iter;
@@ -890,8 +1026,21 @@ namespace MIPSAnalyst {
 				continue;
 			}
 
-			// This is unfortunate.  In case of emuhacks or relocs, we have to make a copy.
-			buffer.resize((f.end - f.start + 4) / 4);
+			const size_t bytes = f.end - f.start + 4;
+			const auto cached = functionHashSources.find(f.start);
+			if (cached != functionHashSources.end() && cached->second.instructions.size() * sizeof(u32) == bytes &&
+				kept.MatchesIgnoringKeptTags((const uint8_t *)cached->second.instructions.data(), Memory::GetPointerUnchecked(f.start), f.start, bytes)) {
+				++functionHashStats.sourceHits;
+				f.hash = cached->second.hash;
+				f.hasHash = true;
+				continue;
+			}
+			// This is unfortunate. In case of emuhacks or relocs, make a canonical
+			// source copy before normalizing immediates for the existing hash format.
+			++functionHashStats.decodedFunctions;
+			functionHashStats.decodedBytes += bytes;
+			buffer.resize(bytes / 4);
+			source.resize(buffer.size());
 			size_t pos = 0;
 			for (u32 addr = f.start; addr <= f.end; addr += 4) {
 				u32 validbits = 0xFFFFFFFF;
@@ -901,6 +1050,7 @@ namespace MIPSAnalyst {
 					goto skip;
 				}
 
+				source[pos] = instr.encoding;
 				MIPSInfo flags = MIPSGetInfo(instr);
 				if (flags & IN_IMM16)
 					validbits &= ~0xFFFF;
@@ -911,9 +1061,19 @@ namespace MIPSAnalyst {
 
 			f.hash = CityHash64((const char *) &buffer[0], buffer.size() * sizeof(u32));
 			f.hasHash = true;
+			if (cached != functionHashSources.end()) {
+				functionHashSourceBytes -= cached->second.instructions.size() * sizeof(u32);
+				functionHashSources.erase(cached);
+			}
+			if (bytes <= MAX_FUNCTION_HASH_SOURCE_BYTES - functionHashSourceBytes &&
+				functionHashSources.size() < MAX_FUNCTION_HASH_SOURCES) {
+				functionHashSources.emplace(f.start, FunctionHashSource{source, f.hash});
+				functionHashSourceBytes += bytes;
+			}
 skip:
 			;
 		}
+		CacheFunctionCode();
 	}
 
 	static const char *DefaultFunctionName(char buffer[256], u32 startAddr) {
@@ -1279,10 +1439,52 @@ skip:
 		return false;
 	}
 
-	void RehashFunctions() {
+	void RehashFunctions(const std::function<void(const char *)> *stageMarker) {
 		std::lock_guard<std::recursive_mutex> guard(functions_lock);
 		HashFunctions();
-		UpdateHashToFunctionMap();
+		if (stageMarker) {
+			(*stageMarker)("module_hash_sources");
+		}
+		bool matches = functionMapBase == functions.data() && functionMapSources.size() == functions.size();
+		for (size_t i = 0; matches && i < functions.size(); ++i) {
+			const auto &source = functionMapSources[i];
+			const auto &function = functions[i];
+			matches = source.hash == function.hash && source.size == function.size && source.hasHash == function.hasHash;
+		}
+		if (!matches) {
+			UpdateHashToFunctionMap();
+		}
+		if (stageMarker) {
+			(*stageMarker)("module_hash_map");
+		}
+	}
+
+	void PrimeFunctionHashSources() {
+		std::lock_guard<std::recursive_mutex> guard(functions_lock);
+		// Restores keep this cache warm afterwards. Live RAM holds JIT emuhacks,
+		// so a pass here decodes most functions again: pay once per loaded game.
+		// Entry counts are no guide, as sources hashed at boot can be stale.
+		// The first restore then builds the bulk ranges without decoding.
+		if (functions.empty() || functionHashSourcesPrimed) return;
+		HashFunctions();
+		functionHashSourcesPrimed = true;
+	}
+
+	bool FunctionHashSourcesPrimed() {
+		std::lock_guard<std::recursive_mutex> guard(functions_lock);
+		return functionHashSourcesPrimed;
+	}
+
+	FunctionHashCacheStats GetFunctionHashCacheStats() {
+		std::lock_guard<std::recursive_mutex> guard(functions_lock);
+		auto stats = functionHashStats;
+		stats.functions = functions.size();
+		stats.sources = functionHashSources.size();
+		stats.sourceBytes = functionHashSourceBytes;
+		stats.mapEntries = hashToFunction.size();
+		stats.bulkBytes = functionCodeBytes;
+		stats.bulkRanges = functionCodeRanges.size();
+		return stats;
 	}
 
 	void ReplaceFunctions() {

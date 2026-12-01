@@ -52,6 +52,7 @@
 #include "Core/HLE/sceKernelInterrupt.h"
 #include "Core/HLE/sceKernelMemory.h"
 #include "Core/HLE/sceNetAdhoc.h"
+#include "Core/Tekken6Chat.h"
 #include "Core/Instance.h"
 #include "proAdhoc.h"
 
@@ -111,6 +112,98 @@ SceNetAdhocctlParameter parameter;
 SceNetAdhocctlAdhocId product_code;
 std::thread friendFinderThread;
 std::recursive_mutex peerlock;
+static std::recursive_mutex adhocControlGate;
+static thread_local unsigned adhocControlLeaseDepth = 0;
+static std::atomic<u64> controlWorkerWaitStartUs{0}, controlWorkerWaitRequests{0}, controlWorkerMaximumWaitUs{0};
+// Lock order: control gate, then heartbeat mutex. The waiting worker takes only
+// the heartbeat mutex and releases it before retrying the gate.
+static std::mutex controlHeartbeatMutex;
+static const AdhocControlLease *controlHeartbeatOwner = nullptr;
+static int controlHeartbeatSocket = (int)INVALID_SOCKET;
+static bool controlHeartbeatFailed = false;
+static double controlHeartbeatNext = 0.0;
+static std::atomic<u64> controlReplayPings{0}, controlReplayPingFailures{0};
+
+static void PollRetainedControlHeartbeat() {
+	std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
+	if (!controlHeartbeatOwner || controlHeartbeatFailed) return;
+	if (metasocket.load() != controlHeartbeatSocket) {
+		controlHeartbeatFailed = true; ++controlReplayPingFailures; return;
+	}
+	const double now = time_now_d();
+	if (now < controlHeartbeatNext) return;
+	const int ready = IsSocketReady(controlHeartbeatSocket, false, true);
+	if (ready < 0) { controlHeartbeatFailed = true; ++controlReplayPingFailures; return; }
+	if (!ready) return;
+	const u8 opcode = OPCODE_PING;
+	const int sent = (int)send(controlHeartbeatSocket, reinterpret_cast<const char *>(&opcode), 1, MSG_NOSIGNAL);
+	const int error = socket_errno;
+	if (sent == 1) {
+		++controlReplayPings;
+		controlHeartbeatNext = now + PSP_ADHOCCTL_PING_TIMEOUT / 1000000.0;
+	} else if (sent != SOCKET_ERROR || (error != EAGAIN && error != EWOULDBLOCK)) {
+		controlHeartbeatFailed = true; ++controlReplayPingFailures;
+	}
+}
+
+bool AdhocControlLease::RetainServerHeartbeat() {
+	if (!Held() || heartbeat_) return false;
+	std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
+	const int socket = metasocket.load();
+	if (controlHeartbeatOwner || socket == (int)INVALID_SOCKET) return false;
+	controlHeartbeatOwner = this; controlHeartbeatSocket = socket;
+	controlHeartbeatFailed = false; controlHeartbeatNext = 0.0; heartbeat_ = true;
+	return true;
+}
+bool AdhocControlLease::RetainedServerHeartbeatHealthy() {
+	std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
+	return !controlHeartbeatOwner || !controlHeartbeatFailed;
+}
+AdhocControlLease::AdhocControlLease(int waitMs) : lock_(adhocControlGate, std::defer_lock) {
+	auto tryLease = [&] {
+		// Nested operations must finish under their existing CPU lease. Fresh
+		// captures yield to a waiting worker so discovery keepalives can progress.
+		return (adhocControlLeaseDepth || !controlWorkerWaitStartUs.load()) && lock_.try_lock();
+	};
+	tryLease();
+	if (!Held() && waitMs > 0) {
+		waited_ = true;
+		const double deadline = time_now_d() + waitMs * 0.001;
+		do {
+			sleep_ms(1, "adhoc-checkpoint-host-wait");
+		} while (!tryLease() && time_now_d() < deadline);
+	}
+	if (Held()) ++adhocControlLeaseDepth;
+}
+AdhocControlLease::~AdhocControlLease() {
+	if (heartbeat_) {
+		// Disarm before releasing the gate, waiting for any one-byte send to end.
+		std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
+		controlHeartbeatOwner = nullptr; controlHeartbeatSocket = (int)INVALID_SOCKET;
+	}
+	if (Held()) --adhocControlLeaseDepth;
+}
+bool AdhocControlLease::HeldOnCurrentThread() { return adhocControlLeaseDepth != 0; }
+AdhocControlWorkerWaitStats GetAdhocControlWorkerWaitStats() {
+	const u64 start = controlWorkerWaitStartUs.load(), now = (u64)(time_now_d() * 1000000.0);
+	return {controlWorkerWaitRequests.load(), controlWorkerMaximumWaitUs.load(), start && now >= start ? now - start : 0,
+		controlReplayPings.load(), controlReplayPingFailures.load()};
+}
+std::unique_lock<std::recursive_mutex> LockAdhocControlWorker(const std::atomic<bool> &running) {
+	std::unique_lock<std::recursive_mutex> lock(adhocControlGate, std::defer_lock);
+	const u64 start = (u64)(time_now_d() * 1000000.0);
+	controlWorkerWaitStartUs.store(start ? start : 1);
+	++controlWorkerWaitRequests;
+	while (running.load() && !lock.try_lock()) {
+		PollRetainedControlHeartbeat();
+		sleep_ms(1, "adhoc-control-checkpoint");
+	}
+	const u64 now = (u64)(time_now_d() * 1000000.0), elapsed = now >= start ? now - start : 0;
+	u64 maximum = controlWorkerMaximumWaitUs.load();
+	while (maximum < elapsed && !controlWorkerMaximumWaitUs.compare_exchange_weak(maximum, elapsed)) {}
+	controlWorkerWaitStartUs.store(0);
+	return lock;
+}
 AdhocSocket* adhocSockets[MAX_SOCKET];
 bool isOriPort = false;
 bool isLocalServer = false;
@@ -133,6 +226,20 @@ static void AddChatLogEntry(std::string text) {
 }
 static int chatMessageGeneration = 0;
 static int chatMessageCount = 0;
+// v0.8 Tekken 6: the room group's chat (LOBBY), guarded by chatLogLock.
+static std::vector<ChatLogEntry> lobbyLog;
+static int lobbyMessageGeneration = 0;
+static int lobbyMessageCount = 0;
+static void AddLobbyLogEntry(std::string text) {
+	lobbyLog.push_back(ChatLogEntry{std::move(text), time(nullptr)});
+	if (lobbyLog.size() > MAX_CHAT_LOG_LINES) lobbyLog.erase(lobbyLog.begin(), lobbyLog.begin() + (lobbyLog.size() - MAX_CHAT_LOG_LINES));
+	lobbyMessageGeneration++;
+}
+// Tekken 6 in a room group: that group's server chat is LOBBY, not GLOBAL.
+static bool TekkenInRoomGroup() {
+	return __NetAdhocTekkenRoomChatGame() && adhocctlState == ADHOCCTL_STATE_CONNECTED &&
+		Tekken6Chat::IsRoomGroup(parameter.group_name.data, ADHOCCTL_GROUPNAME_LEN);
+}
 
 bool isMacMatch(const SceNetEtherAddr* addr1, const SceNetEtherAddr* addr2) {
 	// Ignoring the 1st byte since there are games (ie. Gran Turismo) who tamper with the 1st byte of OUI to change the unicast/multicast bit
@@ -227,6 +334,16 @@ SceNetAdhocMatchingMemberInternal* addMember(SceNetAdhocMatchingContext * contex
 	return peer;
 }
 
+// Invalidate both existing bindings and any binding created while a host-side
+// routing change is still in progress, including failed reconnect attempts.
+class PdpRouteChange {
+public:
+	explicit PdpRouteChange(const char *reason, bool changed = true) : reason_(changed ? reason : nullptr) { if (reason_) __NetAdhocInvalidatePdpCheckpoints(reason_); }
+	~PdpRouteChange() { if (reason_) __NetAdhocInvalidatePdpCheckpoints(reason_); }
+private:
+	const char *reason_;
+};
+
 void addFriend(SceNetAdhocctlConnectPacketS2C * packet) {
 	if (packet == NULL) return;
 
@@ -234,6 +351,16 @@ void addFriend(SceNetAdhocctlConnectPacketS2C * packet) {
 	std::lock_guard<std::recursive_mutex> guard(peerlock);
 
 	SceNetAdhocctlPeerInfo * peer = findFriend(&packet->mac);
+	const auto offset = (isOriPort && !isPrivateIP(packet->ip)) ? 0 : portOffset;
+	// A relay may announce the same live peer again. Nickname/timestamp refreshes
+	// do not replace a transport route; invalidating them aborts active replays.
+	// New peers, retired peers and changed address/offset still retire checkpoints.
+	// v1.0.5: another player joining a public lobby mid-fight is not a change to
+	// the rollback route (2026-11-11 22:45 / 2026-11-12: matches stopped on
+	// addFriend/deleteFriendByIP for players who were not the opponent).
+	const bool endpointChanged = peer && (peer->ip_addr != packet->ip || peer->port_offset != offset);
+	const bool routeChanged = !peer || !peer->last_recv || endpointChanged;
+	PdpRouteChange change(__func__, routeChanged && __NetAdhocPeerChangeAffectsRollback(&packet->mac, endpointChanged));
 	// Already existed
 	if (peer != NULL) {
 		u32 tmpip = packet->ip;
@@ -426,6 +553,7 @@ void freeGroupsRecursive(SceNetAdhocctlScanInfo * node) {
 }
 
 void deleteAllAdhocSockets() {
+	__NetAdhocInvalidatePdpCheckpoints(__func__);
 	// Iterate Element
 	for (int i = 0; i < MAX_SOCKET; i++) {
 		// Active Socket
@@ -496,6 +624,15 @@ void deleteAllGMB() {
 }
 
 void deleteFriendByIP(uint32_t ip) {
+	// Only the opponent leaving changes the rollback route (see addFriend). An IP
+	// can be shared behind NAT, so any matching peer may be the opponent.
+	bool affectsRollback = false, found = false;
+	for (SceNetAdhocctlPeerInfo *candidate = friends; candidate != NULL; candidate = candidate->next) {
+		if (candidate->ip_addr != ip) continue;
+		found = true;
+		if (__NetAdhocPeerChangeAffectsRollback(&candidate->mac_addr)) affectsRollback = true;
+	}
+	PdpRouteChange change(__func__, !found || affectsRollback);
 	// Previous Peer Reference
 	SceNetAdhocctlPeerInfo * prev = NULL;
 
@@ -1243,6 +1380,15 @@ bool IsMatchingInCallback(SceNetAdhocMatchingContext* context) {
 	return inCB;
 }
 
+// Count queued, running and restored actions until their owner releases them.
+AfterAdhocMipsCall::AfterAdhocMipsCall() {
+	SetAdhocctlInCallback(true);
+}
+
+AfterAdhocMipsCall::~AfterAdhocMipsCall() {
+	SetAdhocctlInCallback(false);
+}
+
 void AfterAdhocMipsCall::DoState(PointerWrap & p) {
 	auto s = p.Section("AfterAdhocMipsCall", 1, 4);
 	if (!s)
@@ -1261,7 +1407,6 @@ void AfterAdhocMipsCall::DoState(PointerWrap & p) {
 void AfterAdhocMipsCall::run(MipsCall& call) {
 	u32 v0 = currentMIPS->r[MIPS_REG_V0];
 	if (__IsInInterrupt()) ERROR_LOG(Log::sceNet, "AfterAdhocMipsCall::run [ID=%i][Event=%d] is Returning Inside an Interrupt!", HandlerID, EventID);
-	SetAdhocctlInCallback(false);
 	isAdhocctlBusy = false;
 	DEBUG_LOG(Log::sceNet, "AfterAdhocMipsCall::run [ID=%i][Event=%d] [cbId: %u][retV0: %08x]", HandlerID, EventID, call.cbId, v0);
 	//call.setReturnValue(v0);
@@ -1293,6 +1438,7 @@ void notifyAdhocctlHandlers(u32 flag, u32 error) {
 void freeFriendsRecursive(SceNetAdhocctlPeerInfo * node, int32_t* count) {
 	// End of List
 	if (node == NULL) return;
+	PdpRouteChange change(__func__);
 
 	// Increase Recursion Depth
 	freeFriendsRecursive(node->next, count);
@@ -1306,6 +1452,7 @@ void freeFriendsRecursive(SceNetAdhocctlPeerInfo * node, int32_t* count) {
 void timeoutFriendsRecursive(SceNetAdhocctlPeerInfo * node, int32_t* count) {
 	// End of List
 	if (node == NULL) return;
+	PdpRouteChange change(__func__);
 
 	// Increase Recursion Depth
 	timeoutFriendsRecursive(node->next, count);
@@ -1313,6 +1460,195 @@ void timeoutFriendsRecursive(SceNetAdhocctlPeerInfo * node, int32_t* count) {
 	// Set last timestamp
 	node->last_recv = 0;
 	if (count != NULL) (*count)++;
+}
+
+// ---- v0.8 Tekken 6 GLOBAL bridge -----------------------------------------
+// The server only delivers chat inside one group, and the numbered Tekken
+// lobbies are their own groups. While this player is in one of them, a second,
+// chat-only connection (own MAC, real nickname) stays in BTLLOBBY, so GLOBAL
+// still reaches and shows BTLLOBBY. It exists only while the game is outside
+// BTLLOBBY, runs on the friend finder thread, and never touches the game.
+struct TekkenGlobalBridge {
+	std::mutex mutex;
+	int sock = (int)INVALID_SOCKET;
+	int state = 0;  // 0 closed, 1 connecting, 2 in BTLLOBBY
+	double since = 0.0, retryAt = 0.0, lastPing = 0.0;
+	uint8_t rx[1024];
+	int rxpos = 0;
+};
+static TekkenGlobalBridge tekkenBridge;
+// v0.8 apps hide other players' bridge connections (by IP, for their leave).
+static std::vector<uint32_t> tekkenBridgeMembers;  // Guarded by peerlock.
+static Tekken6Chat::RecentLines recentServerChat;   // Guarded by chatLogLock.
+
+// A server chat line: from the BTLLOBBY bridge, or from the main connection,
+// which in Tekken 6 is the room (LOBBY) while in a room group.
+static bool AcceptServerChat(const std::string &name, const std::string &message, bool fromBridge) {
+	const std::string line = name.substr(0, 8) + ": " + message;
+	const bool lobby = !fromBridge && TekkenInRoomGroup();
+	std::lock_guard<std::mutex> guard(chatLogLock);
+	if (lobby) {
+		AddLobbyLogEntry(line);
+		lobbyMessageCount++;
+		return true;
+	}
+	if (recentServerChat.Seen(line, time_now_d())) return false;
+	AddChatLogEntry(line);
+	chatMessageGeneration++;
+	chatMessageCount++;
+	return true;
+}
+
+static void CloseTekkenBridge(bool sayGoodbye) {
+	auto &b = tekkenBridge;
+	if (b.sock != (int)INVALID_SOCKET) {
+		if (sayGoodbye && b.state == 2) {
+			const uint8_t opcode = OPCODE_DISCONNECT;
+			send(b.sock, (const char *)&opcode, 1, MSG_NOSIGNAL);
+		}
+		shutdown(b.sock, SD_BOTH);
+		closesocket(b.sock);
+		INFO_LOG(Log::sceNet, "Tekken 6 GLOBAL bridge closed");
+	}
+	b.sock = (int)INVALID_SOCKET;
+	b.state = 0;
+	b.rxpos = 0;
+}
+
+static bool TekkenBridgeWanted() {
+	return __NetAdhocTekkenRoomChatGame() && g_Config.bEnableNetworkChat && g_Config.bEnableWlan && friendFinderRunning &&
+		g_adhocServerConnected && adhocctlState == ADHOCCTL_STATE_CONNECTED && parameter.group_name.data[0] != 0 &&
+		!Tekken6Chat::IsGlobalGroup(parameter.group_name.data, ADHOCCTL_GROUPNAME_LEN) &&
+		g_adhocServerIP.in.sin_addr.s_addr != INADDR_NONE;
+}
+
+static bool HandleTekkenBridgePacket() {
+	auto &b = tekkenBridge;
+	size_t size = 0;
+	switch (b.rx[0]) {
+	case OPCODE_PING: case OPCODE_SCAN_COMPLETE: size = 1; break;
+	case OPCODE_CONNECT: size = sizeof(SceNetAdhocctlConnectPacketS2C); break;
+	case OPCODE_DISCONNECT: size = sizeof(SceNetAdhocctlDisconnectPacketS2C); break;
+	case OPCODE_SCAN: size = sizeof(SceNetAdhocctlScanPacketS2C); break;
+	case OPCODE_CONNECT_BSSID: size = sizeof(SceNetAdhocctlConnectBSSIDPacketS2C); break;
+	case OPCODE_CHAT: size = sizeof(SceNetAdhocctlChatPacketS2C); break;
+	default: return false;  // Unknown stream: reconnect.
+	}
+	if (b.rxpos < (int)size) return true;  // Wait for the rest.
+	if (b.rx[0] == OPCODE_CHAT) {
+		auto *packet = (SceNetAdhocctlChatPacketS2C *)b.rx;
+		packet->name.data[ADHOCCTL_NICKNAME_LEN - 1] = 0;
+		packet->base.message[ADHOCCTL_MESSAGE_LEN - 1] = 0;
+		AcceptServerChat((const char *)packet->name.data, packet->base.message, true);
+	}
+	memmove(b.rx, b.rx + size, sizeof(b.rx) - size);
+	b.rxpos -= (int)size;
+	return true;
+}
+
+static std::string tekkenLastRoom;  // Friend finder thread only.
+static void TekkenRoomChangeStep() {
+	std::string room;
+	if (TekkenInRoomGroup()) {
+		const auto *name = reinterpret_cast<const char *>(parameter.group_name.data);
+		room.assign(name, strnlen(name, ADHOCCTL_GROUPNAME_LEN));
+	}
+	if (room == tekkenLastRoom) return;
+	std::lock_guard<std::mutex> guard(chatLogLock);
+	if (!tekkenLastRoom.empty()) AddLobbyLogEntry("Left room " + tekkenLastRoom);
+	if (!room.empty()) AddLobbyLogEntry("Joined room " + room);
+	tekkenLastRoom = room;
+}
+
+// Friend finder thread, every loop.
+static void TekkenGlobalBridgeStep() {
+	TekkenRoomChangeStep();
+	auto &b = tekkenBridge;
+	const bool wanted = TekkenBridgeWanted();
+	std::lock_guard<std::mutex> lock(b.mutex);
+	const double now = time_now_d();
+	if (!wanted) {
+		if (b.sock != (int)INVALID_SOCKET) CloseTekkenBridge(true);
+		return;
+	}
+	if (b.state == 0) {
+		if (now < b.retryAt) return;
+		b.sock = (int)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (b.sock == (int)INVALID_SOCKET) { b.retryAt = now + 15.0; return; }
+		setSockNoDelay(b.sock, 1);
+		changeBlockingMode(b.sock, 1);
+		setSockNoSIGPIPE(b.sock, 1);
+		connect(b.sock, &g_adhocServerIP.addr, sizeof(g_adhocServerIP));
+		b.state = 1;
+		b.since = now;
+		return;
+	}
+	if (b.state == 1) {
+		if (IsSocketReady(b.sock, false, true) > 0) {
+			int soError = 0;
+			socklen_t soErrorLen = sizeof(soError);
+			sockaddr_in peer{};
+			socklen_t peerLen = sizeof(peer);
+			if (getsockopt(b.sock, SOL_SOCKET, SO_ERROR, (char *)&soError, &soErrorLen) != 0 || soError != 0 ||
+				getpeername(b.sock, (sockaddr *)&peer, &peerLen) == SOCKET_ERROR) {
+				CloseTekkenBridge(false);
+				b.retryAt = now + 15.0;
+				return;
+			}
+			SceNetAdhocctlLoginPacketC2S login{};
+			login.base.opcode = OPCODE_LOGIN;
+			SceNetEtherAddr local;
+			getLocalMac(&local);
+			const auto mac = Tekken6Chat::BridgeMAC(local.data);
+			memcpy(login.mac.data, mac.data(), mac.size());
+			strncpy((char *)login.name.data, g_Config.sNickName.c_str(), ADHOCCTL_NICKNAME_LEN);
+			login.name.data[ADHOCCTL_NICKNAME_LEN - 1] = 0;
+			memcpy(login.game.data, product_code.data, ADHOCCTL_ADHOCID_LEN);
+			SceNetAdhocctlConnectPacketC2S join{};
+			join.base.opcode = OPCODE_CONNECT;
+			memcpy(join.group.data, Tekken6Chat::GLOBAL_GROUP, ADHOCCTL_GROUPNAME_LEN);
+			if (send(b.sock, (const char *)&login, sizeof(login), MSG_NOSIGNAL) != (int)sizeof(login) ||
+				send(b.sock, (const char *)&join, sizeof(join), MSG_NOSIGNAL) != (int)sizeof(join)) {
+				CloseTekkenBridge(false);
+				b.retryAt = now + 15.0;
+				return;
+			}
+			b.state = 2;
+			b.lastPing = now;
+			INFO_LOG(Log::sceNet, "Tekken 6 GLOBAL bridge joined BTLLOBBY");
+		} else if (now - b.since > 5.0) {
+			CloseTekkenBridge(false);
+			b.retryAt = now + 15.0;
+		}
+		return;
+	}
+	if (now - b.lastPing >= PSP_ADHOCCTL_PING_TIMEOUT / 1000000.0) {
+		const uint8_t opcode = OPCODE_PING;
+		send(b.sock, (const char *)&opcode, 1, MSG_NOSIGNAL);
+		b.lastPing = now;
+	}
+	for (int budget = 0; budget < 8; ++budget) {
+		const int received = (int)recv(b.sock, (char *)b.rx + b.rxpos, (int)sizeof(b.rx) - b.rxpos, MSG_NOSIGNAL);
+		if (received == 0 || (received < 0 && socket_errno != EAGAIN && socket_errno != EWOULDBLOCK)) {
+			CloseTekkenBridge(false);  // The server closed it: try again later.
+			b.retryAt = now + 10.0;
+			return;
+		}
+		if (received < 0) break;
+		b.rxpos += received;
+		int before;
+		do {
+			before = b.rxpos;
+			if (b.rxpos <= 0) break;
+			if (!HandleTekkenBridgePacket()) { CloseTekkenBridge(false); b.retryAt = now + 10.0; return; }
+		} while (b.rxpos < before);
+	}
+}
+
+static bool TekkenBridgeSendChat(const SceNetAdhocctlChatPacketC2S &chat) {
+	std::lock_guard<std::mutex> lock(tekkenBridge.mutex);
+	if (tekkenBridge.state != 2) return false;
+	return send(tekkenBridge.sock, (const char *)&chat, sizeof(chat), MSG_NOSIGNAL) == (int)sizeof(chat);
 }
 
 void sendChat(std::string_view chatString) {
@@ -1355,7 +1691,121 @@ int GetChatChangeID() {
 }
 
 int GetChatMessageCount() {
+	// Tekken 6: the chat button's unread count covers LOBBY too.
+	return chatMessageCount + lobbyMessageCount;
+}
+
+std::vector<ChatLogEntry> getTekkenLobbyLog() {
+	std::lock_guard<std::mutex> guard(chatLogLock);
+	return lobbyLog;
+}
+
+int GetTekkenLobbyChangeID() {
+	return lobbyMessageGeneration;
+}
+
+int GetTekkenLobbyIncoming() {
+	return lobbyMessageCount;
+}
+
+TekkenLobbyChatStatus2 GetTekkenLobbyChatStatus() {
+	TekkenLobbyChatStatus2 status;
+	status.connected = friendFinderRunning && g_adhocServerConnected;
+	if (!status.connected || !TekkenInRoomGroup()) return status;
+	status.inRoom = true;
+	const auto *name = reinterpret_cast<const char *>(parameter.group_name.data);
+	status.group.assign(name, strnlen(name, ADHOCCTL_GROUPNAME_LEN));
+	std::lock_guard<std::recursive_mutex> guard(peerlock);
+	status.players = getActivePeerCount() + 1;
+	return status;
+}
+
+static Tekken6Chat::RateLimiter tekkenChatLimiter(5, 10.0, 0.75);  // Both tabs; guarded by chatLogLock.
+
+bool sendTekkenLobbyChat(std::string_view chatString) {
+	const std::string message = Tekken6Chat::Sanitize(chatString, Tekken6Chat::MAX_TEXT_BYTES);
+	if (message.empty()) return false;
+	std::lock_guard<std::mutex> guard(chatLogLock);
+	if (!TekkenInRoomGroup() || !friendFinderRunning) {
+		AddLobbyLogEntry("Not sent: you are not currently in a match room.");
+		return false;
+	}
+	if (!tekkenChatLimiter.Allow(time_now_d())) {
+		AddLobbyLogEntry("Slow down: wait a moment before sending again.");
+		return false;
+	}
+	// The server delivers it to this room group's players only.
+	SceNetAdhocctlChatPacketC2S chat{};
+	chat.base.opcode = OPCODE_CHAT;
+	strncpy(chat.message, message.c_str(), ADHOCCTL_MESSAGE_LEN - 1);
+	if (IsSocketReady((int)metasocket, false, true) <= 0 ||
+		send((int)metasocket, (const char *)&chat, sizeof(chat), MSG_NOSIGNAL) != (int)sizeof(chat)) {
+		AddLobbyLogEntry("Not sent: the server connection is busy, try again.");
+		return false;
+	}
+	AddLobbyLogEntry(g_Config.sNickName.substr(0, 8) + ": " + message);
+	return true;
+}
+
+int GetServerChatMessageCount() {
 	return chatMessageCount;
+}
+
+TekkenGlobalChatStatus GetTekkenGlobalChatStatus() {
+	TekkenGlobalChatStatus status;
+	status.connected = friendFinderRunning && adhocctlState == ADHOCCTL_STATE_CONNECTED;
+	if (!status.connected) return status;
+	const auto *name = reinterpret_cast<const char *>(parameter.group_name.data);
+	status.group.assign(name, strnlen(name, ADHOCCTL_GROUPNAME_LEN));
+	status.inGlobal = Tekken6Chat::IsGlobalGroup(parameter.group_name.data, ADHOCCTL_GROUPNAME_LEN);
+	{
+		std::lock_guard<std::mutex> lock(tekkenBridge.mutex);
+		status.bridged = !status.inGlobal && tekkenBridge.state == 2;
+	}
+	// GLOBAL is BTLLOBBY: directly there, through the bridge from a room.
+	status.canSend = status.inGlobal || status.bridged;
+	{
+		std::lock_guard<std::recursive_mutex> guard(peerlock);
+		status.players = getActivePeerCount() + 1;
+	}
+	return status;
+}
+
+bool sendTekkenGlobalChat(std::string_view chatString) {
+	const std::string message = Tekken6Chat::Sanitize(chatString, Tekken6Chat::MAX_TEXT_BYTES);
+	if (message.empty()) return false;
+	const auto status = GetTekkenGlobalChatStatus();
+	if (!status.canSend) {
+		// The server only delivers chat inside a lobby group.
+		std::lock_guard<std::mutex> guard(chatLogLock);
+		AddChatLogEntry(!status.connected ? "Not connected to the Ad Hoc server: not sent." :
+			status.inGlobal ? "Not sent." : "Not sent: the BTLLOBBY connection is not up yet.");
+		chatMessageGeneration++;
+		return false;
+	}
+	bool allowed;
+	{
+		std::lock_guard<std::mutex> guard(chatLogLock);
+		allowed = tekkenChatLimiter.Allow(time_now_d());
+		if (!allowed) {
+			AddChatLogEntry("Slow down: wait a moment before sending again.");
+			chatMessageGeneration++;
+		}
+	}
+	if (!allowed) return false;
+	if (status.inGlobal) {
+		sendChat(message);  // In BTLLOBBY: the normal server chat, echoed once.
+		return true;
+	}
+	// In a room: BTLLOBBY only, through the bridge (never into the room).
+	SceNetAdhocctlChatPacketC2S chat{};
+	chat.base.opcode = OPCODE_CHAT;
+	strncpy(chat.message, message.c_str(), ADHOCCTL_MESSAGE_LEN - 1);
+	const bool sent = TekkenBridgeSendChat(chat);
+	std::lock_guard<std::mutex> guard(chatLogLock);
+	AddChatLogEntry(sent ? g_Config.sNickName.substr(0, 8) + ": " + message : std::string("Not sent: the BTLLOBBY connection is not up yet."));
+	chatMessageGeneration++;
+	return sent;
 }
 
 // TODO: We should probably change this thread into PSPThread (or merging it into the existing AdhocThread PSPThread) as there are too many global vars being used here which also being used within some HLEs
@@ -1381,6 +1831,8 @@ int friendFinder() {
 	// Log Startup
 	INFO_LOG(Log::sceNet, "FriendFinder: Begin of Friend Finder Thread");
 
+	auto controlLock = LockAdhocControlWorker(friendFinderRunning);
+	if (!controlLock.owns_lock()) return 0;
 	// Resolve and cache AdhocServer DNS
 	addrinfo* resolved = nullptr;
 	std::string err;
@@ -1400,9 +1852,12 @@ int friendFinder() {
 		net::DNSResolveFree(resolved);
 	}
 	g_adhocServerIP.in.sin_port = htons(SERVER_PORT);
+	controlLock.unlock();
 
 	// Finder Loop. The flag was set by whoever started us, and cleared to stop us.
 	while (friendFinderRunning) {
+		controlLock = LockAdhocControlWorker(friendFinderRunning);
+		if (!controlLock.owns_lock()) break;
 		// Acquire Network Lock
 		//_acquireNetworkLock();
 
@@ -1501,6 +1956,10 @@ int friendFinder() {
 
 						INFO_LOG(Log::sceNet, "FriendFinder: Incoming OPCODE_CONNECT_BSSID [%s]", mac2str(&packet->mac).c_str());
 						// Update Group BSSID
+						{
+							std::lock_guard<std::recursive_mutex> guard(peerlock);
+							tekkenBridgeMembers.clear();
+						}
 						parameter.bssid.mac_addr = packet->mac; // This packet seems to contains Adhoc Group Creator's BSSID (similar to AP's BSSID) so it shouldn't get mixed up with local MAC address. Note: On JPCSP + prx files params.bssid is hardcoded to "Jpcsp\0" and doesn't match to any of player's mac
 
 						// From JPCSP: Some games have problems when the PSP_ADHOCCTL_EVENT_CONNECTED is sent too quickly after connecting to a network. The connection will be set CONNECTED with a small delay (200ms or 200us?)
@@ -1559,11 +2018,7 @@ int friendFinder() {
 						incoming.append(name.substr(0, 8));
 						incoming.append(": ");
 						incoming.append((char*)packet->base.message);
-
-						std::lock_guard<std::mutex> guard(chatLogLock);
-						AddChatLogEntry(incoming);
-						chatMessageGeneration++;
-						chatMessageCount++;
+						AcceptServerChat(name, (const char *)packet->base.message, false);
 
 						// Move RX Buffer
 						memmove(rx, rx + sizeof(SceNetAdhocctlChatPacketS2C), sizeof(rx) - sizeof(SceNetAdhocctlChatPacketS2C));
@@ -1587,11 +2042,18 @@ int friendFinder() {
                         u32_le ipaddr = packet->ip;
 						INFO_LOG(Log::sceNet, "FriendFinder: Incoming OPCODE_CONNECT [%s][%s][%s]", mac2str(&packet->mac).c_str(), ip2str(*(in_addr*)&ipaddr).c_str(), packet->name.data);
 
+						// v0.8: another player's GLOBAL bridge is chat only, never a game peer.
+						const bool bridge = Tekken6Chat::IsBridgeMAC(packet->mac.data);
+						if (bridge) {
+							std::lock_guard<std::recursive_mutex> guard(peerlock);
+							tekkenBridgeMembers.push_back(packet->ip);
+						}
+
 						// Add User
-						addFriend(packet);
+						if (!bridge) addFriend(packet);
 
 						// Make sure GameMode participants are all joined (including self MAC)
-						if (adhocctlCurrentMode == ADHOCCTL_MODE_GAMEMODE) {
+						if (!bridge && adhocctlCurrentMode == ADHOCCTL_MODE_GAMEMODE) {
 							if (std::find_if(gameModeMacs.begin(), gameModeMacs.end(),
 								[packet](SceNetEtherAddr const& e) {
 									return isMacMatch(&e, &packet->mac);
@@ -1631,9 +2093,15 @@ int friendFinder() {
 						//do we need ip?
 						//joined.append((char *)packet->ip);
 
-						std::lock_guard<std::mutex> guard(chatLogLock);
-						AddChatLogEntry(incoming);
-						chatMessageGeneration++;
+						if (!bridge) {
+							std::lock_guard<std::mutex> guard(chatLogLock);
+							if (TekkenInRoomGroup()) {
+								AddLobbyLogEntry(incoming);
+							} else {
+								AddChatLogEntry(incoming);
+								chatMessageGeneration++;
+							}
+						}
 
 #ifdef LOCALHOST_AS_PEER
 						setUserCount(getActivePeerCount());
@@ -1671,7 +2139,14 @@ int friendFinder() {
 						}
 
 						// Delete User by IP, should delete by MAC since IP can be shared (behind NAT) isn't?
-						deleteFriendByIP(packet->ip);
+						// v0.8: a bridge connection leaving is not a player leaving.
+						bool bridgeLeft = false;
+						{
+							std::lock_guard<std::recursive_mutex> guard(peerlock);
+							auto it = std::find(tekkenBridgeMembers.begin(), tekkenBridgeMembers.end(), packet->ip);
+							if (it != tekkenBridgeMembers.end()) { tekkenBridgeMembers.erase(it); bridgeLeft = true; }
+						}
+						if (!bridgeLeft) deleteFriendByIP(packet->ip);
 
 						// Update HUD User Count
 #ifdef LOCALHOST_AS_PEER
@@ -1767,6 +2242,8 @@ int friendFinder() {
 				}
 			}
 		}
+		controlLock.unlock();
+		TekkenGlobalBridgeStep();
 		// This delay time should be 100ms when there is an event otherwise 500ms ?
 		sleep_ms(10, "pro-adhoc-poll-2"); // Using 1ms for faster response just like AdhocServer?
 
@@ -1778,8 +2255,19 @@ int friendFinder() {
 	// Groups/Networks should be deallocated isn't?
 
 	// Prevent the games from having trouble to reInitiate Adhoc (the next NetInit -> PdpCreate after NetTerm)
-	adhocctlState = ADHOCCTL_STATE_DISCONNECTED;
+	{
+		std::unique_lock<std::recursive_mutex> exitLock(adhocControlGate, std::try_to_lock);
+		if (exitLock.owns_lock()) adhocctlState = ADHOCCTL_STATE_DISCONNECTED;
+	}
 	friendFinderRunning = false;
+	{
+		std::lock_guard<std::mutex> lock(tekkenBridge.mutex);
+		CloseTekkenBridge(true);
+	}
+	{
+		std::lock_guard<std::recursive_mutex> guard(peerlock);
+		tekkenBridgeMembers.clear();
+	}
 
 	// Log Shutdown
 	INFO_LOG(Log::sceNet, "FriendFinder: End of Friend Finder Thread");
@@ -2187,6 +2675,7 @@ int getPTPSocketCount() {
 }
 
 int initNetwork(SceNetAdhocctlAdhocId *adhoc_id){
+	PdpRouteChange change(__func__);
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
 	int iResult = 0;
 	metasocket = (int)INVALID_SOCKET;

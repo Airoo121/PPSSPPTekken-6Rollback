@@ -281,6 +281,11 @@ void DrawEngineD3D11::Flush() {
 	if (!numDrawVerts_) {
 		return;
 	}
+	if (DiscardRollbackReplayFlush()) {
+		framebufferManager_->SetColorUpdated(gstate_c.skipDrawReason);
+		gpuCommon_->NotifyFlush();
+		return;
+	}
 
 	// This is not done on every drawcall, we collect vertex data
 	// until critical state changes. That's when we draw (flush).

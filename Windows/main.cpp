@@ -49,6 +49,8 @@
 #include "Common/TimeUtil.h"
 
 #include "Core/Config.h"
+#include "Core/RollbackBuildInfo.h"
+#include "Core/RollbackUpdater.h"
 #include "Core/ConfigValues.h"
 #include "Core/CmdLine.h"
 #include "Core/SaveState.h"
@@ -677,8 +679,7 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 	}
 	case SystemRequestType::SET_WINDOW_TITLE:
 	{
-		const char *name = System_GetPropertyBool(SYSPROP_APP_GOLD) ? "PPSSPP Gold " : "PPSSPP ";
-		std::wstring winTitle = ConvertUTF8ToWString(std::string(name) + PPSSPP_GIT_VERSION);
+		std::wstring winTitle = ConvertUTF8ToWString(std::string(ROLLBACK_APP_NAME " ") + ROLLBACK_APP_VERSION);
 		if (!param1.empty()) {
 			winTitle.append(ConvertUTF8ToWString(" - " + param1));
 		}
@@ -1105,6 +1106,11 @@ int WINAPI WinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPSTR szCmdLin
 				g_logManager.Shutdown();
 				WinMainCleanup();
 				return result ? EXIT_CODE_VULKAN_WORKS : EXIT_FAILURE;
+			}
+			// RollbackPSPTekken updater: a copy of this exe in the temp folder applies a
+			// verified update after the app has closed. Nothing else is initialized.
+			if (wideArgs[i] == RollbackUpdater::APPLY_UPDATE_ARG) {
+				return RollbackUpdater::RunApplyUpdate(wideArgs, i);
 			}
 		}
 	}

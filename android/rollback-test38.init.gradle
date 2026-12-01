@@ -1,0 +1,12 @@
+// Distribution identity only; native rollback and the Java/JNI namespace are unchanged.
+allprojects {
+    plugins.withId('com.android.application') {
+        extensions.getByName('androidComponents').finalizeDsl { androidDsl ->
+            androidDsl.buildFeatures.resValues = true
+            androidDsl.defaultConfig.versionCode = 1200518
+            androidDsl.defaultConfig.versionName = '1.20.4-rollback-test38'
+            androidDsl.productFlavors.getByName('normal').applicationId = 'org.ppsspp.ppsspp.rollbacktest'
+            androidDsl.buildTypes.getByName('optimized').resValue('string', 'app_name', 'Tekken 6 Rollback Test 38')
+        }
+    }
+}

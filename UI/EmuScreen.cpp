@@ -51,6 +51,7 @@ using namespace std::placeholders;
 #ifndef MOBILE_DEVICE
 #include "Core/AVIDump.h"
 #endif
+#include "Core/Capture/Capture.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/CoreTiming.h"
@@ -59,6 +60,7 @@ using namespace std::placeholders;
 #include "Core/KeyMap.h"
 #include "Core/MemFault.h"
 #include "Core/Reporting.h"
+#include "Core/RollbackMetrics.h"
 #include "Core/Util/PathUtil.h"
 #include "Core/System.h"
 #include "GPU/Common/PresentationCommon.h"
@@ -434,8 +436,12 @@ void EmuScreen::bootComplete() {
 	RecreateViews();
 }
 
+static void RenderCaptureOverlay(UIContext *ctx, Draw::DrawContext *draw);
+
 EmuScreen::~EmuScreen() {
 	g_controlMapper.RemoveListener(this);
+	// Leaving the game finalizes a recording in progress.
+	Capture::StopAll();
 
 	std::string gameID = g_paramSFO.GetValueString("DISC_ID");
 	g_Config.TimeTracker().Stop(gameID);
@@ -743,6 +749,18 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 	case VIRTKEY_SCREENSHOT:
 		if (down) {
 			TakeUserScreenshot();
+		}
+		break;
+
+	case VIRTKEY_CAPTURE_REPLAY:
+		if (down) {
+			Capture::SaveReplay();
+		}
+		break;
+
+	case VIRTKEY_CAPTURE_RECORD:
+		if (down) {
+			Capture::ToggleRecording();
 		}
 		break;
 
@@ -1381,6 +1399,18 @@ void EmuScreen::update() {
 	// This is where views are recreated.
 	UIScreen::update();
 
+	// Video capture needs the presentation pass (not "skip buffer effects") and a
+	// non-blocking GPU readback, which only the Vulkan backend has.
+	if (g_Config.bSkipBufferEffects) {
+		Capture::SetRenderSupport(false, "turn off \"Skip buffer effects\"");
+	} else if (GetGPUBackend() != GPUBackend::VULKAN) {
+		Capture::SetRenderSupport(false, "switch the graphics backend to Vulkan");
+	} else {
+		Capture::SetRenderSupport(true, "");
+	}
+	if (PSP_IsInited())
+		Capture::Update();
+
 	resumeButton_->SetVisibility(coreState == CoreState::CORE_RUNTIME_ERROR && Memory::MemFault_MayBeResumable() ? V_VISIBLE : V_GONE);
 	resetButton_->SetVisibility(coreState == CoreState::CORE_RUNTIME_ERROR ? V_VISIBLE : V_GONE);
 	backButton_->SetVisibility(coreState == CoreState::CORE_RUNTIME_ERROR ? V_VISIBLE : V_GONE);
@@ -1667,6 +1697,8 @@ ScreenRenderFlags EmuScreen::render(ScreenRenderMode mode) {
 		cardboardDisableButton_->SetVisibility(displayLayoutConfig.bEnableCardboardVR ? UI::V_VISIBLE : UI::V_GONE);
 		renderUI();
 	}
+	// Overlays into the video capture frame (if that is on), then read it back.
+	RenderCaptureOverlay(screenManager()->getUIContext(), draw);
 
 	if (chatMenu_ && (chatMenu_->GetVisibility() == UI::V_VISIBLE)) {
 		SetVRAppMode(VRAppMode::VR_DIALOG_MODE);
@@ -1808,10 +1840,18 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 }
 
 bool EmuScreen::hasVisibleUI() {
+	if (g_Config.iRollbackStatsPosition != (int)RollbackStatsPosition::OFF && GetRollbackMetrics().Read().active) {
+		return true;
+	}
 	// Regular but uncommon UI.
 	if (saveStatePreview_->GetVisibility() != UI::V_GONE || loadingSpinner_->GetVisibility() == UI::V_VISIBLE)
 		return true;
 	if (!g_OSD.IsEmpty() || g_Config.bShowTouchControls || g_Config.iShowStatusFlags != 0)
+		return true;
+	// Desktop recording buttons and the REC indicator.
+	if (g_Config.bCaptureDesktopButtons && (g_Config.bCaptureShowRecordButton || (g_Config.bCaptureInstantReplay && g_Config.bCaptureShowReplayButton)))
+		return true;
+	if (Capture::GetStatus().recording)
 		return true;
 	DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GetDeviceOrientation());
 	if (config.bEnableCardboardVR || g_Config.bEnableNetworkChat)
@@ -1830,6 +1870,85 @@ bool EmuScreen::hasVisibleUI() {
 	return false;
 }
 
+// Video capture with overlays: draws the enabled overlays (net stats, FPS/speed)
+// into the capture frame, at the same place relative to the game picture as on
+// screen. Touch controls, chat and the REC indicator are not recorded.
+static void RenderCaptureOverlay(UIContext *ctx, Draw::DrawContext *draw) {
+	Draw::Framebuffer *fb = nullptr;
+	int w = 0, h = 0;
+	if (!CaptureOverlayPending(&fb, &w, &h))
+		return;
+
+	// The game picture's rectangle in UI coordinates (same math as renderUI).
+	const auto &layout = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
+	const float pw = PSP_CoreParameter().pixelWidth > 0 ? (float)PSP_CoreParameter().pixelWidth : (float)g_display.pixel_xres;
+	const float ph = PSP_CoreParameter().pixelHeight > 0 ? (float)PSP_CoreParameter().pixelHeight : (float)g_display.pixel_yres;
+	const FRect frame = GetScreenFrame(layout.bIgnoreScreenInsets, pw, ph);
+	FRect rect;
+	CalculateDisplayOutputRect(layout, &rect, 480.0f, 272.0f, frame, layout.iInternalScreenRotation);
+	const Bounds &full = ctx->GetBounds();
+	const float dpX = full.w / pw;
+	const float dpY = full.h / ph;
+	const Bounds game(rect.x * dpX, rect.y * dpY, rect.w * dpX, rect.h * dpY);
+
+	const bool netStats = g_Config.iRollbackStatsPosition != (int)RollbackStatsPosition::OFF && g_Config.bEnableWlan;
+	const bool fps = g_Config.iShowStatusFlags != 0;
+	if ((netStats || fps) && game.w > 1.0f && game.h > 1.0f) {
+		ctx->Flush();
+		draw->BindFramebufferAsRenderTarget(fb, { Draw::RPAction::KEEP, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE }, "CaptureOverlay");
+		draw->SetViewport({ 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f });
+		draw->SetScissorRect(0, 0, w, h);
+		// Map the game rectangle (UI units) onto the whole capture frame.
+		Lin::Matrix4x4 ortho;
+		ortho.setOrthoD3D(game.x, game.x2(), game.y, game.y2(), -1.0f, 1.0f);
+		ctx->Draw()->PushDrawMatrix(ortho);
+		ctx->Begin();
+		if (netStats)
+			DrawRollbackStats(ctx, game, g_Config.iRollbackStatsPosition);
+		if (fps)
+			DrawFPS(ctx, game);
+		ctx->Flush();
+		ctx->Draw()->PopDrawMatrix();
+		CaptureOverlayFinish();
+		// Back to the screen for whatever draws next.
+		draw->BindFramebufferAsRenderTarget(nullptr, { Draw::RPAction::KEEP, Draw::RPAction::KEEP, Draw::RPAction::KEEP }, "BackBuffer");
+		draw->SetViewport({ 0.0f, 0.0f, (float)g_display.pixel_xres, (float)g_display.pixel_yres, 0.0f, 1.0f });
+		draw->SetScissorRect(0, 0, g_display.pixel_xres, g_display.pixel_yres);
+		ctx->Begin();
+	} else {
+		CaptureOverlayFinish();
+	}
+}
+
+// Red dot + "REC 00:01:25" while recording (each part optional in settings).
+static void DrawCaptureIndicator(UIContext *ctx, const Bounds &bounds) {
+	if (!g_Config.bCaptureRecIndicator && !g_Config.bCaptureRecTimer)
+		return;
+	const Capture::Status status = Capture::GetStatus();
+	if (!status.recording)
+		return;
+	char text[64] = "";
+	if (g_Config.bCaptureRecTimer) {
+		const int total = (int)status.recordingSeconds;
+		snprintf(text, sizeof(text), "%s%02d:%02d:%02d", g_Config.bCaptureRecIndicator ? "REC " : "", total / 3600, (total / 60) % 60, total % 60);
+	} else {
+		snprintf(text, sizeof(text), "REC");
+	}
+	const float x = bounds.x + 14.0f;
+	const float y = bounds.y + 12.0f;
+	const float blink = 0.6f + 0.4f * (float)fabs(sin(time_now_d() * 2.5));
+	ctx->Flush();
+	ctx->BeginNoTex();
+	ctx->Draw()->FillCircle(x + 8.0f, y + 12.0f, 7.0f, 20, colorAlpha(0x2D2DE6, blink));
+	ctx->Flush();
+	ctx->Begin();
+	ctx->SetFontStyle(ctx->GetTheme().uiFont);
+	ctx->SetFontScale(0.7f, 0.7f);
+	ctx->DrawText(text, x + 23.0f, y + 1.0f, 0xC0000000, ALIGN_LEFT);
+	ctx->DrawText(text, x + 22.0f, y, 0xFFFFFFFF, ALIGN_LEFT);
+	ctx->SetFontScale(1.0f, 1.0f);
+}
+
 void EmuScreen::renderUI() {
 	using namespace Draw;
 
@@ -1845,12 +1964,38 @@ void EmuScreen::renderUI() {
 	}
 
 	if (PSP_IsInited()) {
+		if (g_Config.iRollbackStatsPosition != (int)RollbackStatsPosition::OFF && g_Config.bEnableWlan && coreState != CORE_RUNTIME_ERROR) {
+			const auto &layout = g_Config.GetDisplayLayoutConfig(GetDeviceOrientation());
+			// Same pixel size and frame the presenter uses for the game picture,
+			// then mapped onto this UI's own coordinate space (not dp_xres, which
+			// can differ from the UI bounds on some phones and shrank the rect).
+			const float pw = PSP_CoreParameter().pixelWidth > 0 ? (float)PSP_CoreParameter().pixelWidth : (float)g_display.pixel_xres;
+			const float ph = PSP_CoreParameter().pixelHeight > 0 ? (float)PSP_CoreParameter().pixelHeight : (float)g_display.pixel_yres;
+			const FRect frame = GetScreenFrame(layout.bIgnoreScreenInsets, pw, ph);
+			FRect rect;
+			CalculateDisplayOutputRect(layout, &rect, 480.0f, 272.0f, frame, layout.iInternalScreenRotation);
+			const Bounds &full = ctx->GetBounds();
+			const float dpX = full.w / pw;
+			const float dpY = full.h / ph;
+			const Bounds safe = GetLayoutBounds(*ctx);
+			GetRollbackMetrics().NoteOverlayGeometry({full.w, full.h, pw, ph, (float)g_display.pixel_xres, (float)g_display.pixel_yres,
+				(float)g_display.dp_xres, (float)g_display.dp_yres, rect.x, rect.y, rect.w, rect.h, safe.x, safe.y, safe.w, safe.h});
+			const float left = std::max(safe.x, rect.x * dpX);
+			const float top = std::max(safe.y, rect.y * dpY);
+			const float right = std::min(safe.x2(), (rect.x + rect.w) * dpX);
+			const float bottom = std::min(safe.y2(), (rect.y + rect.h) * dpY);
+			// Some layouts/devices give a game rect outside the safe area; never
+			// lose the overlay to that, use the safe screen area instead.
+			const bool usable = right - left >= 120.0f && bottom - top >= 68.0f;
+			DrawRollbackStats(ctx, usable ? Bounds(left, top, right - left, bottom - top) : safe, g_Config.iRollbackStatsPosition);
+		}
 		if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::CONTROL) {
 			DrawControlMapperOverlay(ctx, GetLayoutBounds(*ctx), g_controlMapper);
 		}
 		if (g_Config.iShowStatusFlags) {
 			DrawFPS(ctx, GetLayoutBounds(*ctx));
 		}
+		DrawCaptureIndicator(ctx, GetLayoutBounds(*ctx));
 	}
 
 #ifdef USE_PROFILER

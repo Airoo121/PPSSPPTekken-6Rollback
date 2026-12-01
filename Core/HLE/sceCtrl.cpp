@@ -18,12 +18,18 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
 
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Math/math_util.h"
 #include "Core/CoreTiming.h"
+#include "Core/Core.h"
+#include "Core/FrameTiming.h"
+#include "Common/TimeUtil.h"
+#include "Core/RollbackEffectJournal.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/FunctionWrappers.h"
@@ -112,7 +118,204 @@ static u32 emuRapidFireInterval = 5;
 // These buttons are not affected by rapid fire (neither is analog.)
 const u32 CTRL_EMU_RAPIDFIRE_MASK = CTRL_UP | CTRL_DOWN | CTRL_LEFT | CTRL_RIGHT;
 
-static void __CtrlUpdateLatch()
+struct CtrlRollbackRequest {
+	u64 ticks;
+	int clockHz;
+	int cycle;
+	bool analog;
+	bool operator==(const CtrlRollbackRequest &other) const {
+		return ticks == other.ticks && clockHz == other.clockHz && cycle == other.cycle && analog == other.analog;
+	}
+};
+class CtrlRollbackHistory {
+public:
+	// Controls keep sampling while native networking waits without advancing a
+	// fight frame. Retained snapshots can therefore span many sampling events.
+	// Bound this separately from prediction depth (about 4.5 minutes at 60 Hz).
+	using Journal = RollbackEffectJournal<CtrlRollbackRequest, CtrlData, 16384>;
+	Journal journal;
+	std::thread::id owner = std::this_thread::get_id();
+	u64 end = 0;
+	u64 lastRecordedSampleTicks = 0;
+	CtrlRollbackRequest replayHead{};
+	std::function<bool()> headReady;
+	std::optional<CtrlRollbackRequest> deferredSample, referenceSample;
+	bool futureSampleArmed = false, checkingReferenceSample = false;
+	u64 replayed = 0;
+	u64 lastReplayedSamplePosition = 0, lastReplayedSampleTicks = 0;
+	bool lastReplayedSampleValid = false;
+	bool failed = false;
+	bool closed = false;
+	std::string failureReason;
+};
+class CtrlRollbackMark {
+public:
+	std::weak_ptr<CtrlRollbackHistory> owner;
+	CtrlRollbackHistory::Journal::Position position{};
+};
+// Protected by ctrlMutex, including sampling and host input updates.
+static CtrlRollbackHistoryPtr ctrlRollback;
+static bool ctrlInitialized = false;
+
+static bool CtrlRollbackError(std::string *error, const char *message) {
+	if (error) *error = message;
+	return false;
+}
+static bool CtrlRollbackValid(const CtrlRollbackHistoryPtr &history, std::string *error) {
+	if (!history || history != ctrlRollback || history->closed || history->failed ||
+		!Core_IsCPUOwnerThread(history->owner))
+		return CtrlRollbackError(error, "Controller history is absent, closed, failed or belongs to another CPU owner");
+	if (ReplayIsExecuting() || ReplayIsSaving()) {
+		history->failed = true;
+		history->failureReason = "Controller rollback cannot share a user Replay stream";
+		return CtrlRollbackError(error, "Controller rollback cannot share a user Replay stream");
+	}
+	return true;
+}
+static bool CtrlRollbackMarkValid(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &mark) {
+	return mark && mark->owner.lock() == history && history->journal.IsRetained(mark->position);
+}
+bool __CtrlStartRollbackHistory(CtrlRollbackHistoryPtr *out, std::string *error) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!out || !ctrlInitialized || ctrlRollback || ReplayIsExecuting() || ReplayIsSaving())
+		return CtrlRollbackError(error, "Controller history requires initialized controls with no history or user Replay stream");
+	ctrlRollback = std::make_shared<CtrlRollbackHistory>();
+	*out = ctrlRollback;
+	return true;
+}
+bool __CtrlMarkRollbackHistory(const CtrlRollbackHistoryPtr &history, CtrlRollbackMarkPtr *out, std::string *error) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!CtrlRollbackValid(history, error) || !out) return false;
+	auto mark = std::make_shared<CtrlRollbackMark>();
+	mark->owner = history;
+	mark->position = history->journal.Mark();
+	*out = std::move(mark);
+	return true;
+}
+bool __CtrlRollbackMarkPosition(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &mark, u64 *out) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!CtrlRollbackValid(history, nullptr) || !out || !CtrlRollbackMarkValid(history, mark)) return false;
+	*out = mark->position.index;
+	return true;
+}
+static bool CtrlRollbackTailMatches(const CtrlRollbackHistory &history) {
+	return !history.checkingReferenceSample ||
+		(history.deferredSample.has_value() == history.referenceSample.has_value() &&
+			(!history.deferredSample || *history.deferredSample == *history.referenceSample));
+}
+bool __CtrlReplayRollbackHistory(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &mark, bool restart, std::string *error,
+	u64 headTicks, std::function<bool()> headReady) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!CtrlRollbackValid(history, error) || !CtrlRollbackMarkValid(history, mark)) return false;
+	if ((restart && (headTicks != history->replayHead.ticks || !CtrlRollbackTailMatches(*history))) ||
+		(!restart && headTicks && (!headReady || headTicks != CoreTiming::GetTicks(currentMIPS))))
+		return CtrlRollbackError(error, "Controller replay head or reference tail does not match");
+	const bool ok = restart ? history->journal.RestartReplay(mark->position) : history->journal.BeginReplay(mark->position);
+	if (ok) {
+		if (restart) {
+			history->referenceSample = history->deferredSample;
+			history->checkingReferenceSample = true;
+		} else {
+			history->replayHead = {headTicks, CoreTiming::GetClockFrequencyHz(), ctrlCycle, analogEnabled};
+			history->headReady = std::move(headReady);
+			history->referenceSample.reset(); history->checkingReferenceSample = false;
+		}
+		history->deferredSample.reset(); history->futureSampleArmed = false;
+		history->lastReplayedSampleValid = false;
+	}
+	return ok || CtrlRollbackError(error, "Controller replay cannot start at this retained position");
+}
+bool __CtrlArmRollbackFutureSample(const CtrlRollbackHistoryPtr &history, std::string *error) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!CtrlRollbackValid(history, error) || !history->journal.IsReplaying() || !history->replayHead.ticks || !history->headReady)
+		return CtrlRollbackError(error, "Controller future sample requires its verified replay head");
+	history->futureSampleArmed = true;
+	return true;
+}
+static bool CtrlRollbackCanFinish(const CtrlRollbackHistoryPtr &history, std::string *error) {
+	if (!CtrlRollbackValid(history, error)) return false;
+	if (!history->journal.IsReplaying() || history->journal.Mark().index != history->end || !CtrlRollbackTailMatches(*history))
+		return CtrlRollbackError(error, "Controller replay has not consumed its complete sample history and reference tail");
+	if (history->deferredSample) {
+		const auto &sample = *history->deferredSample;
+		const u64 ticks = CoreTiming::GetTicks(currentMIPS);
+		if (ctrlCycle != 0 || !waitingThreads.empty() || CoreTiming::GetClockFrequencyHz() != sample.clockHz ||
+			analogEnabled != sample.analog || ticks < sample.ticks || ticks - history->replayHead.ticks > (u64)usToCycles(1000))
+			return CtrlRollbackError(error, "Controller future sample lost its bounded live handoff");
+	}
+	return true;
+}
+bool __CtrlCanFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	return CtrlRollbackCanFinish(history, error);
+}
+bool __CtrlFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error) {
+	std::optional<CtrlRollbackRequest> deferred;
+	{
+		std::lock_guard<std::mutex> guard(ctrlMutex);
+		if (!CtrlRollbackCanFinish(history, error)) return false;
+		if (history->deferredSample && !history->checkingReferenceSample)
+			return CtrlRollbackError(error, "Controller future sample requires its independent reference tail");
+		if (!history->journal.FinishReplay()) return false;
+		deferred = history->deferredSample;
+		history->deferredSample.reset(); history->referenceSample.reset();
+		history->headReady = {}; history->futureSampleArmed = history->checkingReferenceSample = false;
+	}
+	// Recorded samples are already verified. Observe this new physical input only
+	// on the live timeline, with its original deadline and actual callback lateness.
+	// No controller waiters can cause a guest context switch at this input cut.
+	if (deferred) __CtrlVblank((int)(CoreTiming::GetTicks(currentMIPS) - deferred->ticks));
+	return !__CtrlGetRollbackStats(history).failed;
+}
+bool __CtrlRetireRollbackHistory(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &oldest, std::string *error) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!CtrlRollbackValid(history, error)) return false;
+	if (oldest && !CtrlRollbackMarkValid(history, oldest))
+		return CtrlRollbackError(error, "Controller history retirement save point is no longer retained");
+	return history->journal.DiscardBefore(oldest ? oldest->position : history->journal.Mark()) ||
+		CtrlRollbackError(error, "Cannot retire controller history during replay");
+}
+bool __CtrlEndRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	// A failed recording can be closed without restoration; a replay cannot.
+	if (!history || history != ctrlRollback || history->closed)
+		return CtrlRollbackError(error, "Controller history to close is absent or already closed");
+	if (!Core_IsCPUOwnerThread(history->owner))
+		return CtrlRollbackError(error, "Controller history belongs to another CPU thread");
+	if (history->journal.IsReplaying())
+		return CtrlRollbackError(error, "Cannot close controller history before recovering a replayed head");
+	history->closed = true;
+	ctrlRollback.reset();
+	return true;
+}
+bool __CtrlRecoverRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	if (!history || history != ctrlRollback || history->closed || !Core_IsCPUOwnerThread(history->owner))
+		return CtrlRollbackError(error, "Controller recovery history is no longer owned");
+	history->journal.AbortReplay();
+	history->closed = true;
+	ctrlRollback.reset();
+	return true;
+}
+CtrlRollbackStats __CtrlGetRollbackStats(const CtrlRollbackHistoryPtr &history) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	// Keep the failed owner's positions and reason available for the failure
+	// report. Valid() rejects failed journals and used to erase this evidence.
+	if (!history || history != ctrlRollback || history->closed || !Core_IsCPUOwnerThread(history->owner)) return {};
+	if (!history->failed) CtrlRollbackValid(history, nullptr);
+	const auto position = history->journal.Mark().index;
+	const bool replaying = history->journal.IsReplaying();
+	return {position, history->end, history->replayed, replaying, history->failed,
+		history->lastReplayedSamplePosition, history->lastReplayedSampleTicks,
+		replaying && history->lastReplayedSampleValid && position == history->lastReplayedSamplePosition,
+		CtrlRollbackTailMatches(*history), history->failureReason};
+}
+static void CtrlCloseRollbackHistory() {
+	if (ctrlRollback) ctrlRollback->closed = true;
+	ctrlRollback.reset();
+}
+
+static bool __CtrlUpdateLatch(int cyclesLate)
 {
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 	u64 t = CoreTiming::GetGlobalTimeUs();
@@ -121,10 +324,65 @@ static void __CtrlUpdateLatch()
 	if (emuRapidFire && emuRapidFireToggle)
 		buttons &= CTRL_EMU_RAPIDFIRE_MASK;
 
-	ReplayApplyCtrl(buttons, ctrlCurrent.analog, t);
+	CtrlData sample = ctrlCurrent;
+	if (ctrlRollback) {
+		// Never apply replay to ctrlCurrent: new physical input belongs to the live head.
+		sample.buttons = buttons;
+		sample.frame = (u32)t;
+		// Match the scheduled sampling event, not CPU instruction overshoot.
+		// The recorded guest timestamp is part of the selected sample.
+		const CtrlRollbackRequest request{CoreTiming::GetTicks(currentMIPS) - cyclesLate, CoreTiming::GetClockFrequencyHz(), ctrlCycle, analogEnabled};
+		if (!CtrlRollbackValid(ctrlRollback, nullptr)) { Core_Stop(); return false; }
+		const auto status = ctrlRollback->journal.Call(request, &sample, [&]() noexcept { return sample; });
+		if (status == CtrlRollbackHistory::Journal::Status::Live) {
+			ctrlRollback->end = ctrlRollback->journal.Mark().index;
+			ctrlRollback->lastRecordedSampleTicks = request.ticks;
+		} else if (status == CtrlRollbackHistory::Journal::Status::Replayed) {
+			++ctrlRollback->replayed;
+			ctrlRollback->lastReplayedSamplePosition = ctrlRollback->journal.Mark().index;
+			ctrlRollback->lastReplayedSampleTicks = request.ticks;
+			ctrlRollback->lastReplayedSampleValid = true;
+		} else {
+			// An event strictly beyond the captured head is outside recorded input.
+			// Retain its deadline, not a guessed sample, until verified live handoff.
+			const auto &head = ctrlRollback->replayHead;
+			if (status == CtrlRollbackHistory::Journal::Status::Exhausted && ctrlRollback->futureSampleArmed &&
+				!ctrlRollback->deferredSample && head.ticks && request.ticks > head.ticks &&
+				request.ticks - head.ticks <= (u64)usToCycles(1000) && ctrlCycle == 0 && waitingThreads.empty() &&
+				request.clockHz == head.clockHz && request.cycle == head.cycle && request.analog == head.analog &&
+				ctrlRollback->headReady && ctrlRollback->headReady() &&
+				(!ctrlRollback->checkingReferenceSample || (ctrlRollback->referenceSample && *ctrlRollback->referenceSample == request))) {
+				ctrlRollback->deferredSample = request;
+				INFO_LOG(Log::sceCtrl, "Deferred future controller event ticks=%llu head=%llu reference=%d", request.ticks, head.ticks, ctrlRollback->checkingReferenceSample);
+				return false;
+			}
+			ctrlRollback->failed = true;
+			ctrlRollback->failureReason = status == CtrlRollbackHistory::Journal::Status::Full ?
+				"Controller sample history is full while retaining a rollback checkpoint" :
+				status == CtrlRollbackHistory::Journal::Status::Exhausted ?
+				"Controller replay exhausted its recorded samples before a verified handoff" :
+				"Controller replay sample differs from its recorded request";
+			const auto *expected = ctrlRollback->journal.NextReplayRequest();
+			ERROR_LOG(Log::sceCtrl, "Rollback controller sample status=%d position=%llu end=%llu scheduledTicks=%llu/%llu clock=%d/%d cycle=%d/%d analog=%d/%d",
+				(int)status, ctrlRollback->journal.Mark().index, ctrlRollback->end, request.ticks, expected ? expected->ticks : 0,
+				request.clockHz, expected ? expected->clockHz : 0, request.cycle, expected ? expected->cycle : -1, request.analog, expected ? expected->analog : -1);
+			ERROR_LOG(Log::sceCtrl, "Rollback sample boundary pc=%08x ra=%08x downcount=%d ticks=%llu lastRecordedScheduledTicks=%llu",
+				currentMIPS->pc, currentMIPS->r[MIPS_REG_RA], currentMIPS->downcount,
+				CoreTiming::GetTicks(currentMIPS), ctrlRollback->lastRecordedSampleTicks);
+			ERROR_LOG(Log::sceCtrl, "Rollback future head=%llu armed=%d deferred=%d reference=%d waiters=%u",
+				head.ticks, ctrlRollback->futureSampleArmed, ctrlRollback->deferredSample.has_value(),
+				ctrlRollback->checkingReferenceSample, (u32)waitingThreads.size());
+			Core_Stop();
+			return false;
+		}
+		buttons = sample.buttons;
+	} else {
+		ReplayApplyCtrl(buttons, ctrlCurrent.analog, t);
+		sample = ctrlCurrent;
+	}
 
-	// Copy in the current data to the current buffer.
-	ctrlBufs[ctrlBuf] = ctrlCurrent;
+	// Copy in the selected physical or retained data to the guest buffer.
+	ctrlBufs[ctrlBuf] = sample;
 
 	if (PSP_CoreParameter().compat.flags().DaxterRotatedAnalogStick) {
 		// For some reason, Daxter rotates the analog input. See #17015
@@ -151,7 +409,7 @@ static void __CtrlUpdateLatch()
 
 	ctrlOldButtons = buttons;
 
-	ctrlBufs[ctrlBuf].frame = (u32)t;
+	ctrlBufs[ctrlBuf].frame = ctrlRollback ? sample.frame : (u32)t;
 	if (!analogEnabled)
 		memset(ctrlBufs[ctrlBuf].analog, CTRL_ANALOG_CENTER, sizeof(ctrlBufs[ctrlBuf].analog));
 
@@ -161,6 +419,7 @@ static void __CtrlUpdateLatch()
 	// TODO: Is this right?
 	if (ctrlBufRead == ctrlBuf)
 		ctrlBufRead = (ctrlBufRead + 1) % NUM_CTRL_BUFFERS;
+	return true;
 }
 
 static int __CtrlResetLatch()
@@ -180,11 +439,8 @@ u32 __CtrlPeekButtons()
 
 u32 __CtrlPeekButtonsVisual()
 {
-	u32 buttons;
-	{
-		std::lock_guard<std::mutex> guard(ctrlMutex);
-		buttons = ctrlCurrent.buttons;
-	}
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	u32 buttons = ctrlCurrent.buttons;
 
 	if (emuRapidFire && emuRapidFireToggle)
 		buttons &= CTRL_EMU_RAPIDFIRE_MASK;
@@ -240,7 +496,7 @@ bool __CtrlPressActive(int id) {
 // After the vblank's sample, so a press of N vblanks is seen by N samples.
 static void __CtrlUpdateTimedPresses() {
 	std::lock_guard<std::mutex> guard(ctrlMutex);
-	if (timedPresses.empty()) {
+	if ((ctrlRollback && ctrlRollback->journal.IsReplaying()) || timedPresses.empty()) {
 		return;
 	}
 	u32 released = 0;
@@ -294,6 +550,7 @@ void __CtrlSetAnalogY(int stick, float y) {
 }
 
 void __CtrlSetRapidFire(bool state, int interval) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	emuRapidFire = state;
 	emuRapidFireToggle = true;
 	emuRapidFireInterval = interval;
@@ -301,6 +558,7 @@ void __CtrlSetRapidFire(bool state, int interval) {
 
 bool __CtrlGetRapidFire()
 {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	return emuRapidFire;
 }
 
@@ -357,10 +615,10 @@ static int __CtrlReadBuffer(u32 ctrlDataPtr, u32 nBufs, bool negative, bool peek
 	return done;
 }
 
-static void __CtrlDoSample()
+static void __CtrlDoSample(int cyclesLate)
 {
 	// This samples the ctrl data into the buffers and updates the latch.
-	__CtrlUpdateLatch();
+	if (!__CtrlUpdateLatch(cyclesLate)) return;
 
 	// Wake up a single thread that was waiting for the buffer.
 retry:
@@ -383,20 +641,27 @@ retry:
 	}
 }
 
-void __CtrlVblank() {
-	emuRapidFireFrames++;
-	if (emuRapidFireFrames >= emuRapidFireInterval) {
-		emuRapidFireFrames = 0;
-		emuRapidFireToggle = !emuRapidFireToggle;
-	}
+void __CtrlVblank(int cyclesLate) {
+	{
+		std::lock_guard<std::mutex> guard(ctrlMutex);
+		if (!ctrlRollback || !ctrlRollback->journal.IsReplaying()) {
+			emuRapidFireFrames++;
+			if (emuRapidFireFrames >= emuRapidFireInterval) {
+				emuRapidFireFrames = 0;
+				emuRapidFireToggle = !emuRapidFireToggle;
+			}
 
-	// Reduce gamepad Vibration by set % each frame
-	leftVibration *= (float)vibrationLeftDropout / 256.0f;
-	rightVibration *= (float)vibrationRightDropout / 256.0f;
+			// Host effects advance only on the live timeline.
+			leftVibration *= (float)vibrationLeftDropout / 256.0f;
+			rightVibration *= (float)vibrationRightDropout / 256.0f;
+			// Latency measurement: when this frame took its live input.
+			g_frameTiming.NoteInputSample(time_now_d());
+		}
+	}
 
 	// This always runs, so make sure we're in vblank mode.
 	if (ctrlCycle == 0)
-		__CtrlDoSample();
+		__CtrlDoSample(cyclesLate);
 	__CtrlUpdateTimedPresses();
 }
 
@@ -407,7 +672,7 @@ static void __CtrlTimerUpdate(u64 userdata, int cyclesLate)
 
 	CoreTiming::ScheduleEvent(usToCycles(ctrlCycle) - cyclesLate, ctrlTimer, 0);
 
-	__CtrlDoSample();
+	__CtrlDoSample(cyclesLate);
 }
 
 void __CtrlInit() {
@@ -419,6 +684,8 @@ void __CtrlInit() {
 
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 
+	CtrlCloseRollbackHistory();
+	ctrlInitialized = true;
 	ctrlBuf = 1;
 	ctrlBufRead = 0;
 	ctrlOldButtons = 0;
@@ -480,6 +747,8 @@ void __CtrlShutdown()
 	waitingThreads.clear();
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 	timedPresses.clear();
+	CtrlCloseRollbackHistory();
+	ctrlInitialized = false;
 }
 
 static u32 sceCtrlSetSamplingCycle(u32 cycle)
@@ -662,24 +931,30 @@ void Register_sceCtrl_driver()
 }
 
 u16 sceCtrlGetRightVibration() {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	return hleNoLog(rightVibration);
 }
 
 u16 sceCtrlGetLeftVibration() {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	return hleNoLog(leftVibration);
 }
 
 namespace SceCtrl {
 	void SetRightVibration(u16 rVibration) {
-		rightVibration = rVibration;
+		std::lock_guard<std::mutex> guard(ctrlMutex);
+		if (!ctrlRollback || !ctrlRollback->journal.IsReplaying()) rightVibration = rVibration;
 	}
 	void SetLeftVibration(u16 lVibration) {
-		leftVibration = lVibration;
+		std::lock_guard<std::mutex> guard(ctrlMutex);
+		if (!ctrlRollback || !ctrlRollback->journal.IsReplaying()) leftVibration = lVibration;
 	}
 	void SetVibrationRightDropout(u8 vibrationRDropout) {
-		vibrationRightDropout = vibrationRDropout;
+		std::lock_guard<std::mutex> guard(ctrlMutex);
+		if (!ctrlRollback || !ctrlRollback->journal.IsReplaying()) vibrationRightDropout = vibrationRDropout;
 	}
 	void SetVibrationLeftDropout(u8 vibrationLDropout) {
-		vibrationLeftDropout = vibrationLDropout;
+		std::lock_guard<std::mutex> guard(ctrlMutex);
+		if (!ctrlRollback || !ctrlRollback->journal.IsReplaying()) vibrationLeftDropout = vibrationLDropout;
 	}
 }

@@ -15,6 +15,7 @@
 #include "Core/HLE/Plugins.h"
 #include "Core/ControlMapper.h"
 #include "Core/Config.h"
+#include "Core/RollbackMetrics.h"
 #include "Core/MemFault.h"
 #include "Core/Reporting.h"
 #include "Core/CwCheat.h"
@@ -33,6 +34,69 @@
 
 // For std::max
 #include <algorithm>
+
+// Tekken 8 style network statistics bar, top center of the game image:
+// RTT, applied input delay and latest rollback depth from RollbackMetrics.
+// No signal bars. Sizes follow the game image, so every resolution, aspect
+// ratio and platform scales alike. Drawing only; it never takes input.
+void DrawRollbackStats(UIContext *ctx, const Bounds &gameBounds, int position) {
+	const auto snapshot = GetRollbackMetrics().Read();
+	const bool drawn = snapshot.active && gameBounds.w > 0.0f && gameBounds.h > 0.0f &&
+		position > (int)RollbackStatsPosition::OFF && position <= (int)RollbackStatsPosition::BOTTOM_RIGHT;
+	GetRollbackMetrics().NoteOverlay(drawn);
+	if (!drawn) {
+		return;
+	}
+	// Rebuild the text only when a value changes (no per-frame allocation).
+	static RollbackMetrics::Snapshot shown;
+	static std::string text;
+	if (text.empty() || shown.pingMs != snapshot.pingMs || shown.delayFrames != snapshot.delayFrames ||
+		shown.rollbackFrames != snapshot.rollbackFrames || shown.jitterMs != snapshot.jitterMs) {
+		shown = snapshot;
+		text = RollbackMetrics::Format(snapshot);
+	}
+	const FontID font("UBUNTU24");
+	const float gameScale = std::min(gameBounds.w / 480.0f, gameBounds.h / 272.0f);
+	float scale = std::max(0.3f, std::min(0.8f, gameScale * 0.28f));
+	float width, height;
+	ctx->Flush();
+	ctx->RebindTexture();
+	ctx->Draw()->SetFontScale(scale, scale);
+	ctx->Draw()->MeasureText(font, text, &width, &height);
+	const float padX = 8.0f * gameScale, padY = 2.5f * gameScale;
+	const float available = gameBounds.w - padX * 4.0f;
+	if (width > available && width > 0.0f) {
+		scale *= available / width;
+		ctx->Draw()->SetFontScale(scale, scale);
+		ctx->Draw()->MeasureText(font, text, &width, &height);
+	}
+	// The chosen corner or edge of the game picture, with a small margin.
+	const float barW = width + padX * 2.0f, barH = height + padY * 2.0f;
+	const float margin = 3.0f * gameScale;
+	const auto where = (RollbackStatsPosition)position;
+	const bool bottom = where == RollbackStatsPosition::BOTTOM_LEFT || where == RollbackStatsPosition::BOTTOM_CENTER ||
+		where == RollbackStatsPosition::BOTTOM_RIGHT;
+	float barX = gameBounds.centerX() - barW * 0.5f;
+	if (where == RollbackStatsPosition::TOP_LEFT || where == RollbackStatsPosition::BOTTOM_LEFT)
+		barX = gameBounds.x + margin;
+	else if (where == RollbackStatsPosition::TOP_RIGHT || where == RollbackStatsPosition::BOTTOM_RIGHT)
+		barX = gameBounds.x2() - margin - barW;
+	const float barY = bottom ? gameBounds.y2() - margin - barH : gameBounds.y + margin;
+	const float line = std::max(1.0f, 0.5f * gameScale);
+	// Dark navy, semi-transparent, with a faint light edge (colors are ABGR).
+	ctx->FillRect(UI::Drawable(0xC8401C0C), Bounds(barX, barY, barW, barH));
+	ctx->FillRect(UI::Drawable(0x50FFE0C8), Bounds(barX, barY, barW, line));
+	ctx->FillRect(UI::Drawable(0x50FFE0C8), Bounds(barX, barY + barH - line, barW, line));
+	ctx->Flush();
+	ctx->BindFontTexture();
+	const float textX = barX + barW * 0.5f, textY = barY + padY;
+	const float shadow = std::max(1.0f, 0.6f * gameScale);
+	ctx->Draw()->DrawText(font, text, textX + shadow, textY + shadow, 0x90000000, ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
+	ctx->Draw()->DrawText(font, text, textX, textY, 0xFFF2EEEA, ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
+	ctx->Draw()->SetFontScale(1.0f, 1.0f);
+	ctx->Flush();
+	ctx->RebindTexture();
+}
 
 static void DrawDebugStats(UIContext *ctx, const Bounds &bounds) {
 	FontID ubuntu24("UBUNTU24");
@@ -151,12 +215,26 @@ static void DrawFrameTiming(UIContext *ctx, const Bounds &bounds) {
 	ctx->Draw()->SetFontScale(0.5f, 0.5f);
 
 	// NOTE: This is not necessarily the same as the actual present mode.
+	const LatencySummary latency = g_frameTiming.LastLatencySummary();
+	char latencyBuf[384];
+	if (latency.frames) {
+		snprintf(latencyBuf, sizeof(latencyBuf),
+			"Input sample -> present: now %.1f ms, last %u frames (%s): avg %.1f p95 %.1f ms\n"
+			"Frame interval avg %.2f p95 %.2f max %.1f ms, limiter wait avg %.1f ms, steady hold avg %.1f ms (cushion %.1f)",
+			g_frameTiming.CurrentSampleToPresentMs(), latency.frames, latency.ultraLowLatency ? "Ultra Low-Latency" : "standard",
+			latency.sampleToPresentAvgMs, latency.sampleToPresentP95Ms,
+			latency.presentIntervalAvgMs, latency.presentIntervalP95Ms, latency.presentIntervalMaxMs, latency.waitAvgMs,
+			latency.cushionAvgMs, g_frameTiming.CurrentCushionMs());
+	} else {
+		snprintf(latencyBuf, sizeof(latencyBuf), "Input sample -> present: now %.1f ms (Ultra Low-Latency Mode %s)\n(measuring...)",
+			g_frameTiming.CurrentSampleToPresentMs(), g_Config.bUltraLowLatency ? "on" : "off");
+	}
 	snprintf(statBuf, sizeof(statBuf),
 		"Presentation mode: %s Needs skip for ff: %s\n"
-		"Actual presentation mode: %s",
+		"Actual presentation mode: %s\n%s",
 		Draw::PresentModeToString(g_frameTiming.PresentMode()),
 		g_frameTiming.FastForwardNeedsSkipFlip() ? "true" : "false",
-		Draw::PresentModeToString(draw->GetCurrentPresentMode()));
+		Draw::PresentModeToString(draw->GetCurrentPresentMode()), latencyBuf);
 
 	ctx->Draw()->DrawTextRect(ubuntu24, statBuf, bounds.x + 10, bounds.y + 50, bounds.w - 20, bounds.h - 30, 0xFFFFFFFF, FLAG_DYNAMIC_ASCII);
 

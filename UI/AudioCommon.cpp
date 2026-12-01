@@ -21,6 +21,7 @@
 #include "Core/HW/GranularMixer.h"
 #include "UI/AudioCommon.h"
 #include "UI/BackgroundAudio.h"
+#include "Core/Capture/Capture.h"
 #include "Core/HW/Display.h"
 
 StereoResampler g_resampler;
@@ -41,6 +42,8 @@ void NativeMix(int16_t *outStereo, int numFrames, int sampleRateHz, void *userda
 	} else {
 		g_resampler.Mix(outStereo, numFrames, false, sampleRateHz);
 	}
+	// Video capture records the game audio only, before UI sounds are mixed in.
+	Capture::PushAudio(outStereo, numFrames, sampleRateHz);
 	g_BackgroundAudio.SFX().Mix(outStereo, numFrames, sampleRateHz);
 }
 
@@ -58,6 +61,14 @@ void System_AudioGetDebugStats(char *buf, size_t bufSize) {
 
 void System_AudioClear() {
 	g_resampler.Clear();
+}
+
+void System_AudioPushSplicedSamples(const int32_t *audio, int numSamples, float volume) {
+	if (audio && g_Config.iAudioPlaybackMode != (int)AudioSyncMode::GRANULAR) {
+		g_resampler.PushSplicedSamples(audio, numSamples, volume);
+	} else {
+		System_AudioPushSamples(audio, numSamples, volume);
+	}
 }
 
 void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume) {

@@ -102,6 +102,7 @@
 #include "Common/UI/PopupScreens.h"
 #include "Core/CmdLine.h"
 #include "Core/ControlMapper.h"
+#include "Core/Capture/Capture.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/Core.h"
@@ -689,6 +690,7 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 	// fail and it will be set to the default. Later, we load again when we get permission.
 	g_Config.Load(cmdLineOptions.configFilename.c_str(), cmdLineOptions.controlsConfigFilename.c_str());
 	System_Notify(SystemNotification::CONFIG_LOADED);
+	Capture::Init();
 
 	// Apply parsed command line options to config.
 	cmdLineOptions.ApplyToConfig();
@@ -1316,7 +1318,7 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 
 	// This, between EndFrame and Present, is where we should actually wait to do present time management.
 	// There might not be a meaningful distinction here for all backends..
-	g_frameTiming.PostSubmit();
+	g_frameTiming.PostSubmit(g_Config.bUltraLowLatency);
 
 	if (renderCounter < 10 && ++renderCounter == 10) {
 		// We're rendering fine, clear out failure info.
@@ -1324,6 +1326,10 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 	}
 
 	g_draw->Present(g_frameTiming.PresentMode());
+	// Records this frame's input-to-present latency; with Ultra Low-Latency
+	// Mode it also does the frame-limiter wait here, before the next frame's
+	// input is handled and sampled.
+	g_frameTiming.PostPresent();
 
 	if (resized) {
 		INFO_LOG(Log::G3D, "Resized flag set - recalculating bounds");
@@ -1854,6 +1860,7 @@ void NativeShutdown() {
 	g_controlMapper.RemoveListener(&g_globalListener);
 
 	Achievements::Shutdown(false);  // CancelAll below drops the pending requests.
+	Capture::Shutdown();
 
 	if (g_Config.bAchievementsEnable) {
 		FILE *iconCacheFile = File::OpenCFile(GetSysDirectory(DIRECTORY_CACHE) / "icon.cache", "wb");

@@ -145,11 +145,26 @@ public:
 	bool ExpectVoid(void *data, int size);
 	void DoVoid(void *data, int size);
 
+	// Opt-in single-pass output. The caller reserves storage first; writes may
+	// resize initialized bytes inside that capacity but must never reallocate.
+	void SetWriteBuffer(std::vector<u8> *buffer, size_t limit);
+	bool CheckWrite(size_t size) {
+		if (!writeBuffer_) return true;
+		if (mode != MODE_WRITE) return false;
+		const size_t offset = Offset();
+		if (offset > writeLimit_ || size > writeLimit_ - offset) {
+			SetError(ERROR_FAILURE);
+			return false;
+		}
+		if (offset + size > writeBuffer_->size()) writeBuffer_->resize(offset + size);
+		return true;
+	}
+
 	void DoMarker(const char *prevName, u32 arbitraryNumber = 0x42);
 
 	void SkipBytes(size_t bytes) {
-		// Should work in all modes.
-		*ptr += bytes;
+		// The reserved writer must initialize and bound skipped storage too.
+		if (CheckWrite(bytes)) *ptr += bytes;
 	}
 
 	size_t Offset() const { return *ptr - ptrStart_; }
@@ -185,6 +200,8 @@ private:
 	const char *curTitle_ = nullptr;
 	u8 *ptrStart_;
 	u8 *end_ = nullptr;
+	std::vector<u8> *writeBuffer_ = nullptr;
+	size_t writeLimit_ = 0;
 	std::vector<SerializeCheckpoint> checkpoints_;
 	size_t curCheckpoint_ = 0;
 	size_t measuredSize_ = 0;
@@ -284,6 +301,25 @@ public:
 		}
 	}
 
+
+	// Write once into already reserved capacity. The encoded format is identical
+	// to MeasureAndSavePtr; only its extra measure/checkpoint pass is omitted.
+	// A state exceeding the explicit limit fails before the out-of-range write.
+	template<class T>
+	static Error SaveToReservedPtr(T &_class, std::vector<u8> *saved, size_t limit) {
+		if (!saved || !limit || saved->capacity() < limit) return ERROR_BAD_ALLOC;
+		if (saved->empty()) saved->resize(1);
+		u8 *ptr = saved->data();
+		PointerWrap p(&ptr, PointerWrap::MODE_WRITE);
+		p.SetWriteBuffer(saved, limit);
+		_class.DoState(p);
+		if (p.Failed() || !p.CheckAfterWrite()) {
+			saved->clear();
+			return ERROR_BROKEN_STATE;
+		}
+		saved->resize(p.Offset());
+		return ERROR_NONE;
+	}
 
 	// Load file template
 	template<class T>

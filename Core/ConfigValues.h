@@ -269,6 +269,17 @@ enum class ScreenEdgePosition {
 	VALUE_COUNT,
 };
 
+// Where the rollback network statistics bar is drawn (option order in the UI).
+enum class RollbackStatsPosition {
+	OFF = 0,
+	TOP_LEFT = 1,
+	TOP_CENTER = 2,
+	TOP_RIGHT = 3,
+	BOTTOM_LEFT = 4,
+	BOTTOM_CENTER = 5,
+	BOTTOM_RIGHT = 6,
+};
+
 enum class DebugOverlay : int {
 	OFF,
 	DEBUG_STATS,

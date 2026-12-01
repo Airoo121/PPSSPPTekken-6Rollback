@@ -29,6 +29,8 @@
 #include "UI/Screen.h"
 #include "UI/GameInfoCache.h"
 
+class NoticeView;
+
 class GamePauseScreen : public UIBaseDialogScreen, protected ControlListener {
 public:
 	GamePauseScreen(const Path &filename, bool bootPending);
@@ -65,6 +67,7 @@ private:
 	void ShowContextMenu(UI::View *menuButton, bool portrait);
 
 	void AddExtraOptions(UI::ViewGroup *parent);
+	void UpdateNetcodeStatus();
 
 	void FinishNextFrame(DialogResult finishNextFrameResult);
 
@@ -74,6 +77,7 @@ private:
 	DialogResult finishNextFrameResult_ = DR_CANCEL;
 
 	UI::Choice *playButton_ = nullptr;
+	NoticeView *netcodeStatus_ = nullptr;
 
 	// State change tracking, a bit ugly heh, but works.
 	bool lastOnline_ = false;
