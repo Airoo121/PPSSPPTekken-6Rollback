@@ -1,46 +1,33 @@
-# Tekken 6 Rollback Test
+# RollbackPSPTekken v1.0.6.1 – Source Code
 
-Experimental online rollback for **Tekken 6 on Android and Windows**, with
-relay support and **1 frame of local input delay**.
+This branch contains the complete source code of **RollbackPSPTekken v1.0.6.1**
+([release](https://github.com/Airoo121/PPSSPPTekken-6Rollback/releases/tag/v1.0.6.1)),
+a fork of the PPSSPP emulator with rollback netcode for Tekken 6 on Android and Windows.
 
-[Download Test 38 and read the update notes](https://github.com/Airoo121/PPSSPP-Tekken-6-Rollback/releases/tag/rollback-test-38)
+## Features in this version
 
-## Features
+- **GGPO-Based Rollback Netcode** for Tekken 6 (USA, ULUS10466), PC and Android.
+- **Automatic Input Delay** by ping, with Response, Standard and Fluidity rollback profiles.
+- **Network Statistics Overlay**, **Lobby and Global Chat**.
+- **Built-in Tekken 6 Features** – the original game gets the lobby system, rank overlay and all multiplayer stages at boot.
+- **Lobby Picker** – BATTLE LOBBY + L/R: ROLLBACK LOBBY, BTLLOBBY or Room 01-20.
+- **Rollback over LAN/VPN** – packet relay built into the ad hoc server.
+- **Video Recording** and **Instant Replay** (last 15/30/60/120 seconds).
 
-- Opt-in rollback with peer activation negotiation for the verified Tekken 6 USA profile (ULUS10466).
-- Input prediction, machine snapshots, correction replay and independent replay verification.
-- Relay multiplayer support and rollback connection status.
-- Separate Android test app alongside the official emulator.
-- Android ARM64, ARMv7 and x86-64 APK; Windows x64 download.
+## Source, building and license
 
-## Test 38 update
+- The first commit of this branch is the unmodified upstream PPSSPP source it is based on
+  ([`3c6c7f5`](https://github.com/hrydgard/ppsspp/commit/3c6c7f548b1582956478779952e424e2e3ed8ddd));
+  the next commit adds this release, so the diff between them shows every change.
+- **[ROLLBACK-SOURCE.md](ROLLBACK-SOURCE.md)** lists the modifications, licenses and the exact
+  Windows and Android build steps.
+- License: GPL-2.0-or-later (PPSSPP and all modifications, see [LICENSE.TXT](LICENSE.TXT)).
+  The included aemu_postoffice is GPL-3.0, so the builds as a whole are GPL-3.0-or-later.
 
-Rebases the host input-wait pacing baseline after a successful verified
-correction/reference replay. This prevents replay processing time from being
-charged as fresh native timer catch-up debt at the same input sequence.
-1F delay, real network-wait catch-up and full validation are retained.
+## Credits
 
-**Known issues:** Android-to-Android severe intermittent FPS drops and earlier
-freezes remain under investigation. This candidate does not remove the cost
-of replaying already-recorded waits. Its live FPS benefit is not verified yet.
+Based on [PPSSPP](https://github.com/hrydgard/ppsspp) by Henrik Rydgård and the PPSSPP
+contributors. Uses [GGPO](https://github.com/pond3r/ggpo) (MIT) and
+[aemu_postoffice](https://github.com/Kethen/aemu_postoffice) by Kethen (GPL-3.0).
 
-## Checks
-
-95 Release unit tests, 95 Debug unit tests and 446 PSP tests passed.
-Android-to-Android live comparison, later rounds, rematches and disconnect
-recovery are pending for this candidate.
-
-## Setup and development
-
-Use matching test builds and the exact same legally obtained ISO on both peers.
-Enable Experimental Rollback on both, use matching relay settings and start
-fresh without a savestate. No games, saves or private device logs are included.
-
-See [build instructions, results and limitations](docs/rollback-test38-build.md).
-Custom iOS work is paused in the [separate iOS repository](https://github.com/Airoo121/PPSSPP-Tekken-6-Rollback-IOS).
-
-## Credits and license
-
-Based on [PPSSPP](https://github.com/hrydgard/ppsspp), created by Henrik Rydgård
-and contributors. Distributed under GPL 2.0 or later; see [LICENSE.TXT](LICENSE.TXT).
-The original source copyright notices and dependency licenses are retained.
+Not an official PPSSPP release. Tekken 6 belongs to Bandai Namco; no game files are included.
