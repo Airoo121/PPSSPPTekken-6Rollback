@@ -20,6 +20,15 @@ The main objective is to bring a more modern online fighting-game experience to 
 
 The project focuses on improving online responsiveness, connection stability, multiplayer accessibility, and the overall player experience.
 
+## Source Code
+
+The complete source code for each release is published in this repository, one branch per release. In each branch, the first commit is the unmodified upstream PPSSPP source it is based on ([`3c6c7f5`](https://github.com/hrydgard/ppsspp/commit/3c6c7f548b1582956478779952e424e2e3ed8ddd)) and the second commit adds the release, so `git diff HEAD~1 HEAD` shows every change. Build steps and license details are in `ROLLBACK-SOURCE.md` in each branch.
+
+| Release | Source code |
+|---|---|
+| v1.0.6.1 | [`source-v1.0.6.1`](https://github.com/Airoo121/PPSSPPTekken-6Rollback/tree/source-v1.0.6.1) |
+| v1.0.6 | [`source-v1.0.6`](https://github.com/Airoo121/PPSSPPTekken-6Rollback/tree/source-v1.0.6) |
+
 ## Credits and Acknowledgments
 
 ### Original PPSSPP Emulator
@@ -37,6 +46,11 @@ Special thanks to Henrik Rydgård and the entire PPSSPP development community fo
 
 All original PPSSPP development credit belongs to its respective creators and contributors.
 
+### Other components
+
+- **GGPO** rollback library (MIT License) – https://github.com/pond3r/ggpo
+- **aemu_postoffice** packet relay by Kethen (GPL-3.0) – https://github.com/Kethen/aemu_postoffice
+
 ## Disclaimer
 
 Tekken 6 Rollback PPSSPP is an independent, community-developed modification and is not an official PPSSPP release.
@@ -49,9 +63,9 @@ No copyrighted game files are included in this project.
 
 ## License
 
-This project is derived from PPSSPP, which is licensed under the GNU General Public License version 2.0 or later (GPL-2.0-or-later).
+This project is derived from PPSSPP, which is licensed under the GNU General Public License version 2.0 or later (GPL-2.0-or-later). All modifications are released under the same license. See [LICENSE.TXT](LICENSE.TXT).
 
-The original PPSSPP copyright notices and applicable licensing requirements must be preserved. Source code for distributed modified builds must be made available in accordance with the applicable GPL requirements.
+The program also includes aemu_postoffice, which is licensed under the GNU General Public License version 3 (GPL-3.0). Because it is compiled into the program, the distributed builds as a whole are covered by GPL-3.0-or-later. Third-party components keep their own licenses and notices (see `LICENSE.TXT` and the `ext/` folders in the source branches).
 
 Original PPSSPP: https://github.com/hrydgard/ppsspp
 
