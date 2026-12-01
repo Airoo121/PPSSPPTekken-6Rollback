@@ -68,9 +68,9 @@ No copyrighted game files are included in this project.
 
 ## License
 
-This project is derived from PPSSPP, which is licensed under the GNU General Public License version 2.0 or later (GPL-2.0-or-later). All modifications are released under the same license. See [LICENSE.TXT](LICENSE.TXT).
+This project is derived from PPSSPP, which is licensed under the GNU General Public License version 2.0 or later (GPL-2.0-or-later). All modifications are released under the same license. See [LICENSE](LICENSE) (GPL-2.0 text) and [PPSSPP-NOTICES.TXT](PPSSPP-NOTICES.TXT) (PPSSPP's original license file, including the PSPSDK notice).
 
-The program also includes aemu_postoffice, which is licensed under the GNU General Public License version 3 (GPL-3.0). Because it is compiled into the program, the distributed builds as a whole are covered by GPL-3.0-or-later. Third-party components keep their own licenses and notices (see `LICENSE.TXT` and the `ext/` folders in the source branches).
+The program also includes aemu_postoffice, which is licensed under the GNU General Public License version 3 (GPL-3.0). Because it is compiled into the program, the distributed builds as a whole are covered by GPL-3.0-or-later. Third-party components keep their own licenses and notices (see `PPSSPP-NOTICES.TXT` and the `ext/` folders in the source branches).
 
 Original PPSSPP: https://github.com/hrydgard/ppsspp
 
