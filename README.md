@@ -12,6 +12,11 @@ This project aims to provide smoother, more responsive, and more consistent onli
 - **Network Statistics Overlay** – Displays useful online connection information during matches.
 - **Enhanced Multiplayer** – Custom networking improvements focused on Tekken 6.
 - **Lobby and Global Chat** – In-emulator communication for multiplayer players.
+- **Built-in Tekken 6 Features** – Open the original Tekken 6 USA game and the lobby system, rank overlay and all multiplayer stages are added automatically. No modded ISO needed.
+- **Lobby Picker** – On the NETWORK menu, highlight BATTLE LOBBY and press L/R to choose ROLLBACK LOBBY, BTLLOBBY or Room 01-20.
+- **Rollback over LAN/VPN** – The built-in ad hoc server includes the rollback relay, so you can play rollback matches over LAN or VPN without the internet relay.
+- **Video Recording** – Record your matches to video with game audio, using an on-screen record button, with optional REC indicator, timer and on-screen stats.
+- **Instant Replay** – Save the last 15, 30, 60 or 120 seconds of play as a video with one tap of the replay button.
 - **Android and Windows Support** – Designed for both mobile and desktop platforms.
 
 ## Project Goals
