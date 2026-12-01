@@ -1,0 +1,10 @@
+// Distribution-only identity. Keep the Java/JNI namespace and native engine unchanged.
+allprojects {
+    plugins.withId('com.android.application') {
+        extensions.getByName('androidComponents').finalizeDsl { androidDsl ->
+            androidDsl.buildFeatures.resValues = true
+            androidDsl.productFlavors.getByName('normal').applicationId = 'org.ppsspp.ppsspp.rollbacktest'
+            androidDsl.buildTypes.getByName('optimized').resValue('string', 'app_name', 'RollbackPSPTekken')
+        }
+    }
+}

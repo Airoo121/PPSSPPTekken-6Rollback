@@ -166,10 +166,19 @@ void Init() {
 		return;
 	}
 
-	std::vector<PluginInfo> plugins = FindPlugins(g_paramSFO.GetDiscID(), g_Config.sLanguageIni);
+	const std::string gameID = g_paramSFO.GetDiscID();
+	// A memory expansion imported with the PSP folder must not displace the
+	// 32 MiB layout used by the Tekken 6 rollback profile.
+	const bool keepRollbackMemory = gameID == "ULUS10466" && Memory::g_MemorySize == Memory::RAM_NORMAL_SIZE &&
+		g_Config.Tekken6RollbackEnabledAtBoot(gameID);
+	std::vector<PluginInfo> plugins = FindPlugins(gameID, g_Config.sLanguageIni);
 	prxPlugins.clear();
 	for (auto &plugin : plugins) {
 		if (plugin.memory << 20 > Memory::g_MemorySize) {
+			if (keepRollbackMemory) {
+				NOTICE_LOG(Log::System, "Tekken 6 rollback: skipping plugin requesting %u MiB; keeping 32 MiB", plugin.memory);
+				continue;
+			}
 			Memory::g_MemorySize = plugin.memory << 20;
 			anyEnabled = true;
 		}

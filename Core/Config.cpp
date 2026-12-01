@@ -52,6 +52,7 @@
 #include "Core/ConfigSettings.h"
 #include "Core/ConfigValues.h"
 #include "Core/KeyMap.h"
+#include "Core/RollbackUpdater.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/Instance.h"
 #include "Core/Util/RecentFiles.h"
@@ -239,6 +240,16 @@ static const ConfigSetting generalSettings[] = {
 	ConfigSetting("ShowDebuggerOnLoad", SETTING(g_Config, bShowDebuggerOnLoad), false, CfgFlag::DEFAULT),
 	ConfigSetting("ShowImDebugger", SETTING(g_Config, bShowImDebugger), false, CfgFlag::DONT_SAVE),
 	ConfigSetting("CheckForNewVersion", SETTING(g_Config, bCheckForNewVersion), true, CfgFlag::DEFAULT),
+	ConfigSetting("UltraLowLatency", SETTING(g_Config, bUltraLowLatency), true, CfgFlag::DEFAULT),
+	ConfigSetting("UltraLowLatencySteadyPresent", SETTING(g_Config, bUltraLowLatencySteadyPresent), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackSoftPacing", SETTING(g_Config, bRollbackSoftPacing), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackReplayCheckpointStride", SETTING(g_Config, iRollbackReplayCheckpointStride), 4, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackDemandCheckpoints", SETTING(g_Config, bRollbackDemandCheckpoints), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackEndMatchOnFailure", SETTING(g_Config, bRollbackEndMatchOnFailure), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackMeasureDirtyPages", SETTING(g_Config, bRollbackMeasureDirtyPages), false, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackWriteTracking", SETTING(g_Config, bRollbackWriteTracking), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackWriteTrackingBlockKB", SETTING(g_Config, iRollbackWriteTrackingBlockKB), 16, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackKeepUnchangedCode", SETTING(g_Config, bRollbackKeepUnchangedCode), true, CfgFlag::DEFAULT),
 #if PPSSPP_PLATFORM(WINDOWS) && PPSSPP_ARCH(X86)
 	ConfigSetting("Wow64WarningDismissed", SETTING(g_Config, bWow64WarningDismissed), false, CfgFlag::DEFAULT),
 #endif
@@ -873,6 +884,8 @@ void TouchControlConfig::ResetLayout() {
 	reset(&touchAnalogStick);
 	reset(&touchRightAnalogStick);
 	reset(&touchPauseKey);
+	reset(&touchCaptureReplayKey);
+	reset(&touchCaptureRecordKey);
 
 	for (int i = 0; i < CUSTOM_BUTTON_COUNT; i++) {
 		reset(&touchCustom[i]);
@@ -942,6 +955,8 @@ static const ConfigSetting touchControlSettings[] = {
 	ConfigSetting("PauseKeyX", "PauseKeyY", "PauseKeyScale", "ShowTouchPause", SETTING(g_Config.touchControlsLandscape, touchPauseKey), defaultTouchPosShow, CfgFlag::PER_GAME),
 	ConfigSetting("AnalogStickX", "AnalogStickY", "AnalogStickScale", "ShowAnalogStick", SETTING(g_Config.touchControlsLandscape, touchAnalogStick), defaultTouchPosShow, CfgFlag::PER_GAME),
 	ConfigSetting("RightAnalogStickX", "RightAnalogStickY", "RightAnalogStickScale", "ShowRightAnalogStick", SETTING(g_Config.touchControlsLandscape, touchRightAnalogStick), defaultTouchPosHide, CfgFlag::PER_GAME),
+	ConfigSetting("CaptureReplayKeyX", "CaptureReplayKeyY", "CaptureReplayKeyScale", "ShowTouchCaptureReplay", SETTING(g_Config.touchControlsLandscape, touchCaptureReplayKey), defaultTouchPosShow, CfgFlag::PER_GAME),
+	ConfigSetting("CaptureRecordKeyX", "CaptureRecordKeyY", "CaptureRecordKeyScale", "ShowTouchCaptureRecord", SETTING(g_Config.touchControlsLandscape, touchCaptureRecordKey), defaultTouchPosShow, CfgFlag::PER_GAME),
 
 	ConfigSetting("LeftStickHeadScale", SETTING(g_Config.touchControlsLandscape, fLeftStickHeadScale), CfgFlag::PER_GAME),
 	ConfigSetting("RightStickHeadScale", SETTING(g_Config.touchControlsLandscape, fRightStickHeadScale), CfgFlag::PER_GAME),
@@ -1040,7 +1055,17 @@ static const std::vector<std::string_view> emptyList;
 
 static const ConfigSetting networkSettings[] = {
 	ConfigSetting("EnableWlan", SETTING(g_Config, bEnableWlan), false, CfgFlag::PER_GAME),
+	// On by default in this rollback build: settings copied from a regular
+	// PPSSPP install lack the key, which silently disabled rollback (Test 73).
+	// It only acts for the verified Tekken 6 profile on a relay server.
+	ConfigSetting("EnableTekken6Rollback", SETTING(g_Config, bEnableTekken6Rollback), true, CfgFlag::PER_GAME),
+	ConfigSetting("Tekken6RollbackVerifyCorrections", SETTING(g_Config, bTekken6RollbackVerifyCorrections), false, CfgFlag::PER_GAME),
 	ConfigSetting("EnableAdhocServer", SETTING(g_Config, bEnableAdhocServer), false, CfgFlag::PER_GAME),
+	ConfigSetting("NetSimBaseMs", SETTING(g_Config, iNetSimBaseMs), 0, CfgFlag::DEFAULT),
+	ConfigSetting("NetSimSpikeMs", SETTING(g_Config, iNetSimSpikeMs), 0, CfgFlag::DEFAULT),
+	ConfigSetting("NetSimSpikeSeconds", SETTING(g_Config, iNetSimSpikeSeconds), 5, CfgFlag::DEFAULT),
+	ConfigSetting("NetSimPeriodSeconds", SETTING(g_Config, iNetSimPeriodSeconds), 30, CfgFlag::DEFAULT),
+	ConfigSetting("NetSimLossPermille", SETTING(g_Config, iNetSimLossPermille), 0, CfgFlag::DEFAULT),
 	ConfigSetting("proAdhocServer", SETTING(g_Config, sProAdhocServer), &DefaultProAdhocServer, CfgFlag::PER_GAME),
 	ConfigSetting("AdhocServerRelayMode", SETTING(g_Config, iAdhocServerRelayMode), (int)AdhocServerRelayMode::Auto, CfgFlag::PER_GAME),
 	ConfigSetting("AdhocServerShowPlayerPorts", SETTING(g_Config, bAdhocServerShowPlayerPorts), false, CfgFlag::PER_GAME),
@@ -1059,6 +1084,9 @@ static const ConfigSetting networkSettings[] = {
 	ConfigSetting("RelayAdhocServerList", SETTING(g_Config, vCustomAdhocServerListWithRelay), &emptyList, CfgFlag::DEFAULT),  // Customizable server list.
 	ConfigSetting("AdhocServerListUrl", SETTING(g_Config, sAdhocServerListUrl), "http://metadata.ppsspp.org/adhoc-servers.json", CfgFlag::DEFAULT),  // URL for the server list. Can be set to a local path too.
 	ConfigSetting("EnableNetworkChat", SETTING(g_Config, bEnableNetworkChat), false, CfgFlag::PER_GAME),
+	ConfigSetting("ShowRollbackStats", SETTING(g_Config, bShowRollbackStats), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackStatsPosition", SETTING(g_Config, iRollbackStatsPosition), (int)RollbackStatsPosition::TOP_CENTER, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackProfile", SETTING(g_Config, iRollbackProfile), 0, CfgFlag::DEFAULT),
 	ConfigSetting("ChatButtonPosition", SETTING(g_Config, iChatButtonPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
 	ConfigSetting("ChatScreenPosition", SETTING(g_Config, iChatScreenPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
 	ConfigSetting("ChatTimestamps", SETTING(g_Config, bChatTimestamps), true, CfgFlag::PER_GAME),
@@ -1122,6 +1150,34 @@ static const ConfigSetting upgradeSettings[] = {
 	ConfigSetting("UpgradeMessage", SETTING(g_Config, sUpgradeMessage), "", CfgFlag::DEFAULT),
 	ConfigSetting("UpgradeVersion", SETTING(g_Config, sUpgradeVersion), "", CfgFlag::DEFAULT),
 	ConfigSetting("DismissedVersion", SETTING(g_Config, sDismissedVersion), "", CfgFlag::DEFAULT),
+	ConfigSetting("RollbackUpdateLatest", SETTING(g_Config, sRollbackUpdateLatest), "", CfgFlag::DEFAULT),
+	ConfigSetting("RollbackUpdateLastCheck", SETTING(g_Config, uRollbackUpdateLastCheck), (uint64_t)0, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackUpdateFeedUrl", SETTING(g_Config, sRollbackUpdateFeedUrl), "", CfgFlag::DEFAULT),
+};
+
+static const ConfigSetting captureSettings[] = {
+	ConfigSetting("InstantReplay", SETTING(g_Config, bCaptureInstantReplay), false, CfgFlag::DEFAULT),
+	ConfigSetting("ReplaySeconds", SETTING(g_Config, iCaptureReplaySeconds), 30, CfgFlag::DEFAULT),
+	ConfigSetting("ShowReplayButton", SETTING(g_Config, bCaptureShowReplayButton), true, CfgFlag::DEFAULT),
+	ConfigSetting("ReplayNotification", SETTING(g_Config, bCaptureReplayNotification), true, CfgFlag::DEFAULT),
+	ConfigSetting("ShowRecordButton", SETTING(g_Config, bCaptureShowRecordButton), true, CfgFlag::DEFAULT),
+	ConfigSetting("RecordAudio", SETTING(g_Config, bCaptureRecordAudio), true, CfgFlag::DEFAULT),
+	ConfigSetting("RecIndicator", SETTING(g_Config, bCaptureRecIndicator), true, CfgFlag::DEFAULT),
+	ConfigSetting("RecTimer", SETTING(g_Config, bCaptureRecTimer), true, CfgFlag::DEFAULT),
+	ConfigSetting("IncludeOverlays", SETTING(g_Config, bCaptureIncludeOverlays), true, CfgFlag::DEFAULT),
+	ConfigSetting("Resolution", SETTING(g_Config, iCaptureResolution), 720, CfgFlag::DEFAULT),
+	ConfigSetting("Fps", SETTING(g_Config, iCaptureFps), 30, CfgFlag::DEFAULT),
+	ConfigSetting("Bitrate", SETTING(g_Config, iCaptureBitrate), 1, CfgFlag::DEFAULT),
+	ConfigSetting("CustomBitrateKbps", SETTING(g_Config, iCaptureCustomBitrateKbps), 8000, CfgFlag::DEFAULT),
+	ConfigSetting("Encoder", SETTING(g_Config, sCaptureEncoder), "", CfgFlag::DEFAULT),
+	ConfigSetting("PerformanceProtection", SETTING(g_Config, bCapturePerformanceProtection), true, CfgFlag::DEFAULT),
+	ConfigSetting("AdaptiveQuality", SETTING(g_Config, bCaptureAdaptiveQuality), true, CfgFlag::DEFAULT),
+	ConfigSetting("DropCaptureFramesFirst", SETTING(g_Config, bCaptureDropCaptureFramesFirst), true, CfgFlag::DEFAULT),
+	ConfigSetting("Directory", SETTING(g_Config, sCaptureDirectory), "", CfgFlag::DEFAULT),
+	ConfigSetting("ReplayButtonOpacity", SETTING(g_Config, fCaptureReplayButtonOpacity), 0.65f, CfgFlag::DEFAULT),
+	ConfigSetting("RecordButtonOpacity", SETTING(g_Config, fCaptureRecordButtonOpacity), 0.65f, CfgFlag::DEFAULT),
+	ConfigSetting("DesktopButtons", SETTING(g_Config, bCaptureDesktopButtons), true, CfgFlag::DEFAULT),
+	ConfigSetting("KeysDefaulted", SETTING(g_Config, bCaptureKeysDefaulted), false, CfgFlag::DEFAULT),
 };
 
 static const ConfigSetting themeSettings[] = {
@@ -1163,6 +1219,7 @@ static const ConfigSectionMeta g_sectionMeta[] = {
 	{ &g_Config, vrSettings, ARRAY_SIZE(vrSettings), "VR" },
 	{ &g_Config, achievementSettings, ARRAY_SIZE(achievementSettings), "Achievements" },
 	{ &g_Config, upgradeSettings, ARRAY_SIZE(upgradeSettings), "Upgrade" },
+	{ &g_Config, captureSettings, ARRAY_SIZE(captureSettings), "Capture" },
 	{ &g_Config.displayLayoutLandscape, displayLayoutSettings, ARRAY_SIZE(displayLayoutSettings), "DisplayLayout.Landscape", "Graphics" },  // We read the old settings from [Graphics], since most people played in landscape before.
 	{ &g_Config.displayLayoutPortrait, displayLayoutSettings, ARRAY_SIZE(displayLayoutSettings), "DisplayLayout.Portrait"},  // These we don't want to read from the old settings, since for most people, those settings will be bad.
 	{ &g_Config.touchControlsLandscape, touchControlSettings, ARRAY_SIZE(touchControlSettings), "TouchControls.Landscape", "Control" },  // We read the old settings from [Control], since most people played in landscape before.
@@ -1560,6 +1617,18 @@ bool Config::Save(const char *saveReason) {
 
 // A lot more cleanup tasks should be moved into here, and some of these are severely outdated.
 void Config::PostLoadCleanup() {
+	// The network statistics overlay used to be an on/off checkbox. A saved
+	// "off" becomes the Off position once; the old key is then retired.
+	if (!bShowRollbackStats) {
+		iRollbackStatsPosition = (int)RollbackStatsPosition::OFF;
+		bShowRollbackStats = true;
+	}
+	if (iRollbackStatsPosition < (int)RollbackStatsPosition::OFF || iRollbackStatsPosition > (int)RollbackStatsPosition::BOTTOM_RIGHT)
+		iRollbackStatsPosition = (int)RollbackStatsPosition::TOP_CENTER;
+	// Rollback profile: Standard for a missing or invalid value.
+	if (iRollbackProfile < 0 || iRollbackProfile > 2)
+		iRollbackProfile = 0;
+
 	// Override ppsspp.ini JIT value to prevent crashing
 	jitForcedOff = DefaultCpuCore() != (int)CPUCore::JIT && (g_Config.iCpuCore == (int)CPUCore::JIT || g_Config.iCpuCore == (int)CPUCore::JIT_IR);
 	if (jitForcedOff) {
@@ -1661,6 +1730,14 @@ constexpr int UPDATE_CHECK_FREQ = 5;
 #endif
 
 void Config::CheckForUpdate() {
+	// RollbackPSPTekken: updates come from this fork's GitHub Releases, checked
+	// silently (red dot in System settings only). The ppsspp.org check and its
+	// main menu banner are not used, so clear any banner left from older builds.
+	sUpgradeMessage.clear();
+	RollbackUpdater::StartAutomaticCheck();
+	if (true) {
+		return;
+	}
 	if (!bCheckForNewVersion || !SupportsUpgradeCheck()) {
 		return;
 	}
@@ -1798,6 +1875,21 @@ bool Config::HasGameConfig(std::string_view gameId) {
 	bool exists = false;
 	Path fullIniFilePath = GetGameConfigFilePath(searchPath_, gameId, &exists);
 	return exists;
+}
+
+bool Config::Tekken6RollbackEnabledAtBoot(std::string_view gameId) const {
+	// Plugins choose the memory layout before LoadGameConfig applies overrides.
+	bool exists = false;
+	const Path path = GetGameConfigFilePath(searchPath_, gameId, &exists);
+	IniFile ini;
+	if (exists && ini.Load(path)) {
+		const Section *network = ini.GetSection("Network");
+		bool enabled;
+		if (network && network->Get("EnableTekken6Rollback", &enabled)) {
+			return enabled;
+		}
+	}
+	return bEnableTekken6Rollback;
 }
 
 bool Config::CreateGameConfig(std::string_view gameId) {

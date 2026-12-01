@@ -104,6 +104,10 @@ enum class SystemRequestType {
 	IAP_MAKE_PURCHASE,
 
 	OPEN_DISPLAY_SETTINGS,
+
+	INSTALL_UPDATE_PACKAGE,  // Android: RollbackPSPTekken update APK.
+
+	PUBLISH_CAPTURE_VIDEO,  // Android: move a finished capture MP4 into the shared Movies collection.
 };
 
 // Run a closure on the main thread. Used to safely implement UI that runs on another thread.
@@ -339,6 +343,10 @@ void System_AudioClear();
 // If you push a little too fast, we'll pitch up to a limit, for example.
 // Volume is a unit-range multiplier.
 void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume);
+// Same, for audio that does not continue what was pushed before (after a
+// rollback correction): the backend crossfades from the queued sound into it
+// instead of jumping, where it can. Falls back to a plain push.
+void System_AudioPushSplicedSamples(const int32_t *audio, int numSamples, float volume);
 
 inline void System_AudioResetStatCounters() {
 	return System_AudioGetDebugStats(nullptr, 0);

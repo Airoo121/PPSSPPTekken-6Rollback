@@ -130,3 +130,28 @@ simpler, and actually race-free rather than just lower-risk. `CtrlRegisterList` 
 always now, grayed out by color alone (not cached) while the core is running, since a
 constantly-moving value isn't meaningful to read closely anyway.
 
+
+## Internal execution boundaries
+
+`Core_SetExecutionBoundary` / `Core_ClearExecutionBoundary` are CPU-owner-only.
+A compiled/interpreted execution check queues the cut and returns from the CPU
+backend. Its callback runs at the top of `Core_RunLoopUntil`, after queued
+CPU-owner work and before guest instructions resume. It is not a debugger stop.
+`Core_IsExecutionBoundary` is true only inside that owner's callback; it does
+not grant another thread access. Do not run the CPU recursively or acquire
+`g_frameMutex` there. User pauses cancel a pending callback without resuming
+execution. Shutdown and memory reinitialization invalidate its owner token.
+
+## Android CPU-owner replacement
+
+Android can join and replace the thread driving NativeFrame after recreating a
+surface or graphics context. Core_ProcessCPUQueue is a serialized owner entry
+point, not a process-lifetime thread ID. It now publishes a host-only epoch;
+thread-local epochs authorize the current owner's direct task path and internal
+execution cuts. A later owner revokes the former owner's fast path. Callers must
+still respect the existing NativeFrame/frame-mutex serialization. This does not
+allow arbitrary threads to claim ownership or change the queue lock ordering.
+
+CoreCPUOwnerHandover reproduces the old call_once failure by entering from a
+replacement thread, checks boundary registration/clear there, rejects the retired
+owner, then rebinds the original thread. The epoch is not emulated or serialized.

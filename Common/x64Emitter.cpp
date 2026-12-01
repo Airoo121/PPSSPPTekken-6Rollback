@@ -2523,8 +2523,13 @@ void XEmitter::FNSTSW_AX() { Write8(0xDF); Write8(0xE0); }
 void XEmitter::RDTSC() { Write8(0x0F); Write8(0x31); }
 
 void XCodeBlock::PoisonMemory(int offset) {
+	PoisonMemoryRange(offset, region_size - offset);
+}
+
+bool XCodeBlock::PoisonMemoryRange(int offset, size_t bytes) {
 	// x86/64: 0xCC = breakpoint
-	memset(region + offset, 0xCC, region_size - offset);
+	memset(GetWritablePtrFromCodePtr(region + offset), 0xCC, bytes);
+	return true;
 }
 
 }

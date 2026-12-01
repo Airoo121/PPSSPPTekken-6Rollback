@@ -202,6 +202,11 @@ void DrawEngineVulkan::Flush() {
 	if (!numDrawVerts_) {
 		return;
 	}
+	if (DiscardRollbackReplayFlush()) {
+		framebufferManager_->SetColorUpdated(gstate_c.skipDrawReason);
+		gpuCommon_->NotifyFlush();
+		return;
+	}
 
 	VulkanRenderManager *renderManager = (VulkanRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
 

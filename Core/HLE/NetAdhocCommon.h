@@ -23,6 +23,26 @@
 #include <atomic>
 #include <mutex>
 
+// Host-only identity for peer queries and nonblocking PDP calls. Corrected
+// gameplay can change instruction cost before the call; retain its ordered
+// output within the logical head's existing 1 ms budget without adjusting guest
+// clocks or syscall delays.
+struct AdhocGuestCallReplayPoint {
+	u32 thread = 0;
+	u32 pc = 0;
+	u32 caller = 0;
+	int clockHz = 0;
+	u64 ticks = 0;
+	bool Matches(const AdhocGuestCallReplayPoint &other) const {
+		if (!thread || !pc || !caller || clockHz < 1000 || thread != other.thread ||
+			pc != other.pc || caller != other.caller || clockHz != other.clockHz) {
+			return false;
+		}
+		const u64 difference = ticks > other.ticks ? ticks - other.ticks : other.ticks - ticks;
+		return difference <= (u64)clockHz / 1000;
+	}
+};
+
 extern u32 dummyThreadHackAddr;
 extern u32_le dummyThreadCode[3];
 

@@ -1999,6 +1999,10 @@ inline int16_t Clamp16(int32_t sample) {
    return sample;
 }
 
+void System_AudioPushSplicedSamples(const int32_t *audio, int numSamples, float volume) {
+   System_AudioPushSamples(audio, numSamples, volume);
+}
+
 void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume) {
    // We ignore volume here, because it's handled by libretro presumably.
 

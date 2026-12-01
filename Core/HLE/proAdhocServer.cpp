@@ -2082,3 +2082,416 @@ int server_loop(int server)
 	// Return Success
 	return 0;
 }
+
+
+// ---------------------------------------------------------------------------
+// v1.0.6.1 (2026-11-21): built-in packet relay (aemu postoffice protocol, TCP
+// 27313), started with the built-in ad hoc server. Tekken 6 rollback only runs
+// through a relay; without this a LAN/VPN host needed the separate Node.js
+// relay, and "localhost" could not be reached with the packet relay on.
+// Follows ext/aemu_postoffice/server_cpp + server_njs: sessions are named by
+// MAC and port, PDP datagrams are forwarded with the sender's MAC/port in the
+// header, PTP listen/connect/accept are paired the same way. One thread,
+// select() based, so a forwarded datagram goes out as soon as it arrives.
+// ---------------------------------------------------------------------------
+#include "ext/aemu_postoffice/aemu_postoffice_packets.h"
+#include <list>
+#include <map>
+#include <memory>
+
+static std::atomic<bool> adhocRelayRunning(false);
+static std::thread adhocRelayThread;
+static std::atomic<u32> adhocRelayState{0};
+static std::atomic<u32> adhocRelayPeakSessions{0};
+static std::atomic<u64> adhocRelayForwarded{0};
+static std::atomic<u64> adhocRelayDropped{0};
+
+namespace {
+
+constexpr uint16_t RELAY_PORT = 27313;
+constexpr size_t RELAY_QUEUE_LIMIT = 512000;
+constexpr double RELAY_INIT_TIMEOUT_S = 20.0;
+constexpr double RELAY_PTP_WAIT_S = 5.0;
+constexpr double RELAY_PEER_CLOSE_DELAY_S = 0.15;
+// select() on Windows takes at most 64 sockets (listen socket included).
+constexpr size_t RELAY_MAX_CONNECTIONS = 60;
+
+enum class RelayMode { Init, Pdp, PtpListen, PtpConnect, PtpAccept };
+
+struct RelayConn {
+	int fd = -1;
+	std::string ip;
+	RelayMode mode = RelayMode::Init;
+	std::string in, out;
+	double created = 0.0;
+	double closeAt = 0.0;
+	bool dead = false;
+	bool eof = false;
+	bool connecting = false;
+	bool header = true;
+	uint32_t size = 0;
+	std::string target;
+	char src[6]{}, dst[6]{};
+	uint16_t sport = 0, dport = 0;
+	std::string name;
+	RelayConn *peer = nullptr;
+};
+
+std::string RelayMacPort(const char *mac, uint16_t port) {
+	char buf[40];
+	snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x %u", (uint8_t)mac[0], (uint8_t)mac[1], (uint8_t)mac[2],
+		(uint8_t)mac[3], (uint8_t)mac[4], (uint8_t)mac[5], (unsigned)port);
+	return buf;
+}
+std::string RelayPdpName(const char *mac, uint16_t port) { return "PDP " + RelayMacPort(mac, port); }
+std::string RelayListenName(const char *mac, uint16_t port) { return "PTP_LISTEN " + RelayMacPort(mac, port); }
+std::string RelayConnectName(const char *src, uint16_t sport, const char *dst, uint16_t dport) {
+	return "PTP_CONNECT " + RelayMacPort(src, sport) + " " + RelayMacPort(dst, dport);
+}
+std::string RelayAcceptName(const char *src, uint16_t sport, const char *dst, uint16_t dport) {
+	return "PTP_ACCEPT " + RelayMacPort(src, sport) + " " + RelayMacPort(dst, dport);
+}
+
+bool RelayWouldBlock(int error) { return error == EAGAIN || error == EWOULDBLOCK; }
+
+class BuiltInRelay {
+public:
+	bool Listen() {
+		listenFd_ = (int)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (listenFd_ < 0) return false;
+		int one = 1;
+#ifdef _WIN32
+		// Exclusive: a second copy on this PC (or the LAN-VPN Node relay)
+		// keeps its own relay instead of both silently sharing the port.
+		setsockopt(listenFd_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one));
+#else
+		setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+#endif
+		sockaddr_in local{};
+		local.sin_family = AF_INET;
+		local.sin_addr.s_addr = INADDR_ANY;
+		local.sin_port = htons(RELAY_PORT);
+		if (bind(listenFd_, (sockaddr *)&local, sizeof(local)) == SOCKET_ERROR || listen(listenFd_, SERVER_LISTEN_BACKLOG) == SOCKET_ERROR) {
+			closesocket(listenFd_);
+			listenFd_ = -1;
+			return false;
+		}
+		change_blocking_mode(listenFd_, 1);
+		return true;
+	}
+
+	void Run() {
+		while (adhocRelayRunning) {
+			fd_set rd, wr;
+			FD_ZERO(&rd);
+			FD_ZERO(&wr);
+			FD_SET(listenFd_, &rd);
+			int maxFd = listenFd_;
+			for (auto &c : conns_) {
+				if (c->dead || c->fd < 0) continue;
+				FD_SET(c->fd, &rd);
+				if (!c->out.empty()) FD_SET(c->fd, &wr);
+				maxFd = std::max(maxFd, c->fd);
+			}
+			timeval tv{0, 10000};
+			if (select(maxFd + 1, &rd, &wr, nullptr, &tv) < 0) {
+				sleep_ms(5, "relay-select");
+				continue;
+			}
+			if (FD_ISSET(listenFd_, &rd)) Accept();
+			for (auto &c : conns_) {
+				if (!c->dead && c->fd >= 0 && FD_ISSET(c->fd, &rd)) Receive(c.get());
+			}
+			// Every pass: a PTP accept can release data a connect already buffered.
+			for (auto &c : conns_) {
+				Process(c.get());
+				if (c->eof) Close(c.get());
+			}
+			const double now = time_now_d();
+			for (auto &c : conns_) {
+				if (c->dead) continue;
+				Flush(c.get());
+				if (c->dead) continue;
+				if (c->mode == RelayMode::Init && now - c->created > RELAY_INIT_TIMEOUT_S) Close(c.get());
+				else if (c->mode == RelayMode::PtpConnect && c->connecting && now - c->created > RELAY_PTP_WAIT_S) Close(c.get());
+				else if (c->closeAt > 0.0 && (c->out.empty() || now >= c->closeAt)) Close(c.get());
+			}
+			conns_.remove_if([](const std::unique_ptr<RelayConn> &c) { return c->dead; });
+		}
+		for (auto &c : conns_) Close(c.get());
+		conns_.clear();
+		if (listenFd_ >= 0) closesocket(listenFd_);
+		listenFd_ = -1;
+	}
+
+private:
+	int listenFd_ = -1;
+	std::list<std::unique_ptr<RelayConn>> conns_;
+	std::map<std::string, RelayConn *> byName_;
+
+	void Accept() {
+		while (true) {
+			sockaddr_in addr{};
+			socklen_t len = sizeof(addr);
+			int fd = (int)accept(listenFd_, (sockaddr *)&addr, &len);
+			if (fd < 0) return;
+#ifndef _WIN32
+			if (fd >= FD_SETSIZE) { closesocket(fd); continue; }
+#endif
+			if (conns_.size() >= RELAY_MAX_CONNECTIONS) {
+				WARN_LOG(Log::sceNet, "Relay: connection limit reached, rejecting %s", ip2str(addr.sin_addr).c_str());
+				closesocket(fd);
+				continue;
+			}
+			setSockNoSIGPIPE(fd, 1);
+			enable_keepalive(fd);
+			change_nodelay_mode(fd, 1);
+			change_blocking_mode(fd, 1);
+			auto c = std::make_unique<RelayConn>();
+			c->fd = fd;
+			c->ip = ip2str(addr.sin_addr);
+			c->created = time_now_d();
+			conns_.push_back(std::move(c));
+		}
+	}
+
+	void Receive(RelayConn *c) {
+		char buf[4096];
+		while (!c->dead) {
+			int n = recv(c->fd, buf, sizeof(buf), MSG_NOSIGNAL);
+			if (n > 0) {
+				if (c->mode != RelayMode::PtpListen) c->in.append(buf, n);
+				continue;
+			}
+			if (n < 0 && RelayWouldBlock(socket_errno)) return;
+			c->eof = true;
+			return;
+		}
+	}
+
+	void Flush(RelayConn *c) {
+		while (!c->out.empty()) {
+			int n = send(c->fd, c->out.data(), (int)std::min<size_t>(c->out.size(), 1 << 20), MSG_NOSIGNAL);
+			if (n > 0) {
+				c->out.erase(0, n);
+				continue;
+			}
+			if (n < 0 && RelayWouldBlock(socket_errno)) return;
+			Close(c);
+			return;
+		}
+	}
+
+	void Register(RelayConn *c, const std::string &name) {
+		auto it = byName_.find(name);
+		if (it != byName_.end() && it->second != c) {
+			INFO_LOG(Log::sceNet, "Relay: %s from %s replaces the one from %s", name.c_str(), c->ip.c_str(), it->second->ip.c_str());
+			Close(it->second);
+		}
+		c->name = name;
+		byName_[name] = c;
+		const u32 count = (u32)byName_.size();
+		if (count > adhocRelayPeakSessions.load()) adhocRelayPeakSessions = count;
+	}
+
+	void Queue(RelayConn *to, const std::string &data) {
+		if (to->dead) return;
+		to->out.append(data);
+		++adhocRelayForwarded;
+		if (to->out.size() >= RELAY_QUEUE_LIMIT) {
+			WARN_LOG(Log::sceNet, "Relay: %s from %s stopped reading, closing it", to->name.c_str(), to->ip.c_str());
+			Close(to);
+		}
+	}
+
+	template <typename T>
+	static std::string Bytes(const T &value) { return std::string((const char *)&value, sizeof(value)); }
+
+	RelayConn *Find(const std::string &name) {
+		auto it = byName_.find(name);
+		return it == byName_.end() || it->second->dead ? nullptr : it->second;
+	}
+
+	void Close(RelayConn *c) {
+		if (c->dead) return;
+		c->dead = true;
+		if (c->fd >= 0) closesocket(c->fd);
+		c->fd = -1;
+		auto it = byName_.find(c->name);
+		if (!c->name.empty() && it != byName_.end() && it->second == c) byName_.erase(it);
+		if (RelayConn *p = c->peer) {
+			c->peer = nullptr;
+			if (p->peer == c) p->peer = nullptr;
+			// Let the peer drain what it was already sent, like the reference relay.
+			if (!p->dead && p->closeAt == 0.0) p->closeAt = time_now_d() + RELAY_PEER_CLOSE_DELAY_S;
+		}
+	}
+
+	void Process(RelayConn *c) {
+		while (!c->dead) {
+			switch (c->mode) {
+			case RelayMode::Init: {
+				if (c->in.size() < sizeof(aemu_postoffice_init)) return;
+				aemu_postoffice_init init;
+				memcpy(&init, c->in.data(), sizeof(init));
+				memcpy(c->src, init.src_addr, 6);
+				memcpy(c->dst, init.dst_addr, 6);
+				c->sport = init.sport;
+				c->dport = init.dport;
+				switch (init.init_type) {
+				case AEMU_POSTOFFICE_INIT_PDP:
+					c->in.erase(0, sizeof(init));
+					c->mode = RelayMode::Pdp;
+					Register(c, RelayPdpName(c->src, c->sport));
+					continue;
+				case AEMU_POSTOFFICE_INIT_PTP_LISTEN:
+					c->in.clear();
+					c->mode = RelayMode::PtpListen;
+					Register(c, RelayListenName(c->src, c->sport));
+					return;
+				case AEMU_POSTOFFICE_INIT_PTP_CONNECT: {
+					RelayConn *listener = Find(RelayListenName(c->dst, c->dport));
+					if (!listener) {
+						// Allow the listen side a moment to show up.
+						if (time_now_d() - c->created > RELAY_PTP_WAIT_S) Close(c);
+						return;
+					}
+					c->in.erase(0, sizeof(init));
+					c->mode = RelayMode::PtpConnect;
+					c->connecting = true;
+					c->created = time_now_d();
+					Register(c, RelayConnectName(c->src, c->sport, c->dst, c->dport));
+					aemu_postoffice_ptp_connect note{};
+					memcpy(note.addr, c->src, 6);
+					note.port = c->sport;
+					Queue(listener, Bytes(note));
+					return;
+				}
+				case AEMU_POSTOFFICE_INIT_PTP_ACCEPT: {
+					RelayConn *connector = Find(RelayConnectName(c->dst, c->dport, c->src, c->sport));
+					if (!connector || !connector->connecting) {
+						Close(c);
+						return;
+					}
+					c->in.erase(0, sizeof(init));
+					c->mode = RelayMode::PtpAccept;
+					Register(c, RelayAcceptName(c->src, c->sport, c->dst, c->dport));
+					aemu_postoffice_ptp_connect note{};
+					memcpy(note.addr, c->src, 6);
+					note.port = c->sport;
+					Queue(connector, Bytes(note));
+					memcpy(note.addr, connector->src, 6);
+					note.port = connector->sport;
+					Queue(c, Bytes(note));
+					connector->connecting = false;
+					connector->peer = c;
+					c->peer = connector;
+					continue;
+				}
+				default:
+					Close(c);
+					return;
+				}
+			}
+			case RelayMode::PtpListen:
+				c->in.clear();
+				return;
+			case RelayMode::Pdp: {
+				if (c->header) {
+					if (c->in.size() < sizeof(aemu_postoffice_pdp)) return;
+					aemu_postoffice_pdp h;
+					memcpy(&h, c->in.data(), sizeof(h));
+					if (h.size > AEMU_POSTOFFICE_PDP_BLOCK_MAX * 2) {
+						Close(c);
+						return;
+					}
+					c->target = RelayPdpName(h.addr, h.port);
+					c->size = h.size;
+					c->in.erase(0, sizeof(h));
+					c->header = false;
+					continue;
+				}
+				if (c->in.size() < c->size) return;
+				RelayConn *to = Find(c->target);
+				if (to && to->mode == RelayMode::Pdp) {
+					aemu_postoffice_pdp h{};
+					memcpy(h.addr, c->src, 6);
+					h.port = c->sport;
+					h.size = c->size;
+					std::string packet = Bytes(h);
+					packet.append(c->in, 0, c->size);
+					Queue(to, packet);
+				} else {
+					++adhocRelayDropped;
+				}
+				c->in.erase(0, c->size);
+				c->header = true;
+				continue;
+			}
+			case RelayMode::PtpConnect:
+			case RelayMode::PtpAccept: {
+				if (c->connecting) return;
+				if (c->header) {
+					if (c->in.size() < sizeof(aemu_postoffice_ptp_data)) return;
+					aemu_postoffice_ptp_data h;
+					memcpy(&h, c->in.data(), sizeof(h));
+					if (h.size > AEMU_POSTOFFICE_PTP_BLOCK_MAX * 2) {
+						Close(c);
+						return;
+					}
+					c->size = h.size;
+					c->in.erase(0, sizeof(h));
+					c->header = false;
+					continue;
+				}
+				if (c->in.size() < c->size) return;
+				if (c->peer) {
+					aemu_postoffice_ptp_data h{};
+					h.size = c->size;
+					std::string packet = Bytes(h);
+					packet.append(c->in, 0, c->size);
+					Queue(c->peer, packet);
+				}
+				c->in.erase(0, c->size);
+				c->header = true;
+				continue;
+			}
+			}
+		}
+	}
+};
+
+void BuiltInRelayThread() {
+	SetCurrentThreadName("AdhocRelay");
+	BuiltInRelay relay;
+	if (!relay.Listen()) {
+		// Another copy on this PC, or the LAN-VPN Node relay, already has the port.
+		INFO_LOG(Log::sceNet, "Relay: port %u is already in use, using the relay that has it", RELAY_PORT);
+		adhocRelayState = 2;
+		return;
+	}
+	adhocRelayState = 1;
+	INFO_LOG(Log::sceNet, "Relay: built-in packet relay listening on TCP port %u", RELAY_PORT);
+	UPnP_Add(IP_PROTOCOL_TCP, RELAY_PORT);
+	relay.Run();
+	UPnP_Remove(IP_PROTOCOL_TCP, RELAY_PORT);
+	adhocRelayState = 0;
+	INFO_LOG(Log::sceNet, "Relay: built-in packet relay stopped");
+}
+
+}  // namespace
+
+void StartBuiltInAdhocRelay() {
+	StopBuiltInAdhocRelay();
+	adhocRelayRunning = true;
+	adhocRelayThread = std::thread(BuiltInRelayThread);
+}
+
+void StopBuiltInAdhocRelay() {
+	adhocRelayRunning = false;
+	if (adhocRelayThread.joinable()) adhocRelayThread.join();
+}
+
+BuiltInAdhocRelayStats GetBuiltInAdhocRelayStats() {
+	return {adhocRelayState.load(), adhocRelayPeakSessions.load(), adhocRelayForwarded.load(), adhocRelayDropped.load()};
+}

@@ -1807,7 +1807,7 @@ static bool WriteReplaceInstruction(u32 address, int index) {
 		WARN_LOG(Log::HLE, "Replacing jitted func address %08x", address);
 	}
 	replacedInstructions[address] = prevInstr;
-	Memory::WriteUnchecked_U32(MIPS_EMUHACK_CALL_REPLACEMENT | index, address);
+	Memory::WriteMarkerUnchecked_U32(MIPS_EMUHACK_CALL_REPLACEMENT | index, address);
 	return true;
 }
 
@@ -1846,7 +1846,7 @@ void WriteReplaceInstructions(u32 address, u64 hash, int size) {
 void RestoreReplacedInstruction(u32 address) {
 	const u32 curInstr = Memory::ReadUnchecked_U32(address);
 	if (MIPS_IS_REPLACEMENT(curInstr)) {
-		Memory::WriteUnchecked_U32(replacedInstructions[address], address);
+		Memory::WriteMarkerUnchecked_U32(replacedInstructions[address], address);
 		NOTICE_LOG(Log::HLE, "Restored replaced func at %08x", address);
 	} else {
 		NOTICE_LOG(Log::HLE, "Replaced func changed at %08x", address);
@@ -1868,7 +1868,7 @@ void RestoreReplacedInstructions(u32 startAddr, u32 endAddr) {
 		const u32 addr = it->first;
 		const u32 curInstr = Memory::ReadUnchecked_U32(addr);
 		if (MIPS_IS_REPLACEMENT(curInstr)) {
-			Memory::WriteUnchecked_U32(it->second, addr);
+			Memory::WriteMarkerUnchecked_U32(it->second, addr);
 			++restored;
 		}
 	}
@@ -1886,7 +1886,7 @@ std::map<u32, u32> SaveAndClearReplacements() {
 		const u32 curInstr = Memory::Read_Opcode_JIT(addr).encoding;
 		if (MIPS_IS_REPLACEMENT(curInstr)) {
 			saved[addr] = curInstr;
-			Memory::WriteUnchecked_U32(instr, addr);
+			Memory::WriteMarkerUnchecked_U32(instr, addr);
 		}
 	}
 
@@ -1898,7 +1898,7 @@ void RestoreSavedReplacements(const std::map<u32, u32> &saved) {
 	for (const auto &[addr, instr] : saved) {
 		// Just put the replacements back.
 		if (Memory::IsValid4AlignedAddress(addr)) {
-			Memory::WriteUnchecked_U32(instr, addr);
+			Memory::WriteMarkerUnchecked_U32(instr, addr);
 		} else {
 			ERROR_LOG(Log::HLE, "RestoreSavedReplacements: Invalid address %08x", addr);
 		}

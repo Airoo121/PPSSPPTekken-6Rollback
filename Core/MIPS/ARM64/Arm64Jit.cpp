@@ -70,7 +70,7 @@ static u32 JitBreakpoint(uint32_t addr) {
 		return 0;
 
 	BreakAction result = g_breakpoints.ExecBreakPoint(addr);
-	if ((result & BREAK_ACTION_PAUSE) == 0)
+	if ((result & (BREAK_ACTION_PAUSE | BREAK_ACTION_YIELD)) == 0)
 		return 0;
 
 	return 1;
@@ -124,6 +124,33 @@ Arm64Jit::Arm64Jit(MIPSState *mipsState) : blocks(mipsState, this), gpr(mipsStat
 Arm64Jit::~Arm64Jit() {
 }
 
+bool Arm64Jit::ResetForStateLoad(bool retainBlocks) {
+	// Individual unlinking requires the checked entries generated with linking.
+	retainBlocks = retainBlocks && jo.enableBlocklink;
+	stateLoadRetained_ = retainBlocks;
+	if (retainBlocks) {
+		retainedPrefix_ = js.startDefaultPrefix; retainedRounding_ = js.hasSetRounding;
+		stateLoadPending_ = false;
+		return true;
+	}
+	// Cold loads keep allocations while discarding compiled guest blocks.
+	// DoState and UpdateFCR31 restore the serialized compiler assumptions next.
+	js = JitState{};
+	blocks.Clear();
+	const size_t end = ClearUsedCodeSpace(jitStartOffset);
+	FlushIcacheSection(region + jitStartOffset, region + end);
+	stateLoadPending_ = true;
+	return true;
+}
+
+void Arm64Jit::FinishStateLoad() {
+	if (stateLoadRetained_) {
+		const int retained = blocks.RestoreRollbackSources((js.startDefaultPrefix ? 1U : 0U) | (js.hasSetRounding ? 2U : 0U));
+		INFO_LOG(Log::JIT, "Rollback JIT instruction proof retained %d/%d blocks", retained, blocks.GetNumBlocks());
+		stateLoadRetained_ = false;
+	}
+}
+
 void Arm64Jit::DoState(PointerWrap &p) {
 	auto s = p.Section("Jit", 1, 2);
 	if (!s)
@@ -150,7 +177,20 @@ void Arm64Jit::DoState(PointerWrap &p) {
 }
 
 void Arm64Jit::UpdateFCR31() {
+	if (stateLoadRetained_) {
+		if (js.startDefaultPrefix != retainedPrefix_ || bool(js.hasSetRounding) != retainedRounding_ ||
+			(js.startDefaultPrefix && !mips_->HasDefaultPrefix())) {
+			const auto prefix = js.startDefaultPrefix; const auto rounding = js.hasSetRounding;
+			ResetForStateLoad(false); js.startDefaultPrefix = prefix; js.hasSetRounding = rounding;
+		} else js.lastSetRounding = js.hasSetRounding;
+	}
 	js.currentRoundingFunc = convertS0ToSCRATCH1[mips_->fcr31 & 3];
+	if (stateLoadPending_) {
+		// All guest blocks were discarded. The retained fixed dispatcher supports
+		// the restored rounding policy without another complete cache clear.
+		js.lastSetRounding = js.hasSetRounding;
+		stateLoadPending_ = false;
+	}
 }
 
 void Arm64Jit::FlushAll() {
@@ -261,7 +301,13 @@ void Arm64Jit::Compile(u32 em_address) {
 	int block_num = blocks.AllocateBlock(em_address);
 	JitBlock *b = blocks.GetBlock(block_num);
 	b->DoIntegrityCheck(em_address, block_num, "BeforeDoJit");
-	DoJit(em_address, b);
+	const u32 rollbackPolicy = (js.startDefaultPrefix ? 1U : 0U) | (js.hasSetRounding ? 2U : 0U);
+	std::vector<Memory::InstructionRead> rollbackSource;
+	{
+		Memory::InstructionReadScope evidence(g_Config.bEnableTekken6Rollback ? &rollbackSource : nullptr);
+		DoJit(em_address, b);
+	}
+	blocks.SetRollbackSource(block_num, std::move(rollbackSource), rollbackPolicy);
 	b->DoIntegrityCheck(em_address, block_num, "BeforeFinalize");
 	blocks.FinalizeBlock(block_num, jo.enableBlocklink);
 	b->DoIntegrityCheck(em_address, block_num, "AfterFinalize");

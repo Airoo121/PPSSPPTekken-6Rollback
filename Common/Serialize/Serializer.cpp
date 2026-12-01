@@ -42,8 +42,18 @@ void PointerWrap::RewindForWrite(u8 *writePtr) {
 	ptrStart_ = writePtr;
 }
 
+void PointerWrap::SetWriteBuffer(std::vector<u8> *buffer, size_t limit) {
+	if (mode != MODE_WRITE || !buffer || buffer->data() != ptrStart_ || limit > buffer->capacity()) {
+		SetError(ERROR_FAILURE);
+		return;
+	}
+	writeBuffer_ = buffer;
+	writeLimit_ = limit;
+}
+
 bool PointerWrap::CheckAfterWrite() {
 	_assert_(error != ERROR_NONE || mode == MODE_WRITE);
+	if (Failed()) return false;
 	size_t offset = Offset();
 	if (measuredSize_ != 0 && offset != measuredSize_) {
 		WARN_LOG(Log::SaveState, "CheckAfterWrite: Size mismatch! %d but expected %d", (int)offset, (int)measuredSize_);
@@ -85,7 +95,7 @@ PointerWrapSection PointerWrap::Section(const char *title, int minVer, int ver) 
 				SetError(ERROR_FAILURE);
 				return PointerWrapSection(*this, -1, title);
 			}
-		} else {
+		} else if (!writeBuffer_) {
 			WARN_LOG(Log::SaveState, "Writing savestate without checkpoints. This is OK but should be fixed.");
 		}
 		curCheckpoint_++;
@@ -136,6 +146,7 @@ bool PointerWrap::ExpectVoid(void *data, int size) {
 		SetError(ERROR_FAILURE);
 		return false;
 	}
+	if (!CheckWrite((size_t)size)) return false;
 	switch (mode) {
 	case MODE_READ:
 		if (!CheckRead(size))
@@ -161,6 +172,7 @@ void PointerWrap::DoVoid(void *data, int size) {
 		SetError(ERROR_FAILURE);
 		return;
 	}
+	if (!CheckWrite((size_t)size)) return;
 	switch (mode) {
 	case MODE_READ:
 		if (!CheckRead(size))
@@ -200,6 +212,7 @@ void Do(PointerWrap &p, std::string &x) {
 			return;
 	}
 
+	if (!p.CheckWrite((size_t)stringLen)) return;
 	switch (p.mode) {
 	case PointerWrap::MODE_READ:
 		// Use a length-bounded assign, not the raw-pointer constructor - the latter
@@ -240,6 +253,7 @@ void Do(PointerWrap &p, std::wstring &x) {
 		return r;
 	};
 
+	if (!p.CheckWrite((size_t)stringLen)) return;
 	switch (p.mode) {
 	case PointerWrap::MODE_READ: x = read(); break;
 	case PointerWrap::MODE_WRITE: memcpy(*p.ptr, x.c_str(), stringLen); break;
@@ -275,6 +289,7 @@ void Do(PointerWrap &p, std::u16string &x) {
 		return r;
 	};
 
+	if (!p.CheckWrite((size_t)stringLen)) return;
 	switch (p.mode) {
 	case PointerWrap::MODE_READ: x = read(); break;
 	case PointerWrap::MODE_WRITE: memcpy(*p.ptr, x.c_str(), stringLen); break;

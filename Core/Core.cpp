@@ -17,6 +17,7 @@
 
 #include "ppsspp_config.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -48,6 +49,7 @@
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/MIPS/MIPSTracer.h"
 #include "Core/CoreTiming.h"
+#include "Core/Tekken6RollbackSession.h"
 
 #include "GPU/Debugger/Stepping.h"
 #include "GPU/GPU.h"
@@ -103,11 +105,110 @@ struct CPUThreadTask {
 static std::mutex g_cpuQueueMutex;
 static std::condition_variable g_cpuQueueCond;
 static std::vector<std::shared_ptr<CPUThreadTask>> g_cpuQueue;
-static std::once_flag g_cpuThreadIdOnce;
-static std::thread::id g_cpuThreadId;
-// Published via release/acquire around g_cpuThreadIdOnce, so it's safe to check from other threads
-// without taking g_cpuQueueMutex - g_cpuThreadId itself never changes once this becomes true.
-static std::atomic<bool> g_cpuThreadIdValid{ false };
+// NativeFrame is serialized, but Android may replace its rendering/CPU thread.
+// An epoch revokes the retired owner's fast path without sharing a mutable thread::id.
+static std::atomic<u64> g_cpuOwnerEpoch{0};
+static thread_local u64 g_cpuThreadEpoch = 0;
+// Threads that owned the CPU before the current one (Android background/resume).
+static std::mutex g_cpuOwnerThreadsMutex;
+static std::thread::id g_cpuOwnerThread;
+static std::vector<std::thread::id> g_retiredCPUOwnerThreads;
+
+// Kept outside emulated state: restoring a checkpoint must not restore a stale
+// callback owner or discard the host's pending execution cut.
+struct ExecutionBoundary {
+	u64 token = 0;
+	std::vector<u32> addresses;
+	std::function<void(u32)> callback;
+	u32 pendingAddress = 0;
+	u32 resumeAddress = 0;
+};
+static ExecutionBoundary g_executionBoundary;
+static u64 g_executionBoundaryToken = 0;
+static bool g_processingExecutionBoundary = false;
+
+static bool Core_OnCPUThread() {
+	return g_cpuThreadEpoch && g_cpuThreadEpoch == g_cpuOwnerEpoch.load(std::memory_order_acquire);
+}
+
+bool Core_IsCPUOwnerThread(std::thread::id owner) {
+	if (owner == std::this_thread::get_id())
+		return true;
+	if (!Core_OnCPUThread())
+		return false;
+	std::lock_guard<std::mutex> owners(g_cpuOwnerThreadsMutex);
+	return std::find(g_retiredCPUOwnerThreads.begin(), g_retiredCPUOwnerThreads.end(), owner) != g_retiredCPUOwnerThreads.end();
+}
+
+u64 Core_SetExecutionBoundary(u32 address, std::function<void()> callback) {
+	if (!callback) return 0;
+	return Core_SetExecutionBoundaries({address}, [callback = std::move(callback)](u32) { callback(); });
+}
+
+u64 Core_SetExecutionBoundaries(const std::vector<u32> &addresses, std::function<void(u32)> callback) {
+	if (!Core_OnCPUThread() || !currentMIPS || addresses.empty() || addresses.size() > CORE_MAX_EXECUTION_BOUNDARIES || !callback ||
+		g_executionBoundary.token || g_processingExecutionBoundary || g_executionBoundaryToken == UINT64_MAX)
+		return 0;
+	for (size_t i = 0; i < addresses.size(); ++i) {
+		if (addresses[i] < 4 || (addresses[i] & 3) ||
+			std::find(addresses.begin(), addresses.begin() + i, addresses[i]) != addresses.begin() + i)
+			return 0;
+	}
+	g_executionBoundary = {++g_executionBoundaryToken, addresses, std::move(callback)};
+	g_breakpoints.SetExecutionBoundaryAddresses(addresses);
+	return g_executionBoundary.token;
+}
+
+bool Core_ClearExecutionBoundary(u64 token) {
+	if (!Core_OnCPUThread() || !token || token != g_executionBoundary.token)
+		return false;
+	g_executionBoundary = {};
+	g_breakpoints.SetExecutionBoundaryAddresses({});
+	return true;
+}
+
+bool Core_IsExecutionBoundary() {
+	return Core_OnCPUThread() && g_processingExecutionBoundary;
+}
+
+bool Core_QueueExecutionBoundary(u32 address) {
+	if (!Core_OnCPUThread() || !g_executionBoundary.token || g_processingExecutionBoundary ||
+		std::find(g_executionBoundary.addresses.begin(), g_executionBoundary.addresses.end(), address) == g_executionBoundary.addresses.end() ||
+		!currentMIPS || currentMIPS->pc != address ||
+		currentMIPS->inDelaySlot || coreState != CORE_RUNNING_CPU)
+		return false;
+	if (g_executionBoundary.resumeAddress == address) {
+		g_executionBoundary.resumeAddress = 0;
+		return false;
+	}
+	g_executionBoundary.pendingAddress = address;
+	Core_ReenterDispatcher();
+	return true;
+}
+
+static void Core_ProcessExecutionBoundary() {
+	const u32 address = g_executionBoundary.pendingAddress;
+	if (!address)
+		return;
+	g_executionBoundary.pendingAddress = 0;
+	if (coreState != CORE_RUNNING_CPU || !currentMIPS || currentMIPS->pc != address)
+		return;
+	const u64 token = g_executionBoundary.token;
+	// The owner may clear its registration while executing its copied callback.
+	auto callback = g_executionBoundary.callback;
+	g_processingExecutionBoundary = true;
+	try {
+		callback(address);
+	} catch (...) {
+		ERROR_LOG(Log::System, "Internal execution boundary callback failed; stopping emulation");
+		Core_ClearExecutionBoundary(token);
+		Core_Stop();
+	}
+	g_processingExecutionBoundary = false;
+	if (token == g_executionBoundary.token && (coreState == CORE_RUNNING_CPU || coreState == CORE_REENTER_DISPATCH) && currentMIPS &&
+		currentMIPS->pc == address)
+		g_executionBoundary.resumeAddress = address;
+}
 
 // Bumped by anything that gives a paused CPU thread something to do - a queued task, a step
 // request, a resume. Core_IdleWaitWhileStepping() blocks on this rather than spinning; see there.
@@ -150,8 +251,8 @@ static void Core_IdleWaitWhileStepping() {
 }
 
 void Core_RunOnCPUThread(std::function<void()> func) {
-	if (g_cpuThreadIdValid.load(std::memory_order_acquire) && std::this_thread::get_id() == g_cpuThreadId) {
-		// Already on the CPU thread (or called before it's ever run) - just do it now, avoids deadlock.
+	if (Core_OnCPUThread()) {
+		// Already on the current CPU owner; running directly avoids deadlock.
 		func();
 		return;
 	}
@@ -170,12 +271,21 @@ void Core_RunOnCPUThread(std::function<void()> func) {
 	g_cpuQueueCond.wait(guard, [&] { return task->done; });
 }
 
-// Called from the CPU thread only.
+// Called only by the serialized CPU/NativeFrame owner.
 void Core_ProcessCPUQueue() {
-	std::call_once(g_cpuThreadIdOnce, [] {
-		g_cpuThreadId = std::this_thread::get_id();
-		g_cpuThreadIdValid.store(true, std::memory_order_release);
-	});
+	if (!Core_OnCPUThread()) {
+		g_cpuThreadEpoch = g_cpuOwnerEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+		std::lock_guard<std::mutex> owners(g_cpuOwnerThreadsMutex);
+		const std::thread::id self = std::this_thread::get_id();
+		g_retiredCPUOwnerThreads.erase(std::remove(g_retiredCPUOwnerThreads.begin(), g_retiredCPUOwnerThreads.end(), self),
+			g_retiredCPUOwnerThreads.end());
+		if (g_cpuOwnerThread != std::thread::id() && g_cpuOwnerThread != self) {
+			g_retiredCPUOwnerThreads.push_back(g_cpuOwnerThread);
+			if (g_retiredCPUOwnerThreads.size() > 32)
+				g_retiredCPUOwnerThreads.erase(g_retiredCPUOwnerThreads.begin());
+		}
+		g_cpuOwnerThread = self;
+	}
 
 	// Piggybacking on the one function that's reliably called on the CPU thread both in game
 	// (Core_RunLoopUntil) and at the menu (NativeFrame) - see WebSocketDebuggerTick().
@@ -334,6 +444,11 @@ void Core_ListenLifecycle(CoreLifecycleFunc func) {
 }
 
 void Core_NotifyLifecycle(CoreLifecycle stage) {
+	if (stage == CoreLifecycle::STOPPING || stage == CoreLifecycle::MEMORY_REINITING) {
+		Tekken6Rollback::ResetCoreExperiment();
+	}
+	if (stage == CoreLifecycle::STOPPING || stage == CoreLifecycle::MEMORY_REINITING)
+		Core_ClearExecutionBoundary(g_executionBoundary.token);
 	if (stage == CoreLifecycle::STARTING) {
 		Core_ResetException();
 		// A step queued against the game that just went away must not run against the new one.
@@ -405,11 +520,18 @@ void Core_ReenterDispatcher() {
 }
 
 void Core_RunLoopUntil(u64 globalticks) {
+	if (g_processingExecutionBoundary) {
+		ERROR_LOG(Log::System, "Cannot recursively run the CPU from an execution boundary");
+		Core_Stop();
+		return;
+	}
 	while (true) {
 		// Drain any functions queued up by Core_RunOnCPUThread() from other threads. Doing this at the
 		// top of this loop means it's reached at least once per call (i.e. about once per host frame)
 		// whether the CPU is running or not.
 		Core_ProcessCPUQueue();
+		Tekken6Rollback::PollCoreExperiment();
+		Core_ProcessExecutionBoundary();
 		g_breakpoints.Frame();
 		switch (coreState) {
 		case CORE_POWERDOWN:

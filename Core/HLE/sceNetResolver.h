@@ -20,5 +20,6 @@
 #include <shared_mutex>
 
 void __NetResolverShutdown();
+bool __NetResolverHasHandles();
 
 void Register_sceNetResolver();

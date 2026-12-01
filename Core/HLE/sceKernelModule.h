@@ -228,7 +228,7 @@ public:
 };
 
 KernelObject *__KernelModuleObject();
-void __KernelModuleDoState(PointerWrap &p);
+void __KernelModuleDoState(PointerWrap &p, const std::function<void(const char *)> *stageMarker = nullptr);
 void __KernelModuleShutdown();
 
 class MIPSState;

@@ -4382,16 +4382,17 @@ void ARM64XEmitter::SUBSI2R(ARM64Reg Rd, ARM64Reg Rn, u64 imm, ARM64Reg scratch)
 }
 
 void ARM64CodeBlock::PoisonMemory(int offset) {
-	// So we can adjust region to writable space.  Might be zero.
-	ptrdiff_t writable = m_writable - m_code;
+	PoisonMemoryRange(offset, region_size - offset);
+}
 
+bool ARM64CodeBlock::PoisonMemoryRange(int offset, size_t bytes) {
+	const ptrdiff_t writable = m_writable - m_code;
 	u32 *ptr = (u32 *)(region + offset + writable);
-	u32 *maxptr = (u32 *)(region + region_size - offset + writable);
-	// If our memory isn't a multiple of u32 then this won't write the last remaining bytes with anything
-	// Less than optimal, but there would be nothing we could do but throw a runtime warning anyway.
-	// AArch64: 0xD4200000 = BRK 0
-	while (ptr < maxptr)
-		*ptr++ = 0xD4200000;
+	u32 *end = (u32 *)(region + offset + bytes + writable);
+	// AArch64 instructions and code arenas are four-byte aligned.
+	while (ptr < end)
+		*ptr++ = 0xD4200000;  // BRK 0
+	return true;
 }
 
 }  // namespace

@@ -17,6 +17,10 @@
 
 #pragma once
 
+#include <functional>
+#include <memory>
+#include <string>
+
 #include "Common/CommonTypes.h"
 
 class PointerWrap;
@@ -69,7 +73,40 @@ const int CTRL_STICK_RIGHT = 1;
 void __CtrlInit();
 void __CtrlDoState(PointerWrap &p);
 void __CtrlShutdown();
-void __CtrlVblank();
+void __CtrlVblank(int cyclesLate = 0);
+
+// Host-only sample journal for the CPU-owned rollback timeline. Does not rewind
+// physical controls or change ordinary savestate data. Never mix with Replay.
+class CtrlRollbackHistory;
+class CtrlRollbackMark;
+using CtrlRollbackHistoryPtr = std::shared_ptr<CtrlRollbackHistory>;
+using CtrlRollbackMarkPtr = std::shared_ptr<CtrlRollbackMark>;
+struct CtrlRollbackStats {
+	u64 position = 0;
+	u64 end = 0;
+	u64 replayed = 0;
+	bool replaying = false;
+	bool failed = true;
+	u64 lastReplayedSamplePosition = 0;
+	u64 lastReplayedSampleTicks = 0;
+	bool lastReplayedSampleValid = false;
+	bool tailMatched = true;
+	std::string failureReason;
+};
+bool __CtrlStartRollbackHistory(CtrlRollbackHistoryPtr *out, std::string *error);
+bool __CtrlMarkRollbackHistory(const CtrlRollbackHistoryPtr &history, CtrlRollbackMarkPtr *out, std::string *error);
+bool __CtrlRollbackMarkPosition(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &mark, u64 *out);
+bool __CtrlReplayRollbackHistory(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &mark, bool restart, std::string *error,
+	u64 headTicks = 0, std::function<bool()> headReady = {});
+// Only after the caller verifies its completed logical simulation head.
+bool __CtrlArmRollbackFutureSample(const CtrlRollbackHistoryPtr &history, std::string *error);
+bool __CtrlCanFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
+bool __CtrlFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
+bool __CtrlRetireRollbackHistory(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &oldest, std::string *error);
+bool __CtrlEndRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
+// Only after the complete original machine head has been restored.
+bool __CtrlRecoverRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
+CtrlRollbackStats __CtrlGetRollbackStats(const CtrlRollbackHistoryPtr &history);
 
 // Clears and sets selected buttons. NOTE: Clearing happens first.
 void __CtrlUpdateButtons(u32 bitsToSet, u32 bitsToClear);

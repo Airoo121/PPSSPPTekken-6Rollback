@@ -6,7 +6,7 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <None Include="miniupnp\miniupnpc\msvc\genminiupnpcstrings.vbs">
+    <None Include="..\Tools\gen_miniupnpc_strings.py">
       <Filter>scripts</Filter>
     </None>
   </ItemGroup>

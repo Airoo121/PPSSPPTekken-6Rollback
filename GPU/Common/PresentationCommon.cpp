@@ -29,6 +29,8 @@
 #include "Common/Math/geom2d.h"
 #include "Common/Log.h"
 #include "Common/TimeUtil.h"
+#include "Common/GPU/Vulkan/VulkanContext.h"
+#include "Core/Capture/Capture.h"
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/System.h"
@@ -535,7 +537,7 @@ void PresentationCommon::CreateDeviceObjects() {
 	_dbg_assert_(vdata_ == nullptr);
 
 	// TODO: Could probably just switch to DrawUP, it's supported well by all backends now.
-	vdata_ = draw_->CreateBuffer(sizeof(Vertex) * 12, BufferUsageFlag::DYNAMIC | BufferUsageFlag::VERTEXDATA);
+	vdata_ = draw_->CreateBuffer(sizeof(Vertex) * 16, BufferUsageFlag::DYNAMIC | BufferUsageFlag::VERTEXDATA);
 
 	samplerNearest_ = draw_->CreateSamplerState({ TextureFilter::NEAREST, TextureFilter::NEAREST, TextureFilter::NEAREST, 0.0f, TextureAddressMode::CLAMP_TO_EDGE, TextureAddressMode::CLAMP_TO_EDGE, TextureAddressMode::CLAMP_TO_EDGE });
 	samplerLinear_ = draw_->CreateSamplerState({ TextureFilter::LINEAR, TextureFilter::LINEAR, TextureFilter::LINEAR, 0.0f, TextureAddressMode::CLAMP_TO_EDGE, TextureAddressMode::CLAMP_TO_EDGE, TextureAddressMode::CLAMP_TO_EDGE });
@@ -570,6 +572,17 @@ void PresentationCommon::DestroyDeviceObjects() {
 	DoRelease(samplerNearest_);
 	DoRelease(samplerLinear_);
 	DoRelease(vdata_);
+	if (pendingCaptureFrame_) {
+		Capture::ReleaseFrame(pendingCaptureFrame_);
+		pendingCaptureFrame_ = nullptr;
+	}
+	if (g_pendingCapturePresentation == this)
+		g_pendingCapturePresentation = nullptr;
+	DoRelease(captureFb_);
+	for (int i = 0; i < CAPTURE_SLOTS; i++) {
+		captureSlotW_[i] = 0;
+		captureSlotH_[i] = 0;
+	}
 	DoRelease(srcTexture_);
 	DoRelease(srcFramebuffer_);
 
@@ -720,7 +733,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 	// 0-3: The final blit vertices (needs to handle cropping the input ONLY if post-processing is not enabled)
 	// 4-7: Post-processing, other passes
 	// 8-11: Post-processing, first pass (needs to handle cropping the input image, if wrong dimensions)
-	Vertex verts[12] = {
+	// 12-15: Video capture (full target, unrotated; same input as the final blit)
+	Vertex verts[16] = {
 		{ rc_.x, rc_.y, 0, finalU0, finalV0, 0xFFFFFFFF }, // TL
 		{ rc_.x + rc_.w, rc_.y, 0, finalU1, finalV0, 0xFFFFFFFF }, // TR
 		{ rc_.x, rc_.y + rc_.h, 0, finalU0, finalV1, 0xFFFFFFFF }, // BL
@@ -793,6 +807,12 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 			verts[i].y = -verts[i].y;
 		}
 	}
+
+	// Capture quad: the image the final blit shows, filling the capture target.
+	verts[12] = { -1.0f, -1.0f, 0.0f, finalU0, finalV0, 0xFFFFFFFF };
+	verts[13] = { 1.0f, -1.0f, 0.0f, finalU1, finalV0, 0xFFFFFFFF };
+	verts[14] = { -1.0f, 1.0f, 0.0f, finalU0, finalV1, 0xFFFFFFFF };
+	verts[15] = { 1.0f, 1.0f, 0.0f, finalU1, finalV1, 0xFFFFFFFF };
 
 	// Grab the previous framebuffer early so we can change previousIndex_ when we want.
 	Draw::Framebuffer *previousFramebuffer = previousFramebuffers_.empty() ? nullptr : previousFramebuffers_[previousIndex_];
@@ -873,8 +893,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 		if (isFinalAtOutputResolution && postShaderInfo_.back().isUpscalingFilter)
 			useNearest = true;
 	} else {
-		// Only need to update the first four verts, the rest are unused.
-		draw_->UpdateBuffer(vdata_, (const uint8_t *)verts, 0, postVertsOffset, Draw::UPDATE_DISCARD);
+		// The first four verts, plus the capture quad.
+		draw_->UpdateBuffer(vdata_, (const uint8_t *)verts, 0, sizeof(verts), Draw::UPDATE_DISCARD);
 	}
 
 	// If we need to save the previous frame, we have to save any final pass in a framebuffer.
@@ -891,6 +911,138 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 		draw_->BindFramebufferAsRenderTarget(postShaderFramebuffer, {Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE}, "InterFrameBlit");
 		performShaderPass(shaderInfo, postShaderFramebuffer, postShaderPipeline, postVertsOffset);
 	}
+
+	CaptureFrame();
+}
+
+// Called once per presented host frame, after the emulator has finished the frame,
+// so rollback resimulation frames (which are never presented) are not captured.
+// Costs one small render pass and a copy into a CPU buffer the GPU filled a few
+// frames ago; it never waits for the GPU.
+void PresentationCommon::CaptureFrame() {
+	if (!srcFramebuffer_ && !srcTexture_)
+		return;
+	// Only Vulkan has a non-blocking readback. Elsewhere capture is reported as
+	// unsupported (EmuScreen) rather than stalling the GPU every frame.
+	if (draw_->GetDeviceCaps().coordConvention != CoordConvention::Vulkan)
+		return;
+	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
+	if (!vulkan)
+		return;
+
+	// A capture whose overlay pass never ran (UI hidden this frame) is finished
+	// without overlays, so its frame and timestamp are not lost.
+	FinishPendingCapture();
+
+	const int64_t now = Capture::NowUs();
+	int w = 0, h = 0;
+	if (!Capture::WantFrame(now, &w, &h) || w <= 0 || h <= 0)
+		return;
+
+	int fbW = 0, fbH = 0;
+	if (captureFb_)
+		draw_->GetFramebufferDimensions(captureFb_, &fbW, &fbH);
+	if (!captureFb_ || fbW != w || fbH != h) {
+		DoRelease(captureFb_);
+		captureFb_ = draw_->CreateFramebuffer({ w, h, 1, 1, 0, false, "VideoCapture" });
+		for (int i = 0; i < CAPTURE_SLOTS; i++) {
+			captureSlotW_[i] = 0;
+			captureSlotH_[i] = 0;
+		}
+		if (!captureFb_)
+			return;
+	}
+
+	Capture::FrameBuffer *frame = Capture::AcquireFrame(w, h);
+	if (!frame) {
+		// Encoder is behind: skip this capture entirely (no GPU work either).
+		return;
+	}
+
+	draw_->BindFramebufferAsRenderTarget(captureFb_, { Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE }, "VideoCapture");
+	Draw::Viewport viewport{ 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+	draw_->SetViewport(viewport);
+	draw_->SetScissorRect(0, 0, w, h);
+	draw_->BindPipeline(texColor_);
+	if (postShaderOutput_) {
+		draw_->BindFramebufferAsTexture(postShaderOutput_, 0, Draw::Aspect::COLOR_BIT, 0);
+	} else {
+		BindSource(0, false);
+	}
+	Draw::SamplerState *sampler = samplerLinear_;
+	draw_->BindSamplerStates(0, 1, &sampler);
+	Draw::VsTexColUB ub{};
+	static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	memcpy(ub.WorldViewProj, identity, sizeof(identity));
+	draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
+	draw_->BindVertexBuffer(vdata_, (int)sizeof(Vertex) * 12);
+	draw_->Draw(4, 0);
+	draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
+
+	if (g_Config.bCaptureIncludeOverlays) {
+		// The on-screen overlays (FPS, net stats) are drawn on top later this
+		// frame by the UI (EmuScreen), which then calls FinishCapture().
+		pendingCaptureFrame_ = frame;
+		pendingCaptureW_ = w;
+		pendingCaptureH_ = h;
+		pendingCapturePts_ = now;
+		g_pendingCapturePresentation = this;
+		return;
+	}
+	FinishCapture(frame, w, h, now);
+}
+
+void PresentationCommon::FinishCapture(Capture::FrameBuffer *frame, int w, int h, int64_t now) {
+	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
+	if (!vulkan || !captureFb_) {
+		Capture::ReleaseFrame(frame);
+		return;
+	}
+	// The delayed readback hands back what this frame slot copied last time and
+	// queues this frame's copy. Remember when each slot's copy was made.
+	const int slot = vulkan->GetCurFrame() % CAPTURE_SLOTS;
+	const bool haveOld = captureSlotW_[slot] == w && captureSlotH_[slot] == h;
+	const int64_t oldPts = captureSlotPts_[slot];
+	const bool ok = draw_->CopyFramebufferToMemory(captureFb_, Draw::Aspect::COLOR_BIT, 0, 0, w, h,
+		Draw::DataFormat::R8G8B8A8_UNORM, frame->pixels.data(), w, Draw::ReadbackMode::OLD_DATA_OK, "VideoCapture");
+	captureSlotPts_[slot] = now;
+	captureSlotW_[slot] = w;
+	captureSlotH_[slot] = h;
+
+	// Drop anything stale or out of order (e.g. after a skipped capture).
+	if (ok && haveOld && oldPts > lastCapturePts_ && now - oldPts < 250000) {
+		lastCapturePts_ = oldPts;
+		Capture::CommitFrame(frame, oldPts);
+	} else {
+		Capture::ReleaseFrame(frame);
+	}
+}
+
+void PresentationCommon::FinishPendingCapture() {
+	if (g_pendingCapturePresentation == this)
+		g_pendingCapturePresentation = nullptr;
+	Capture::FrameBuffer *frame = pendingCaptureFrame_;
+	if (!frame)
+		return;
+	pendingCaptureFrame_ = nullptr;
+	FinishCapture(frame, pendingCaptureW_, pendingCaptureH_, pendingCapturePts_);
+}
+
+PresentationCommon *g_pendingCapturePresentation = nullptr;
+
+bool CaptureOverlayPending(Draw::Framebuffer **fb, int *w, int *h) {
+	PresentationCommon *p = g_pendingCapturePresentation;
+	if (!p || !p->pendingCaptureFrame_ || !p->captureFb_)
+		return false;
+	*fb = p->captureFb_;
+	*w = p->pendingCaptureW_;
+	*h = p->pendingCaptureH_;
+	return true;
+}
+
+void CaptureOverlayFinish() {
+	if (g_pendingCapturePresentation)
+		g_pendingCapturePresentation->FinishPendingCapture();
 }
 
 void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {

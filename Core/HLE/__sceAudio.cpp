@@ -18,6 +18,7 @@
 #include <atomic>
 #include <mutex>
 #include <algorithm>
+#include <vector>
 
 #include "Common/Common.h"
 #include "Common/File/Path.h"
@@ -33,6 +34,7 @@
 #include "Core/MemMapHelpers.h"
 #include "Core/Reporting.h"
 #include "Core/System.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "Core/WaveFile.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/HLE/sceKernelTime.h"
@@ -62,6 +64,46 @@ const int hwBlockSize = 64;
 
 static int audioIntervalCycles;
 static int audioHostIntervalCycles;
+// Host diagnostics only: never serialized or used to schedule PSP mixing.
+static u64 rollbackSuppressedHostBlocks = 0;
+u64 __AudioRollbackSuppressedHostBlocks() { return rollbackSuppressedHostBlocks; }
+
+// Rollback splice. After a correction, host audio resumes from the corrected
+// game state, which does not continue the predicted audio already queued, so
+// the waveform jumps: a pop on every rollback. The first few blocks after a
+// correction are collected and pushed as one splice; the audio backend then
+// crossfades from the queued sound into them (System_AudioPushSplicedSamples).
+static constexpr int ROLLBACK_SPLICE_BLOCKS = 4;  // 256 samples, ~5.8 ms
+static bool hostOutputWasSuppressed = false;
+static std::vector<s32> spliceBuffer;
+static int spliceBlocks = 0;
+static u64 rollbackDeclicks = 0;
+u64 __AudioRollbackDeclicks() { return rollbackDeclicks; }
+
+static void ResetRollbackDeclick() {
+	hostOutputWasSuppressed = false;
+	spliceBuffer.clear();
+	spliceBlocks = 0;
+	rollbackDeclicks = 0;
+}
+
+// Returns true when the block was taken for (or completed) a splice.
+static bool PushRollbackSplice(const s32 *block, int frames, float multiplier) {
+	if (hostOutputWasSuppressed) {
+		hostOutputWasSuppressed = false;
+		spliceBuffer.clear();
+		spliceBlocks = ROLLBACK_SPLICE_BLOCKS;
+		rollbackDeclicks++;
+	}
+	if (spliceBlocks <= 0)
+		return false;
+	spliceBuffer.insert(spliceBuffer.end(), block, block + frames * 2);
+	if (--spliceBlocks == 0) {
+		System_AudioPushSplicedSamples(spliceBuffer.data(), (int)spliceBuffer.size() / 2, multiplier);
+		spliceBuffer.clear();
+	}
+	return true;
+}
 
 static s32 *mixBuffer;
 static s16 *clampedMixBuffer;
@@ -93,6 +135,8 @@ void __AudioCPUMHzChange() {
 static bool mixerDMABusy;
 
 void __AudioInit() {
+	rollbackSuppressedHostBlocks = 0;
+	ResetRollbackDeclick();
 	mixerDMABusy = false;
 	System_AudioResetStatCounters();
 	mixFrequency = 44100;
@@ -643,7 +687,23 @@ void __AudioUpdate(bool resetRecording) {
 		__AudioReScheduleAfterWake();
 	}
 
-	if (g_Config.bEnableSound) {
+	// Re-run the complete PSP mixer and wakeups above, but do not enqueue
+	// already-played sound a second time during correction/reference replay.
+	// Only host presentation is suppressed, matching rollback video output.
+	const bool suppressHostOutput = Tekken6Rollback::CoreExperimentReplaying();
+	if (suppressHostOutput) {
+		++rollbackSuppressedHostBlocks;
+		// A splice still being collected is pushed as it is: a new correction
+		// started before it filled.
+		if (spliceBlocks > 0 && !spliceBuffer.empty()) {
+			System_AudioPushSplicedSamples(spliceBuffer.data(), (int)spliceBuffer.size() / 2,
+				Volume100ToMultiplier(std::clamp(g_Config.iGameVolume, 0, VOLUMEHI_FULL)));
+			spliceBuffer.clear();
+			spliceBlocks = 0;
+		}
+		hostOutputWasSuppressed = true;
+	}
+	if (g_Config.bEnableSound && !suppressHostOutput) {
 		float multiplier = Volume100ToMultiplier(std::clamp(g_Config.iGameVolume, 0, VOLUMEHI_FULL));
 		if (PSP_CoreParameter().fpsLimit != FPSLimit::NORMAL || PSP_CoreParameter().fastForward) {
 			if (g_Config.iAltSpeedVolume != -1) {
@@ -652,7 +712,8 @@ void __AudioUpdate(bool resetRecording) {
 			}
 		}
 
-		System_AudioPushSamples(mixBuffer, hwBlockSize, multiplier);
+		if (!PushRollbackSplice(mixBuffer, hwBlockSize, multiplier))
+			System_AudioPushSamples(mixBuffer, hwBlockSize, multiplier);
 
 #ifndef MOBILE_DEVICE
 		if (g_Config.bSaveLoadResetsAVdumping && resetRecording) {

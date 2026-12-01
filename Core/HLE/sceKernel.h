@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <string>
 
@@ -106,7 +107,9 @@ struct SceKernelLoadExecVSHParam
 
 void __KernelInit();
 void __KernelShutdown();
-void __KernelDoState(PointerWrap &p);
+class AdhocPdpEffectWindow;
+// Optional host-only timing callback; never participates in serialized state.
+void __KernelDoState(PointerWrap &p, const AdhocPdpEffectWindow *pdpWindow = nullptr, const std::function<void(const char *)> *stageMarker = nullptr);
 bool __KernelIsRunning();
 bool __KernelLoadExec(const char *filename, SceKernelLoadExecParam *param);
 

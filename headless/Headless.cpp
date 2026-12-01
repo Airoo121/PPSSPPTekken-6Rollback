@@ -56,6 +56,7 @@
 #include "Core/ConfigValues.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/Instance.h"
 #include "Core/EmuThread.h"
 #include "Core/HLE/HLE.h"
 #include "Core/MIPS/MIPSTables.h"
@@ -66,6 +67,19 @@
 #include "Core/WebServer.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/SaveState.h"
+#include "Core/Debugger/Breakpoints.h"
+#include "Core/HLE/ReplaceTables.h"
+#include "Core/HLE/sceNetAdhoc.h"
+#include "Core/HLE/proAdhoc.h"
+#include "Core/HLE/sceCtrl.h"
+#include "Core/HLE/sceSas.h"
+#include "Core/HLE/sceKernelMemory.h"
+#include "Core/ELF/ParamSFO.h"
+#include "Core/Tekken6RollbackGame.h"
+#include "Core/Tekken6RollbackSession.h"
+#include "Core/GGPORollback.h"
+#include "Core/MIPS/JitCommon/JitBlockCache.h"
+#include "Common/Data/Format/JSONWriter.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "Common/Log.h"
@@ -146,6 +160,7 @@ PermissionStatus System_GetPermissionStatus(SystemPermission permission) { retur
 void System_AudioGetDebugStats(char *buf, size_t bufSize) { if (buf) buf[0] = '\0'; }
 void System_AudioClear() {}
 void System_AudioPushSamples(const s32 *audio, int numSamples, float volume) {}
+void System_AudioPushSplicedSamples(const s32 *audio, int numSamples, float volume) {}
 bool System_MakeRequest(SystemRequestType type, int requestId, const std::string &param1, const std::string &param2, int64_t param3, int64_t param4) { return false; }
 
 // TODO: To avoid having to define these here, these should probably be turned into system "requests".
@@ -341,6 +356,14 @@ struct AutoTestOptions {
 	bool compare;
 	bool verbose;
 	bool bench;
+	bool realtime;
+	std::string pdpReplayProbe;
+	bool pdpGgpoProbe = false;
+	bool pdpGgpoBoundaryProbe = false;
+	bool pdpGgpoShadowProbe = false;
+	bool pdpGgpoLiveShadowProbe = false;
+	bool pdpGgpoLiveControllerProbe = false;
+	bool pdpGgpoContinuousProbe = false;
 	bool printEqualLines;
 	// What --disable-hle asked for, or 0 if it was not passed. Only an explicit request binds:
 	// sceMpeg and sceMp4 run the firmware module by default now and fall back to the HLE wherever
@@ -434,8 +457,11 @@ static bool RunAutoTest(GraphicsContext *graphicsContext, CoreParameter &corePar
 		draw->BeginFrame(Draw::DebugFlags::NONE);
 	}
 
+	Tekken6Rollback::NativeSession pdpProbe(opt.pdpReplayProbe, opt.pdpGgpoProbe, opt.pdpGgpoBoundaryProbe, opt.pdpGgpoShadowProbe, opt.pdpGgpoLiveShadowProbe, opt.pdpGgpoLiveControllerProbe, opt.pdpGgpoContinuousProbe);
 	bool passed = true;
 	const double startTime = time_now_d();
+	double realtimeDeadline = startTime;
+	bool pacedReplay = false;
 	// Emulated time is what you want for "has the game had long enough" - a heavy scene runs many
 	// times slower than real time and a near-idle one much faster, so a wall-clock budget says
 	// something quite different depending on what's on screen. Wall-clock is what stops a hang from
@@ -466,6 +492,25 @@ static bool RunAutoTest(GraphicsContext *graphicsContext, CoreParameter &corePar
 			emulatedElapsed += emulatedStep;
 		}
 
+		const bool replaying = pdpProbe.Replaying() || Tekken6Rollback::CoreExperimentReplaying();
+		if (opt.realtime) {
+			const double now = time_now_d();
+			// Re-execute retained waits without spending their wall time again.
+			// Rebase once on return so replay time cannot delay the next live step.
+			if (replaying || pacedReplay || coreState != CORE_RUNNING_CPU || emulatedStep < 0.0 || emulatedStep >= emulatedStepLimit) {
+				realtimeDeadline = now;
+			} else {
+				// Discard a long host stall instead of racing to catch up. Sleep with
+				// the CPU running so network workers can service their heartbeats.
+				realtimeDeadline = std::max(realtimeDeadline, now - 0.050) + std::max(0.0, emulatedStep);
+				while (coreState == CORE_RUNNING_CPU && time_now_d() < realtimeDeadline) {
+					sleep_ms(1, "headless realtime");
+				}
+			}
+		}
+
+		pacedReplay = replaying;
+
 		if (!g_stateToSave.empty() && (time_now_d() > wallSaveStateAt || emulatedElapsed > opt.timeoutEmulated * 0.7)) {
 			const std::string filename = g_stateToSave;
 			g_stateToSave.clear();
@@ -473,6 +518,8 @@ static bool RunAutoTest(GraphicsContext *graphicsContext, CoreParameter &corePar
 				fprintf(stderr, "%.*s\n", (int)message.size(), message.data());
 			});
 		}
+
+		if (!pdpProbe.BeforeRun()) { passed = false; break; }
 
 		int blockTicks = (int)usToCycles(1000000 / 10);
 		PSP_RunLoopFor(blockTicks);
@@ -503,7 +550,7 @@ static bool RunAutoTest(GraphicsContext *graphicsContext, CoreParameter &corePar
 			}
 		}
 		// Without a debugger nothing can resume a stop, so it ends the run.
-		if (coreState == CORE_STEPPING_CPU && !opt.debugger) {
+		if (coreState == CORE_STEPPING_CPU && !opt.debugger && !pdpProbe.OwnsStop()) {
 			break;
 		}
 		bool debugger = false;
@@ -552,6 +599,7 @@ static bool RunAutoTest(GraphicsContext *graphicsContext, CoreParameter &corePar
 		EndDrawFrame(draw);
 	}
 
+	if (!pdpProbe.Finish()) passed = false;
 	PSP_Shutdown(true);
 
 	if (!opt.bench) {
@@ -744,6 +792,14 @@ int main(int argc, const char* argv[]) {
 	AutoTestOptions testOptions{};
 	testOptions.compare = cmdLineOptions.compare.value_or(false);
 	testOptions.bench = cmdLineOptions.bench.value_or(false);
+	testOptions.realtime = cmdLineOptions.realtime.value_or(false);
+	testOptions.pdpReplayProbe = cmdLineOptions.pdpGgpoContinuousProbe.value_or(cmdLineOptions.pdpGgpoLiveControllerProbe.value_or(cmdLineOptions.pdpGgpoLiveShadowProbe.value_or(cmdLineOptions.pdpGgpoShadowProbe.value_or(cmdLineOptions.pdpGgpoBoundaryProbe.value_or(cmdLineOptions.pdpGgpoProbe.value_or(cmdLineOptions.pdpReplayProbe.value_or("")))))));
+	testOptions.pdpGgpoContinuousProbe = cmdLineOptions.pdpGgpoContinuousProbe.has_value();
+	testOptions.pdpGgpoLiveControllerProbe = cmdLineOptions.pdpGgpoLiveControllerProbe.has_value();
+	testOptions.pdpGgpoLiveShadowProbe = cmdLineOptions.pdpGgpoLiveShadowProbe.has_value() || testOptions.pdpGgpoLiveControllerProbe || testOptions.pdpGgpoContinuousProbe;
+	testOptions.pdpGgpoShadowProbe = cmdLineOptions.pdpGgpoShadowProbe.has_value() || testOptions.pdpGgpoLiveShadowProbe;
+	testOptions.pdpGgpoProbe = cmdLineOptions.pdpGgpoProbe.has_value() || cmdLineOptions.pdpGgpoBoundaryProbe.has_value() || testOptions.pdpGgpoShadowProbe;
+	testOptions.pdpGgpoBoundaryProbe = cmdLineOptions.pdpGgpoBoundaryProbe.has_value() || testOptions.pdpGgpoShadowProbe;
 	testOptions.timeoutWall = cmdLineOptions.timeoutWall.value_or(std::numeric_limits<double>::infinity());
 	testOptions.timeoutEmulated = cmdLineOptions.timeoutEmulated.value_or(std::numeric_limits<double>::infinity());
 	testOptions.verbose = cmdLineOptions.verbose.value_or(false);
@@ -865,6 +921,13 @@ int main(int argc, const char* argv[]) {
 		return 0;
 	}
 
+	// Config::Load normally assigns an instance ID, but headless uses defaults.
+	// A distinct nonzero ID gives concurrent loopback peers separate addresses.
+	struct InstanceCounterGuard {
+		InstanceCounterGuard() { InitInstanceCounter(); }
+		~InstanceCounterGuard() { ShutdownInstanceCounter(); }
+	} instanceCounter;
+
 	g_Config.RestoreDefaults(RestoreSettingsBits::SETTINGS | RestoreSettingsBits::CONTROLS | RestoreSettingsBits::RECENT, false);
 
 	Core_RegisterDebugOutputListeners(&SendDebugOutput, &SendDebugScreenshot);
@@ -935,6 +998,17 @@ int main(int argc, const char* argv[]) {
 	g_Config.internalDataDirectory.clear();
 	g_Config.bUseOldAtrac = oldAtrac;
 	g_Config.bSkipDeadbeefFilling = false;
+
+	// Keep appended settings local to this test process. Explicit command-line
+	// options below still take precedence over the appended file.
+	g_Config.bSaveSettings = false;
+	if (cmdLineOptions.appendConfig.has_value()) {
+		g_Config.SetAppendedConfigIni(Path(cmdLineOptions.appendConfig.value()));
+		if (!g_Config.LoadAppendedConfig()) {
+			fprintf(stderr, "Could not load appended headless configuration.\n");
+			return 1;
+		}
+	}
 
 	// ApplyToConfig() has the final say, applied after RestoreDefaults() and the headless
 	// overrides above, so a matching command line flag always wins.

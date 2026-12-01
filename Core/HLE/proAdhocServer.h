@@ -371,3 +371,14 @@ int proAdhocServerThread(int port); // (int argc, char * argv[])
 //extern int _status;
 extern std::atomic<bool> adhocServerRunning;
 extern std::thread adhocServerThread;
+
+// v1.0.6.1: packet relay (TCP 27313) run next to the built-in ad hoc server.
+struct BuiltInAdhocRelayStats {
+	u32 state = 0;  // 0 off, 1 listening, 2 port already used by another relay
+	u32 peakSessions = 0;
+	u64 forwarded = 0;
+	u64 dropped = 0;  // datagrams for a session that was not connected
+};
+void StartBuiltInAdhocRelay();
+void StopBuiltInAdhocRelay();
+BuiltInAdhocRelayStats GetBuiltInAdhocRelayStats();

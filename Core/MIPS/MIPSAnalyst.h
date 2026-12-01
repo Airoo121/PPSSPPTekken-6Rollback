@@ -18,6 +18,7 @@
 #pragma once
 
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -116,7 +117,20 @@ namespace MIPSAnalyst {
 
 	const char *LookupHash(u64 hash, u32 funcSize);
 	// Hashes the known functions again, from what memory holds now (after a savestate load.)
-	void RehashFunctions();
+	void RehashFunctions(const std::function<void(const char *)> *stageMarker = nullptr);
+	struct FunctionHashCacheStats {
+		size_t functions = 0, sources = 0, sourceBytes = 0;
+		size_t sourceHits = 0, decodedFunctions = 0, decodedBytes = 0;
+		size_t mapRebuilds = 0, mapEntries = 0;
+		size_t bulkHits = 0, bulkBytes = 0, bulkRanges = 0;
+	};
+	FunctionHashCacheStats GetFunctionHashCacheStats();
+	// Fills the canonical function-source cache that RehashFunctions() uses
+	// after a rollback restore, only while it is cold. Reads resolve JIT and
+	// replacement ops, so it caches the same sources a restore would; it never
+	// rebuilds the hash map.
+	void PrimeFunctionHashSources();
+	bool FunctionHashSourcesPrimed();
 	void ReplaceFunctions();
 
 	void UpdateHashMap();

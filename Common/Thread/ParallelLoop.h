@@ -99,4 +99,18 @@ WaitableCounter *RunParallel(ThreadManager *threadMan, T func, int count, TaskPr
 	return counter;
 }
 
+// Execute the final item on the caller while the other items run on workers.
+// As with RunParallel, callbacks must not throw and the caller must wait before
+// releasing any storage they capture. Worker cancellation still counts down.
+template<class T>
+WaitableCounter *RunParallelWithCaller(ThreadManager *threadMan, T func, int count, TaskPriority priority = TaskPriority::NORMAL) {
+	if (count <= 0) return nullptr;
+	if (count == 1) { func(0, 1); return nullptr; }
+	WaitableCounter *counter = new WaitableCounter(count - 1);
+	for (int i = 0; i < count - 1; ++i)
+		threadMan->EnqueueTaskOnThread(i, new SimpleParallelTask<T>(counter, func, i, count, priority));
+	func(count - 1, count);
+	return counter;
+}
+
 // To wait for all tasks to finish: if (counter) counter->WaitAndRelease();

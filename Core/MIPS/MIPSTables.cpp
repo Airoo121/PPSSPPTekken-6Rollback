@@ -1047,6 +1047,10 @@ std::string GenerateInterpreterDispatch() {
 }
 
 void MIPSCompileOp(MIPSOpcode op, MIPSComp::MIPSFrontendInterface *jit) {
+	// Ordinary calls emit register updates and jumps. HLE/replacement/trap
+	// compilation may use metadata outside the recorded instruction reads.
+	const u32 major = op.encoding >> 26;
+	if (MIPS_IS_EMUHACK(op.encoding) || (major == 0 && ((op.encoding & 63) == 12 || (op.encoding & 63) == 13))) Memory::RejectInstructionReadProof();
 	if (op == 0)
 		return;
 	const MIPSInstruction *instr = MIPSGetInstruction(op);
@@ -1140,7 +1144,7 @@ static bool CheckExecBreakpoints(const MIPSState *mips, u32 pc) {
 		g_breakpoints.ExecBreakPoint(pc);
 		// No temp-breakpoint cleanup needed here (the JIT path never had any either) - Core_Break()
 		// drops it for us on the way into stepping, whichever breakpoint it was that stopped us.
-		if (coreState == CORE_STEPPING_CPU)  // after ExecBreakPoint.
+		if (coreState == CORE_STEPPING_CPU || coreState == CORE_REENTER_DISPATCH)  // after ExecBreakPoint.
 			return true;
 	}
 	return false;

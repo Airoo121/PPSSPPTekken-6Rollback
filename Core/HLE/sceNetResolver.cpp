@@ -77,6 +77,10 @@ void __NetResolverShutdown() {
 	g_netResolverInitialized = false;
 }
 
+bool __NetResolverHasHandles() {
+	return !g_netResolvers.empty();
+}
+
 static int sceNetResolverTerm() {
 	__NetResolverShutdown();
 	return hleLogInfo(Log::sceNet, 0);

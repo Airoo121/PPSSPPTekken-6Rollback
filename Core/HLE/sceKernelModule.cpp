@@ -37,6 +37,7 @@
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/HLETables.h"
+#include "Core/Tekken6Mods.h"
 #include "Core/HLE/Plugins.h"
 #include "Core/HLE/ReplaceTables.h"
 #include "Core/HLE/sceDisplay.h"
@@ -485,7 +486,7 @@ static void __KernelModuleInit() {
 	actionAfterModule = __KernelRegisterActionType(AfterModuleEntryCall::Create);
 }
 
-void __KernelModuleDoState(PointerWrap &p) {
+void __KernelModuleDoState(PointerWrap &p, const std::function<void(const char *)> *stageMarker) {
 	auto s = p.Section("sceKernelModule", 1, 4);
 	if (!s)
 		return;
@@ -531,9 +532,12 @@ void __KernelModuleDoState(PointerWrap &p) {
 		}
 		// The functions were found in memory from before the load, where other code may have been
 		// (an overlay module, say.) Hash them from what's there now, so a hook only goes where it matches.
-		MIPSAnalyst::RehashFunctions();
+		if (stageMarker) (*stageMarker)("module_imports");
+		MIPSAnalyst::RehashFunctions(stageMarker);
+		if (stageMarker) (*stageMarker)("module_rehash");
 		if (g_Config.bFuncReplacements) {
 			MIPSAnalyst::ReplaceFunctions();
+			if (stageMarker) (*stageMarker)("module_replacements");
 		}
 	}
 }
@@ -1534,6 +1538,27 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		kernelObjects.Destroy<PSPModule>(module->GetUID());
 		error = SCE_KERNEL_ERROR_UNSUPPORTED_PRX_TYPE;
 		return nullptr;
+	}
+
+	// v1.0.6.1: the Tekken 6 USA mods (lobby picker, rank overlay, all stages) are
+	// built in memory from the original executable, as if the EBOOT were a modded one.
+	if (endsWith(filename, "BOOT.BIN") && g_paramSFO.GetDiscID() == "ULUS10466") {
+		std::vector<u8> modded;
+		std::string reason;
+		if (Tekken6Mods::PatchBootExecutable(g_paramSFO.GetDiscID(), ptr, elfSize, &modded, &reason)) {
+			u8 *buffer = new u8[modded.size()];
+			memcpy(buffer, modded.data(), modded.size());
+			delete [] newptr;
+			newptr = buffer;
+			ptr = newptr;
+			elfSize = modded.size();
+			NOTICE_LOG(Log::sceModule, "Tekken 6 mods applied: lobby system, rank overlay, all stages (%d bytes)%s", (int)elfSize,
+				reason.empty() ? "" : " - merged into an already modded ISO, its own features kept");
+			Tekken6Mods::SetBootNotice(true, reason);
+		} else if (!reason.empty()) {
+			WARN_LOG(Log::sceModule, "Tekken 6 mods not applied: %s", reason.c_str());
+			Tekken6Mods::SetBootNotice(false, reason);
+		}
 	}
 
 	// Open ELF reader

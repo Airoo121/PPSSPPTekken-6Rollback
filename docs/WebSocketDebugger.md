@@ -287,6 +287,9 @@ file - this is just an index.
 | GPU buffers | `gpu.buffer.screenshot`, `gpu.buffer.renderColor/renderDepth/renderStencil`, `gpu.buffer.texture`, `gpu.buffer.clut` | `GPUBufferSubscriber.cpp` |
 | Input injection | `input.buttons.send`, `input.buttons.press`, `input.analog.send` | `InputSubscriber.cpp` |
 | Replay | `replay.begin/abort/flush/execute/status`, `replay.time.get/set` | `ReplaySubscriber.cpp` |
+| Isolated Tekken input correction | `replay.tekken6Input` - stopped offline headless experiment; see [input correction contract](rollback-tekken6-input-correction.md) | `ReplaySubscriber.cpp` |
+| Tekken input consumer | `replay.tekken6Consumer`, `replay.tekken6Readiness` - read-only stopped headless inspection of 60/300-record native input queues; see [consumer adapter](rollback-tekken6-consumer.md) | `ReplaySubscriber.cpp` |
+| Tekken native input capture | `replay.tekken6OnlineInput` - explicitly bound passive online receive inbox; see [inbox contract](rollback-tekken6-online-inbox.md) | `ReplaySubscriber.cpp` |
 | Client config | `broadcast.config.get/set`, `client.config.get/set` | `ClientConfigSubscriber.cpp` |
 | Log channels | `log.channels.list`, `log.channel.set` - query/change a log channel's level (string: `notice`/`error`/`warning`/`info`/`debug`/`verbose`) and/or enabled state; the `log` event itself (the passive message stream, unaffected by this) keeps its existing numeric `level`, see `LogBroadcaster.cpp` | `LogConfigSubscriber.cpp` |
 
@@ -354,3 +357,105 @@ it connects like this:
   you fire off events by hand or from a one-shot command line, printing
   responses and broadcasts as they arrive. Built and smoke-tested against a
   live PPSSPP instance while writing this doc.
+
+## Offline replay checkpoint experiment
+
+`replay.checkpoint` accepts `action`: `capture`, `restore`, or `clear`.
+A connection owns one in-memory checkpoint; disconnecting discards it.
+Capture and restore require stopped, booted headless emulation, WLAN disabled,
+and achievements hardcore mode disabled. They respond with `bytes`, `elapsedMs`
+(wall-clock operation duration) and `us` (emulated time). Clear releases memory.
+Restore aborts any replay cursor; submit the recorded input segment again before
+advancing the CPU. This uses ordinary savestate semantics and is an offline
+research command, not a network-safe rollback API. A failed restore may leave the
+emulator partially restored; discard the isolated test process on any error.
+
+Headless now applies --appendconfig after test defaults and before explicit command-line overrides, without saving settings. For offline tests the WLAN setting belongs in [Network], not [Networking]. Missing appended files fail the run instead of silently using defaults.
+
+Checkpoint responses also contain stagesMs: an empty object for capture and per-phase wall-clock milliseconds for restore (utility_io, sound_mix, async_io, gpu_flush, metadata_replacements, memory, timing_and_memstick, cpu, hle, kernel, achievements, filesystem). Kernel includes multiple subsystems; these labels are profiling boundaries, not independent rollback state domains.
+
+### Bounded offline checkpoint history
+
+`replay.checkpointHistory` is a separate, connection-owned history, subject to the
+same stopped/offline/headless/hardcore restrictions as `replay.checkpoint`.
+It accepts these actions:
+
+| Action | Additional parameters | Effect |
+|---|---|---|
+| `configure` | `maxSnapshots` (2..32), `pageBudgetMiB` (32..512) | Clear the history and set its limits. Defaults are 9 snapshots and 128 MiB. |
+| `capture` | `frame` (u32) | Serialize the current emulated state under a strictly increasing caller-assigned frame number. |
+| `restore` | `frame` | Materialize and load exactly that retained frame. Missing frames fail before changing emulator state. |
+| `discardBefore` | `frame` | Release older checkpoints once the caller no longer needs them. |
+| `discardAfter` | `frame` | Drop the predicted future before capturing a corrected branch. |
+| `status` | none | Report storage and frame bounds. |
+| `clear` | none | Release all retained checkpoint pages. |
+
+No frame is silently evicted. Capture fails if either limit would be exceeded;
+failed captures retain the existing history. Equal 4096-byte pages share storage
+with the previous checkpoint, using exact byte comparisons. Discarding that
+checkpoint does not invalidate later snapshots. Changes in serialized size are
+supported. The serialized save-state format itself is unchanged.
+
+Responses include `bytes` (capture/materialization buffer size), `elapsedMs`
+(complete request operation duration), `us`, `count`, `maxSnapshots`, `firstFrame`,
+`lastFrame`, `pageBytes`, `pageBudgetBytes`, `pageTableBytes`, `unsharedBytes`,
+`scratchCapacityBytes`, and `nativeDecoderSnapshots`
+(`unsharedBytes` is the total serialized bytes without sharing). The reusable
+scratch capacity and supplementary decoder snapshot count are reported separately.
+Frame bounds are zero when empty;
+use `count` to distinguish that from a retained frame zero. The page budget caps
+retained page payload, **not total process memory**: allocator overhead, page
+tables and temporary capture/materialization buffers are additional.
+
+History checkpoints also retain in-process copies of active standalone ATRAC3
+and ATRAC3+ decoders. These preserve overlap, gain, tone and synthesis-filter
+history, with internal history aliases rebound to the copy. They are restored
+after the ordinary save-state load has recreated the HLE contexts. Native
+decoder copies are additional to the page budget and bounded by the snapshot
+count and six ATRAC context slots. Unsupported decoder types reject capture.
+These objects are local to this process and build; they are never serialized
+into a save file or sent to another peer. Ordinary save-state audio behavior
+is unchanged.
+
+Restore aborts the host replay cursor. Re-submit recorded inputs from that frame
+before advancing. It leaves future checkpoints intact until `discardAfter` is
+requested. A failed load latches the history unusable; clearing it does not make
+the partially restored process safe to resume. Discard that test process.
+
+These commands do not identify Tekken fight boundaries, inject remote inputs,
+preserve live sockets, suppress replay presentation, or enable online rollback.
+Use a new isolated process/connection for each game boot and configuration.
+
+### Isolated PDP full-machine diagnostic
+
+`replay.pdpMachineTest` accepts optional `activeControl` (default false). It requires a fresh stopped headless
+Tekken 6 ULUS10466 or Dark Resurrection UCES00356 core, 32 MiB RAM, WLAN enabled,
+hardcore mode disabled and no initialized network libraries. Other games reject.
+It creates and cleans up its own loopback-only UDP fixture and PSP network memory.
+With `activeControl: true`, it also creates an owned local TCP server and uses
+native control init/login/group entry. It never contacts a public lobby or relay.
+Optional `deferredFrames: true` drives the synthetic GGPO/PDP model through
+prepare/commit without installing an advance callback. The response reports
+`deferredFrames`; this does not enable live frame execution.
+
+The test records real PDP syscalls, restores an opaque full-machine snapshot while
+retaining the socket, and replays matching effects. A successful response includes
+`passed`, `comparedUserRamBytes`, `snapshotBytes`, `captureMs`, `restoreMs`,
+`sequenceElapsedMs`, `gprPcTicksMatched`, `nativeSocketRetained`,
+`noDuplicateSend`, `futurePacketPreserved`, `pendingWaitRestored`,
+`scheduledCallbacksReplayed`, `pendingSnapshotBytes`, `pendingCaptureMs` and
+`pendingRestoreMs`. Any failure requires discarding the
+isolated process. This is not a game correction, online session or production HUD
+publisher. See [ownership, scope and risks](rollback-pdp-machine-snapshots.md).
+
+`replay.pdpControlStatus` is a read-only CPU-owner query, also allowed in the
+interactive app. It returns `valid`, `initialized`, `worker`, `connected`,
+`matching`, `pendingRequests`, `pendingEvents`, `mode`, `callbacks`, `busy`,
+`needsLogin`, `serverConnected` and `controlSocketPresent`. Mode 0 is a normal
+group; callbacks counts outstanding native callback actions. `valid: false` means the control
+worker was busy; other fields in that response are unavailable, not a disconnect.
+It does not pause the game, create a snapshot, or enable rollback.
+It also validates a CPU-owner logical PDP checkpoint without restoring or changing
+guest state, returning `transportCheckpointEligible` and, when rejected,
+`transportBlockReason`. Eligibility is for retained transport metadata, not
+permission to restore full game state or activate online prediction.

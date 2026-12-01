@@ -187,11 +187,20 @@ void UninstallExceptionHandler() {
 #else
 
 #include <signal.h>
+#include <pthread.h>
 
 static struct sigaction old_sa_segv;
 static struct sigaction old_sa_bus;
 static stack_t old_signal_stack{};
 static bool old_signal_stack_valid = false;
+// sigaltstack() is per thread. Android replaces the CPU/render thread when the
+// app returns from the background, so the handler can be uninstalled on a
+// different thread than the one that installed it. Restoring the installer's
+// old stack there gave the new thread a signal stack inside the old thread's
+// freed memory: the next signal on it killed the app with SIGSEGV and no crash
+// report (RollbackPSPTekken v1.0.3, Samsung A52s, 2026-11-10 17:51).
+static pthread_t installThread;
+static bool installThreadValid = false;
 
 // Hand the signal on to whatever was installed before us. Returning from a fault handler just
 // re-runs the faulting instruction, so for anything we can't deal with this is the only exit
@@ -287,6 +296,8 @@ void InstallExceptionHandler(BadAccessHandler badAccessHandler, bool logStackTra
 	if (sigaltstack(&signal_stack, nullptr)) {
 		_assert_msg_(false, "sigaltstack failed");
 	}
+	installThread = pthread_self();
+	installThreadValid = true;
 	struct sigaction sa{};
 	sa.sa_handler = nullptr;
 	sa.sa_sigaction = &sigsegv_handler;
@@ -302,7 +313,8 @@ void UninstallExceptionHandler() {
 	if (!g_badAccessHandler) {
 		return;
 	}
-	if (old_signal_stack_valid) {
+	const bool installerThread = installThreadValid && pthread_equal(installThread, pthread_self());
+	if (old_signal_stack_valid && installerThread) {
 		// Darwin fails with ENOMEM on a size below MINSIGSTKSZ, even with SS_DISABLE.
 		if ((old_signal_stack.ss_flags & SS_DISABLE) && old_signal_stack.ss_size < MINSIGSTKSZ) {
 			old_signal_stack.ss_size = MINSIGSTKSZ;
@@ -310,12 +322,18 @@ void UninstallExceptionHandler() {
 		if (0 != sigaltstack(&old_signal_stack, nullptr)) {
 			ERROR_LOG(Log::System, "Could not restore previous signal altstack");
 		}
-		old_signal_stack_valid = false;
+	} else if (old_signal_stack_valid) {
+		INFO_LOG(Log::System, "Exception handler removed on another thread; keeping this thread's signal stack");
 	}
+	old_signal_stack_valid = false;
 	if (altStack) {
-		free(altStack);
+		// On another thread, the installer (if it still runs) may still use it
+		// as its signal stack: keep it allocated rather than free it under it.
+		if (installerThread)
+			free(altStack);
 		altStack = nullptr;
 	}
+	installThreadValid = false;
 	sigaction(SIGSEGV, &old_sa_segv, nullptr);
 #ifdef __APPLE__
 	sigaction(SIGBUS, &old_sa_bus, nullptr);

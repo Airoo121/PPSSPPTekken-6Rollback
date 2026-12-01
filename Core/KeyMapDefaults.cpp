@@ -374,6 +374,19 @@ static const DefMappingStruct defaultVRRightController[] = {
 	{VIRTKEY_AXIS_X_MAX, NKCODE_DPAD_RIGHT},
 };
 
+// Video Capture & Instant Replay: Alt+F10 saves a replay, Alt+F9 starts/stops
+// recording (the familiar ShadowPlay keys). Combos, so they need their own setup.
+void SetDefaultCaptureKeys(bool replace) {
+	MultiInputMapping replay;
+	replay.mappings.push_back(InputMapping(DEVICE_ID_KEYBOARD, NKCODE_ALT_LEFT));
+	replay.mappings.push_back(InputMapping(DEVICE_ID_KEYBOARD, NKCODE_F10));
+	SetInputMapping(VIRTKEY_CAPTURE_REPLAY, replay, replace);
+	MultiInputMapping record;
+	record.mappings.push_back(InputMapping(DEVICE_ID_KEYBOARD, NKCODE_ALT_LEFT));
+	record.mappings.push_back(InputMapping(DEVICE_ID_KEYBOARD, NKCODE_F9));
+	SetInputMapping(VIRTKEY_CAPTURE_RECORD, record, replace);
+}
+
 static void SetDefaultKeyMap(InputDeviceID deviceId, const DefMappingStruct *array, size_t count, bool replace) {
 	for (size_t i = 0; i < count; i++) {
 		if (array[i].direction == 0)
@@ -401,6 +414,7 @@ void SetDefaultKeyMap(DefaultMaps dmap, bool replace) {
 			SetDefaultKeyMap(DEVICE_ID_KEYBOARD, defaultQwertyKeyboardKeyMap, ARRAY_SIZE(defaultQwertyKeyboardKeyMap), replace);
 			break;
 		}
+		SetDefaultCaptureKeys(replace);
 	}
 	break;
 	case DEFAULT_MAPPING_XINPUT:

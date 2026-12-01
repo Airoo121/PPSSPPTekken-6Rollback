@@ -204,6 +204,37 @@ void SasReverb::SetPreset(int preset) {
 	ApplyParams();
 }
 
+SasReverb::RollbackState SasReverb::CaptureRollbackState() const {
+	RollbackState state;
+	state.preset = preset_;
+	state.position = pos_;
+	state.delay = delay_;
+	state.feedback = feedback_;
+	// The disabled buffer is uninitialized and is never read before SetPreset clears it.
+	if (preset_ != -1)
+		state.workspace.assign(workspace_, workspace_ + BUFSIZE);
+	return state;
+}
+
+bool SasReverb::RestoreRollbackState(const RollbackState &state) {
+	if (state.preset < -1 || state.preset >= (int)ARRAY_SIZE(presets) ||
+		state.delay < 0 || state.delay > 127 || state.feedback < 0 || state.feedback > 127)
+		return false;
+	if (state.preset == -1) {
+		if (!state.workspace.empty() || state.position != 0)
+			return false;
+	} else if (state.workspace.size() != BUFSIZE || state.position < BUFSIZE - presets[state.preset].size || state.position >= BUFSIZE) {
+		return false;
+	}
+	// Validate the entire history before changing any live mixer state.
+	SetPreset(state.preset);
+	SetParams(state.delay, state.feedback);
+	if (state.preset != -1)
+		memcpy(workspace_, state.workspace.data(), BUFSIZE * sizeof(int16_t));
+	pos_ = state.position;
+	return true;
+}
+
 void SasReverb::SetParams(int delay, int feedback) {
 	delay_ = delay;
 	feedback_ = feedback;

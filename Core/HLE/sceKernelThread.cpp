@@ -515,6 +515,24 @@ static SceUID currentThread;
 // When the running thread last changed, so each thread can be billed for the time it actually ran
 // (nt.runForClocks). Not serialized - it's re-based on load, which only skews the very first slice.
 static u64 lastContextSwitchUs = 0;
+bool __KernelCaptureRollbackThreadRuntime(KernelRollbackThreadRuntime *out) {
+	if (!out || !currentMIPS || (!Core_IsStepping() && !Core_IsExecutionBoundary()) ||
+		currentThread <= 0 || !kernelObjects.GetFast<PSPThread>(currentThread)) return false;
+	const u64 nowUs = CoreTiming::PeekGlobalTimeUs();
+	if (lastContextSwitchUs > nowUs) return false;
+	*out = {currentThread, CoreTiming::GetTicks(currentMIPS), nowUs, lastContextSwitchUs};
+	return true;
+}
+
+bool __KernelRestoreRollbackThreadRuntime(const KernelRollbackThreadRuntime &state) {
+	if (!currentMIPS || (!Core_IsStepping() && !Core_IsExecutionBoundary()) ||
+		state.thread <= 0 || state.thread != currentThread || !kernelObjects.GetFast<PSPThread>(state.thread) ||
+		state.ticks != CoreTiming::GetTicks(currentMIPS) || state.timeUs != CoreTiming::PeekGlobalTimeUs() ||
+		state.lastSwitchUs > state.timeUs) return false;
+	lastContextSwitchUs = state.lastSwitchUs;
+	return true;
+}
+
 static PSPThread *currentThreadPtr;
 static u32 idleThreadHackAddr;
 static u32 threadReturnHackAddr;

@@ -352,6 +352,16 @@ KernelObject *__KernelThreadObject();
 KernelObject *__KernelCallbackObject();
 
 SceUID __KernelGetCurThread();
+// CPU-owner sidecar for in-process rollback. Ordinary states rebase the running
+// slice on load; rollback must retain its unbilled prefix at the identical cut.
+struct KernelRollbackThreadRuntime {
+	SceUID thread = 0;
+	u64 ticks = 0;
+	u64 timeUs = 0;
+	u64 lastSwitchUs = 0;
+};
+bool __KernelCaptureRollbackThreadRuntime(KernelRollbackThreadRuntime *out);
+bool __KernelRestoreRollbackThreadRuntime(const KernelRollbackThreadRuntime &state);
 int KernelCurThreadPriority();
 bool KernelChangeThreadPriority(SceUID threadID, int priority);
 // Whether the running thread belongs to a kernel module. Privilege on the PSP is a property of

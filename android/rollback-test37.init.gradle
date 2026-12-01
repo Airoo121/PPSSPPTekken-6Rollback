@@ -1,0 +1,12 @@
+// Distribution identity only; native rollback and the Java/JNI namespace are unchanged.
+allprojects {
+    plugins.withId('com.android.application') {
+        extensions.getByName('androidComponents').finalizeDsl { androidDsl ->
+            androidDsl.buildFeatures.resValues = true
+            androidDsl.defaultConfig.versionCode = 1200517
+            androidDsl.defaultConfig.versionName = '1.20.4-rollback-test37'
+            androidDsl.productFlavors.getByName('normal').applicationId = 'org.ppsspp.ppsspp.rollbacktest'
+            androidDsl.buildTypes.getByName('optimized').resValue('string', 'app_name', 'PPSSPP Test 37')
+        }
+    }
+}

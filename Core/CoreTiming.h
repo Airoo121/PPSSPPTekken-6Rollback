@@ -96,8 +96,7 @@ namespace CoreTiming {
 	u64 GetIdleTicks();
 	u64 GetGlobalTimeUs();
 	u64 GetGlobalTimeUsScaled();
-	// GetGlobalTimeUs() without the internal rebasing, so it's safe to call off the CPU thread -
-	// for the debugger's status poll. Same value, just doesn't help the next call along.
+	// Read-only alias used by debugger status polling; neither getter rebases time.
 	u64 PeekGlobalTimeUs();
 
 	// Debugger support (cpu.runUntilTime): break as soon as emulated time reaches this many

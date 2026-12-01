@@ -134,13 +134,20 @@ namespace MIPSComp {
 		virtual void RunLoopUntil(u64 globalticks) = 0;
 		virtual void Compile(u32 em_address) = 0;
 		virtual void ClearCache() = 0;
+		// Called outside generated code, with unchanged core/configuration/mapping.
+		// Return false to use the normal destroy/recreate path.
+		virtual bool ResetForStateLoad(bool retainBlocks = false) { return false; }
+		virtual void FinishStateLoad() {}
+		// Owning-thread diagnostic only: bit0=default-prefix assumption,
+		// bit1=rounding checks. Unknown backends return all bits set.
+		virtual u32 GetRollbackCompilerPolicy() const { return 0xFFFFFFFF; }
 		virtual void UpdateFCR31() = 0;
 		virtual MIPSOpcode GetOriginalOp(MIPSOpcode op) = 0;
 
 		// No jit operations may be run between these calls.
 		// Meant to be used to make memory safe for savestates, memcpy, etc.
 		virtual std::vector<u32> SaveAndClearEmuHackOps() = 0;
-		virtual void RestoreSavedEmuHackOps(std::vector<u32> saved) = 0;
+		virtual void RestoreSavedEmuHackOps(const std::vector<u32> &saved) = 0;
 
 		// Block linking. This may need to work differently for whole-function JITs and stuff
 		// like that.

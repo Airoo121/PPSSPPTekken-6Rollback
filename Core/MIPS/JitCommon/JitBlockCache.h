@@ -27,6 +27,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/CodeBlock.h"
 #include "Core/MIPS/MIPS.h"
+#include "Core/MemMap.h"
 
 // Can probably reduce to 2 now that block continuation is gone.
 const int MAX_JIT_BLOCK_EXITS = 4;
@@ -117,6 +118,18 @@ public:
 
 	int AllocateBlock(u32 emAddress);
 	void FinalizeBlock(int block_num, bool block_link);
+	void SetRollbackSource(int block_num, std::vector<Memory::InstructionRead> reads, u32 policy);
+	// Recheck every recorded compiler instruction read after a complete load.
+	// During a kept-code rollback restore (Core/RollbackRestoreSkip.h), blocks
+	// wholly inside untouched RAM keep their tag and proof.
+	int RestoreRollbackSources(u32 policy);
+	// v1.0.6: after a merged rollback restore kept 16 KiB blocks that differed
+	// only by emuhack words (marks == 2): true if each such word is the tag of a
+	// valid block whose original first instruction equals the checkpoint's word
+	// there, and their number equals emuhackDiffs.
+	bool VerifyKeptRollbackTags(const uint8_t *root, const uint8_t *guest, const uint8_t *marks, size_t bytes, size_t emuhackDiffs) const;
+	std::pair<int, int> LastRollbackRetention() const { return {lastRollbackRetained_, lastRollbackCandidates_}; }
+	std::pair<int, int> LastRollbackRawSourceProofs() const { return {lastRollbackRawMatches_, lastRollbackRawCandidates_}; }
 
 	void Clear();
 	void Init();
@@ -191,6 +204,16 @@ private:
 
 	MIPSOpcode GetEmuHackOpForBlock(int block_num) const;
 
+	struct RollbackSource {
+		std::vector<Memory::InstructionRead> reads;
+		std::vector<u32_le> rawWords;
+		u32 policy = 0;
+		// Lowest and highest instruction address read (v1.0.6 kept-code restore).
+		u32 readLo = 0xFFFFFFFF, readHi = 0;
+	};
+	std::vector<RollbackSource> rollbackSources_;
+	int lastRollbackRetained_ = 0, lastRollbackCandidates_ = 0;
+	int lastRollbackRawMatches_ = 0, lastRollbackRawCandidates_ = 0;
 	int num_blocks_ = 0;
 	CodeBlockCommon *codeBlock_;
 	JitBlock *blocks_ = nullptr;

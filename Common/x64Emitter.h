@@ -1467,6 +1467,7 @@ public:
 class XCodeBlock : public CodeBlock<XEmitter> {
 public:
 	void PoisonMemory(int offset) override;
+	bool PoisonMemoryRange(int offset, size_t bytes) override;
 	bool RipAccessible(const void *ptr) const {
 		// For debugging
 		// return false;

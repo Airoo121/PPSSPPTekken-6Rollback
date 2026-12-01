@@ -3,6 +3,7 @@
 
 #include "Core/Config.h"
 #include "Core/CmdLine.h"
+#include "Core/GGPORollback.h"
 #include "Core/WebServer.h"
 #include "Core/Util/PathUtil.h"
 #include "Common/File/FileUtil.h"
@@ -199,6 +200,24 @@ static const CommandLineParam g_autoParams[] = {
 	{POFF(stateToSave), CmdParamType::String, "save-state", '\0', "Save a state to FILE partway through the run", CmdLineMode::Headless},
 	{POFF(compare), CmdParamType::Bool, "compare", 'c', "Enable comparison mode", CmdLineMode::Headless},
 	{POFF(bench), CmdParamType::Bool, "bench", 'b', "Enable benchmark mode", CmdLineMode::Headless},
+	{POFF(realtime), CmdParamType::Bool, "realtime", '\0', "Pace headless execution to real time for network tests", CmdLineMode::Headless},
+	{POFF(tekken6RollbackCoreProbe), CmdParamType::String, "tekken6-rollback-core-probe", '\0', "Opt in to the verified Tekken 6 localhost core experiment; write JSON to FILE", CmdLineMode::Both},
+	{POFF(tekken6RollbackAuditOnly), CmdParamType::Bool, "tekken6-rollback-audit-only", '\0', "Observe a native Tekken 6 baseline without rollback; requires --tekken6-rollback-core-probe", CmdLineMode::Both},
+	{POFF(tekken6RollbackAuditReset), CmdParamType::Bool, "tekken6-rollback-audit-reset", '\0', "Observe a native reset after the baseline; requires --tekken6-rollback-audit-only", CmdLineMode::Both},
+	{POFF(tekken6RollbackCoreFrames), CmdParamType::Int, "tekken6-rollback-core-frames", '\0', "Bound the localhost continuous experiment to 600..3600 frames; requires --tekken6-rollback-core-probe", CmdLineMode::Both},
+	{POFF(tekken6RollbackCoreStart), CmdParamType::Int, "tekken6-rollback-core-start", '\0', "Hold at a planned native starting sequence (240..1200); requires the localhost core experiment", CmdLineMode::Both},
+	{POFF(tekken6RollbackOneFrame), CmdParamType::String, "tekken6-rollback-one-frame", '\0', "Owned localhost 1F experiment: fresh 32-hex attempt ID, ':', peer-port file; requires a planned core start", CmdLineMode::Both},
+	{POFF(tekken6RollbackRoundDrainProbe), CmdParamType::Bool, "tekken6-rollback-round-drain-probe", '\0', "Hold the first post-round cut and check confirmations on an owned automatic relay pair, then stop", CmdLineMode::Both},
+	{POFF(tekken6RollbackRoundRetireProbe), CmdParamType::Bool, "tekken6-rollback-round-retire-probe", '\0', "Retire a confirmed owned relay round and stop before the native queue reset", CmdLineMode::Both},
+	{POFF(tekken6RollbackRoundResumeProbe), CmdParamType::Bool, "tekken6-rollback-round-resume-probe", '\0', "Negotiate a fresh wire epoch and rearm after an owned confirmed relay round", CmdLineMode::Both},
+	{POFF(tekken6RollbackTerminalProbe), CmdParamType::Bool, "tekken6-rollback-terminal-probe", '\0', "Replay a confirmed native reset tail, then stop; requires the localhost core experiment", CmdLineMode::Both},
+	{POFF(pdpReplayProbe), CmdParamType::String, "pdp-replay-probe", '\0', "Test an owned Tekken online checkpoint and write JSON to FILE", CmdLineMode::Headless},
+	{POFF(pdpGgpoProbe), CmdParamType::String, "pdp-ggpo-probe", '\0', "Test GGPO correction of recorded native Tekken online updates", CmdLineMode::Headless},
+	{POFF(pdpGgpoBoundaryProbe), CmdParamType::String, "pdp-ggpo-boundary-probe", '\0', "Test native GGPO correction at internal CPU execution cuts without debugger stops", CmdLineMode::Headless},
+	{POFF(pdpGgpoShadowProbe), CmdParamType::String, "pdp-ggpo-shadow-probe", '\0', "Test native GGPO correction using separate simulation input queues", CmdLineMode::Headless},
+	{POFF(pdpGgpoContinuousProbe), CmdParamType::String, "pdp-ggpo-continuous-probe", '\0', "Test a continuous native GGPO session on an owned localhost pair", CmdLineMode::Headless},
+	{POFF(pdpGgpoLiveControllerProbe), CmdParamType::String, "pdp-ggpo-live-controller-probe", '\0', "Test retained local controls during a native missing-input GGPO correction", CmdLineMode::Headless},
+	{POFF(pdpGgpoLiveShadowProbe), CmdParamType::String, "pdp-ggpo-live-shadow-probe", '\0', "Test a native missing-input wait bypass and GGPO correction in an owned private fight", CmdLineMode::Headless},
 	{POFF(oldAtrac), CmdParamType::Bool, "old-atrac", '\0', "Use old ATRAC decoder"},
 	{POFF(log), CmdParamType::String, "log", '\0', "Output log to FILE", CmdLineMode::Application},
 	{POFF(enableLogging), CmdParamType::Bool, "log", '\0', "Full log output, not just emulated printfs", CmdLineMode::Headless},
@@ -511,6 +530,42 @@ CommandLineParseResult CommandLineOptions::Parse(int argc, const char *argv[], C
 		i++;
 	}
 
+	if (tekken6RollbackCoreProbe && (tekken6RollbackCoreProbe->empty() || pdpReplayProbe || pdpGgpoProbe ||
+		pdpGgpoBoundaryProbe || pdpGgpoShadowProbe || pdpGgpoLiveShadowProbe || pdpGgpoLiveControllerProbe || pdpGgpoContinuousProbe)) {
+		PRINT_STDERR("Error: The Tekken 6 core experiment requires a report path and exclusive input-cut ownership.\n");
+		return CommandLineParseResult::Error;
+	}
+	if (tekken6RollbackAuditOnly.value_or(false) && !tekken6RollbackCoreProbe) {
+		PRINT_STDERR("Error: The native Tekken audit requires --tekken6-rollback-core-probe.\n");
+		return CommandLineParseResult::Error;
+	}
+	if (tekken6RollbackAuditReset.value_or(false) && !tekken6RollbackAuditOnly.value_or(false)) {
+		PRINT_STDERR("Error: The native reset audit requires --tekken6-rollback-audit-only.\n");
+		return CommandLineParseResult::Error;
+	}
+	if (tekken6RollbackCoreFrames && (!tekken6RollbackCoreProbe || tekken6RollbackAuditOnly.value_or(false) ||
+		*tekken6RollbackCoreFrames < 600 || *tekken6RollbackCoreFrames > 3600)) {
+		PRINT_STDERR("Error: The continuous frame target requires a core report, no native audit, and 600..3600 frames.\n");
+		return CommandLineParseResult::Error;
+	}
+	if (tekken6RollbackTerminalProbe.value_or(false) && (!tekken6RollbackCoreProbe || tekken6RollbackAuditOnly.value_or(false))) {
+		PRINT_STDERR("Error: The terminal replay probe requires a core report and cannot run with native audit.\n");
+		return CommandLineParseResult::Error;
+	}
+	if (tekken6RollbackCoreStart && (!tekken6RollbackCoreProbe || tekken6RollbackAuditOnly.value_or(false) ||
+		*tekken6RollbackCoreStart < 240 || *tekken6RollbackCoreStart > 1200)) {
+		PRINT_STDERR("Error: Planned native startup requires a core report, no audit, and a sequence in 240..1200.\n");
+		return CommandLineParseResult::Error;
+	}
+	if (tekken6RollbackOneFrame) {
+		std::array<uint8_t, 16> session;
+		std::string controlPath;
+		if (!tekken6RollbackCoreStart || !tekken6RollbackCoreProbe || tekken6RollbackAuditOnly.value_or(false) ||
+			!GGPORollback::ParseDelayControlOption(*tekken6RollbackOneFrame, &session, &controlPath)) {
+			PRINT_STDERR("Error: The owned 1F experiment requires a planned core start and a fresh attempt ID/control path.\n");
+			return CommandLineParseResult::Error;
+		}
+	}
 	if (debuggerPort.has_value() && debuggerRunPort.has_value()) {
 		PRINT_STDERR("Error: --debugger and --debugger-run can't be used together.\n");
 		return CommandLineParseResult::Error;
@@ -526,6 +581,16 @@ CommandLineParseResult CommandLineOptions::Parse(int argc, const char *argv[], C
 }
 
 void CommandLineOptions::ApplyToConfig() const {
+	g_Config.sTekken6RollbackCoreProbe = tekken6RollbackCoreProbe.value_or("");
+	g_Config.bTekken6RollbackAuditOnly = tekken6RollbackAuditOnly.value_or(false);
+	g_Config.bTekken6RollbackAuditReset = tekken6RollbackAuditReset.value_or(false);
+	g_Config.iTekken6RollbackCoreFrames = tekken6RollbackCoreFrames.value_or(600);
+	g_Config.iTekken6RollbackCoreStart = tekken6RollbackCoreStart.value_or(0);
+	g_Config.sTekken6RollbackOneFrame = tekken6RollbackOneFrame.value_or("");
+	g_Config.bTekken6RollbackTerminalProbe = tekken6RollbackTerminalProbe.value_or(false);
+	g_Config.bTekken6RollbackRoundResumeProbe = tekken6RollbackRoundResumeProbe.value_or(false);
+	g_Config.bTekken6RollbackRoundRetireProbe = tekken6RollbackRoundRetireProbe.value_or(false) || g_Config.bTekken6RollbackRoundResumeProbe;
+	g_Config.bTekken6RollbackRoundDrainProbe = tekken6RollbackRoundDrainProbe.value_or(false) || g_Config.bTekken6RollbackRoundRetireProbe;
 	if (fullscreen.has_value()) {
 		g_Config.bFullScreen = fullscreen.value();
 		g_Config.DoNotSaveSetting(&g_Config.bFullScreen);

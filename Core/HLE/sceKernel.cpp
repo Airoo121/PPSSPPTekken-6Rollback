@@ -240,8 +240,9 @@ void __KernelShutdown()
 	kernelRunning = false;
 }
 
-void __KernelDoState(PointerWrap &p)
+void __KernelDoState(PointerWrap &p, const AdhocPdpEffectWindow *pdpWindow, const std::function<void(const char *)> *stageMarker)
 {
+	auto mark = [&](const char *name) { if (stageMarker) (*stageMarker)(name); };
 	{
 		auto s = p.Section("Kernel", 1, 2);
 		if (!s)
@@ -249,6 +250,7 @@ void __KernelDoState(PointerWrap &p)
 
 		Do(p, kernelRunning);
 		kernelObjects.DoState(p);
+		mark("kernel_objects");
 
 		if (s >= 2)
 			Do(p, registeredExitCbId);
@@ -267,11 +269,14 @@ void __KernelDoState(PointerWrap &p)
 		__KernelVTimerDoState(p);
 		__KernelEventFlagDoState(p);
 		__KernelMbxDoState(p);
-		__KernelModuleDoState(p);
+		mark("kernel_before_module");
+		__KernelModuleDoState(p, stageMarker);
+		mark("kernel_module");
 		__KernelMsgPipeDoState(p);
 		__KernelMutexDoState(p);
 		__KernelSemaDoState(p);
 		__KernelTimeDoState(p);
+		mark("kernel_after_module");
 	}
 
 	{
@@ -293,8 +298,10 @@ void __KernelDoState(PointerWrap &p)
 		__MpegDoState(p);
 		__MpegBaseDoState(p);
 		__VideocodecDoState(p);
-		__NetDoState(p);
-		__NetAdhocDoState(p);
+		mark("hle_before_network");
+		__NetDoState(p, pdpWindow != nullptr);
+		__NetAdhocDoState(p, pdpWindow);
+		mark("hle_network");
 		__PowerDoState(p);
 		__PsmfDoState(p);
 		__PsmfPlayerDoState(p);
@@ -319,6 +326,7 @@ void __KernelDoState(PointerWrap &p)
 		__DmacDoState(p);
 		__UsbCamDoState(p);
 		__NpDrmDoState(p);
+		mark("hle_after_network");
 
 		// IMPORTANT! Add new sections last!
 	}
@@ -331,6 +339,7 @@ void __KernelDoState(PointerWrap &p)
 		__InterruptsDoStateLate(p);
 		__KernelThreadingDoStateLate(p);
 		Reporting::DoState(p);
+		mark("kernel_cleanup");
 	}
 }
 

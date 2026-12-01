@@ -1,6 +1,7 @@
 #pragma once
 
 #include <thread>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 #include <functional>
@@ -775,6 +776,7 @@ public:
 		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
 		if (!clearMask)
 			return;
+		DiscardOverwrittenDrawsForClear(curRenderStep_, clearMask, colorMask, scissorW);
 		GLRRenderData &data = curRenderStep_->commands.push_uninitialized();
 		data.cmd = GLRRenderCommand::CLEAR;
 		data.clear.clearMask = clearMask;
@@ -876,11 +878,26 @@ public:
 		skipGLCalls_ = true;
 	}
 
+	// Submission-thread policy. No emulated GPU commands or cycles are skipped.
+	void SetDiscardOverwrittenDraws(bool enabled) { discardOverwrittenDraws_ = enabled; }
+	u64 GetOverwrittenDrawCount() const { return overwrittenDraws_.load(std::memory_order_relaxed); }
+	u64 GetOverwritingClearCount() const { return overwritingClears_.load(std::memory_order_relaxed); }
+
 	int GetNumSteps() const {
 		return (int)steps_.size();
 	}
 
 private:
+	void DiscardOverwrittenDrawsForClear(GLRStep *step, int clearMask, int colorMask, int scissorW) {
+		if (!discardOverwrittenDraws_) return;
+		const size_t discarded = GLRDiscardDrawsOverwrittenByClear(step, clearMask, colorMask, scissorW);
+		if (discarded) {
+			overwrittenDraws_.fetch_add(discarded, std::memory_order_relaxed);
+			overwritingClears_.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	bool discardOverwrittenDraws_ = false;
+	std::atomic<u64> overwrittenDraws_{0}, overwritingClears_{0};
 	bool Run(GLRRenderThreadTask &task);
 
 	// Bad for performance but sometimes necessary for synchronous CPU readbacks (screenshots and whatnot).

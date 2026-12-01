@@ -525,6 +525,9 @@ void HLEDoState(PointerWrap &p) {
 void HLEShutdown() {
 	hleAfterSyscall = HLE_AFTER_NOTHING;
 	moduleDB.clear();
+	for (auto &call : enqueuedMipsCalls) {
+		delete call.action;
+	}
 	enqueuedMipsCalls.clear();
 	for (auto p : mipsCallActions) {
 		delete p;
@@ -1496,6 +1499,14 @@ const HLEFunction *HLEGetFunctionBeingCalled() {
 		return g_stack[stackSize - 1];
 	}
 	return nullptr;
+}
+
+bool HLEGetImmediateCallState(int *logStackDepth) {
+	if (!logStackDepth || hleAfterSyscall != HLE_AFTER_NOTHING) {
+		return false;
+	}
+	*logStackDepth = g_stackSize;
+	return true;
 }
 
 void hleDoLogInternal(Log t, LogLevel level, u64 res, const char *file, int line, const char *reportTag, const char *reason, const char *formatted_reason) {

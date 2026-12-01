@@ -165,6 +165,27 @@ struct CommandLineOptions {
 	// Headless options
 	std::optional<bool> compare;
 	std::optional<bool> bench;
+	// Pace headless emulated time against the host clock without debugger stops.
+	std::optional<bool> realtime;
+	// Explicit localhost core experiment, shared by app and headless.
+	std::optional<std::string> tekken6RollbackCoreProbe;
+	std::optional<bool> tekken6RollbackAuditOnly;
+	std::optional<bool> tekken6RollbackAuditReset;
+	std::optional<int> tekken6RollbackCoreFrames;
+	std::optional<int> tekken6RollbackCoreStart;
+	std::optional<std::string> tekken6RollbackOneFrame;
+	std::optional<bool> tekken6RollbackTerminalProbe;
+	std::optional<bool> tekken6RollbackRoundDrainProbe;
+	std::optional<bool> tekken6RollbackRoundRetireProbe;
+	std::optional<bool> tekken6RollbackRoundResumeProbe;
+	// Owned headless Tekken tests: replay real native input updates and write a report.
+	std::optional<std::string> pdpReplayProbe;
+	std::optional<std::string> pdpGgpoProbe;
+	std::optional<std::string> pdpGgpoBoundaryProbe;
+	std::optional<std::string> pdpGgpoShadowProbe;
+	std::optional<std::string> pdpGgpoLiveShadowProbe;
+	std::optional<std::string> pdpGgpoLiveControllerProbe;
+	std::optional<std::string> pdpGgpoContinuousProbe;
 	std::optional<bool> verbose;
 	// Two independent limits on a headless run, either or both may be set - whichever is reached
 	// first stops it. Wall-clock is what CI wants (a test that hangs must not hang the machine);

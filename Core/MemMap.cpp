@@ -22,10 +22,13 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 
 #include "Common/CommonTypes.h"
 #include "Common/MemArena.h"
+#include "Common/MemoryUtil.h"
+#include "Core/RollbackWriteTracker.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 
@@ -318,7 +321,7 @@ void MemoryMap_Shutdown() {
 
 // On some 32 bit platforms (like old Android, old iOS, etc.), there are/were restrictions on memory map sizes.
 // This particular size I can't find any sources for though.
-static const int MAX_MMAP_SIZE = 31 * 1024 * 1024;
+static const int MAX_MMAP_SIZE = (int)RAM_VIEW_BYTES;
 
 // Every size we actually use (32MB, 64MB, and the 76MB remasters) is a whole number of megabytes.
 static bool IsPlausibleMemorySize(u32 size) {
@@ -362,7 +365,7 @@ bool Reinit() {
 	return success;
 }
 
-static void DoMemoryVoid(PointerWrap &p, uint32_t start, uint32_t size) {
+static void DoMemoryVoid(PointerWrap &p, uint32_t start, uint32_t size, bool useParallelCopy, const StateMemoryCopy *stateCopy) {
 	uint8_t *d = GetPointerWriteOrException(start);
 	uint8_t *&storage = *p.ptr;
 
@@ -374,12 +377,26 @@ static void DoMemoryVoid(PointerWrap &p, uint32_t start, uint32_t size) {
 		return;
 	}
 
+	// This optimized copy bypasses DoVoid, so reserve/check its output first.
+	if (!p.CheckWrite(size)) return;
 	switch (p.mode) {
 	case PointerWrap::MODE_READ:
-		ParallelMemcpy(&g_threadManager, d, storage, size);
+		if (stateCopy) {
+			if (!stateCopy->copy || !stateCopy->copy(stateCopy->context, d, storage, size)) {
+				p.SetError(PointerWrap::ERROR_FAILURE);
+				return;
+			}
+		} else if (useParallelCopy) ParallelMemcpy(&g_threadManager, d, storage, size);
+		else memcpy(d, storage, size);
 		break;
 	case PointerWrap::MODE_WRITE:
-		ParallelMemcpy(&g_threadManager, storage, d, size);
+		if (stateCopy) {
+			if (!stateCopy->copy || !stateCopy->copy(stateCopy->context, storage, d, size)) {
+				p.SetError(PointerWrap::ERROR_FAILURE);
+				return;
+			}
+		} else if (useParallelCopy) ParallelMemcpy(&g_threadManager, storage, d, size);
+		else memcpy(storage, d, size);
 		break;
 	case PointerWrap::MODE_MEASURE:
 		// Nothing to do here.
@@ -396,7 +413,7 @@ static void DoMemoryVoid(PointerWrap &p, uint32_t start, uint32_t size) {
 	storage += size;
 }
 
-void DoState(PointerWrap &p) {
+void DoState(PointerWrap &p, bool useParallelCopy, const StateMemoryCopy *stateCopy) {
 	auto s = p.Section("Memory", 1, 3);
 	if (!s)
 		return;
@@ -442,10 +459,10 @@ void DoState(PointerWrap &p) {
 		}
 	}
 
-	DoMemoryVoid(p, PSP_GetKernelMemoryBase(), g_MemorySize);
+	DoMemoryVoid(p, PSP_GetKernelMemoryBase(), g_MemorySize, useParallelCopy, stateCopy);
 	p.DoMarker("RAM");
 
-	DoMemoryVoid(p, PSP_GetVidMemBase(), VRAM_SIZE);
+	DoMemoryVoid(p, PSP_GetVidMemBase(), VRAM_SIZE, useParallelCopy, stateCopy);
 	p.DoMarker("VRAM");
 	DoArray(p, m_pPhysicalScratchPad, SCRATCHPAD_SIZE);
 	p.DoMarker("ScratchPad");
@@ -453,6 +470,8 @@ void DoState(PointerWrap &p) {
 
 void Shutdown() {
 	CoreShutdownLock coreLock = Core_LockAgainstShutdown();
+	// Never leave RAM pages read-only (or a view pointer) behind an unmap.
+	RollbackWriteTracker::Global().Detach();
 	u32 flags = 0;
 	MemoryMap_Shutdown();
 	base = nullptr;
@@ -461,6 +480,35 @@ void Shutdown() {
 
 bool IsActive() {
 	return base != nullptr;
+}
+
+static thread_local std::vector<InstructionRead> *instructionReads;
+static thread_local u64 instructionReadGeneration, instructionReadSerial;
+struct RecentInstructionRead { InstructionRead read{}; u64 generation = 0; };
+static thread_local std::array<RecentInstructionRead, 256> recentInstructionReads;
+InstructionReadScope::InstructionReadScope(std::vector<InstructionRead> *reads) : previous_(instructionReads), previousGeneration_(instructionReadGeneration) {
+	instructionReads = reads;
+	instructionReadGeneration = ++instructionReadSerial;
+	if (!instructionReadGeneration) {
+		for (auto &recent : recentInstructionReads) recent.generation = 0;
+		instructionReadGeneration = ++instructionReadSerial;
+	}
+}
+InstructionReadScope::~InstructionReadScope() { instructionReads = previous_; instructionReadGeneration = previousGeneration_; }
+void RejectInstructionReadProof() {
+	if (instructionReads) instructionReads->clear();
+	instructionReads = nullptr;
+}
+static Opcode RecordInstructionRead(u32 address, bool resolveReplacements, Opcode op) {
+	if (instructionReads) {
+		auto &recent = recentInstructionReads[((address >> 2) ^ (resolveReplacements ? 127 : 0)) & 255];
+		if (recent.generation == instructionReadGeneration && recent.read.address == address &&
+			recent.read.value == op.encoding && recent.read.resolveReplacements == resolveReplacements) return op;
+		if (!instructionReads->capacity()) instructionReads->reserve(32);
+		instructionReads->push_back({address, op.encoding, resolveReplacements});
+		recent = {{address, op.encoding, resolveReplacements}, instructionReadGeneration};
+	}
+	return op;
 }
 
 static Opcode Read_Instruction(u32 address, bool resolveReplacements, Opcode inst) {
@@ -510,13 +558,13 @@ Opcode Read_Instruction(u32 address, bool resolveReplacements) {
 	}
 
 	Opcode inst = Opcode(ReadUnchecked_U32(address));
-	return Read_Instruction(address, resolveReplacements, inst);
+	return RecordInstructionRead(address, resolveReplacements, Read_Instruction(address, resolveReplacements, inst));
 }
 
 Opcode ReadUnchecked_Instruction(u32 address, bool resolveReplacements) {
 	_dbg_assert_((address & 3) == 0);
 	Opcode inst = Opcode(ReadUnchecked_U32(address));
-	return Read_Instruction(address, resolveReplacements, inst);
+	return RecordInstructionRead(address, resolveReplacements, Read_Instruction(address, resolveReplacements, inst));
 }
 
 // WARNING! Caller checks that address is valid!
@@ -524,17 +572,39 @@ Opcode Read_Opcode_JIT(u32 address) {
 	_dbg_assert_(Memory::IsValid4AlignedAddress(address));
 	Opcode inst = Opcode(ReadUnchecked_U32(address));
 	// No mutex around jit access here, but we assume caller has if necessary.
-	if (MIPS_IS_RUNBLOCK(inst.encoding) && MIPSComp::jit) {
-		return MIPSComp::jit->GetOriginalOp(inst);
-	} else {
-		return inst;
-	}
+	if (MIPS_IS_RUNBLOCK(inst.encoding) && MIPSComp::jit) inst = MIPSComp::jit->GetOriginalOp(inst);
+	return RecordInstructionRead(address, false, inst);
 }
 
 // WARNING! No checks!
 void Write_Opcode_JIT(const u32 address, const Opcode& _Value) {
 	_dbg_assert_((address & 3) == 0);
-	Memory::WriteUnchecked_U32(_Value.encoding, address);
+	WriteMarkerUnchecked_U32(_Value.encoding, address);
+}
+
+bool ProtectRamRange(void *host, size_t bytes, bool writable) {
+	if (!base || !host || !bytes) return false;
+	uint8_t *at = (uint8_t *)host;
+	const uintptr_t first = (uintptr_t)at - (uintptr_t)base;
+	// Offset into RAM within its mirror (0x08000000 | 0x40000000 / 0x80000000 bits).
+	if ((first & 0x3FFFFFFF) < 0x08000000) return false;
+	size_t done = 0;
+	bool ok = true;
+	while (done < bytes) {
+		const size_t ramOffset = (size_t)((((uintptr_t)(at + done) - (uintptr_t)base) & 0x3FFFFFFF) - 0x08000000);
+		const size_t chunk = std::min(bytes - done, (size_t)RAM_VIEW_BYTES - ramOffset % RAM_VIEW_BYTES);
+		ok = ProtectMemoryPages(at + done, chunk, writable ? (MEM_PROT_READ | MEM_PROT_WRITE) : MEM_PROT_READ) && ok;
+		done += chunk;
+	}
+	return ok;
+}
+
+void WriteMarkerUnchecked_U32(u32 value, u32 address) {
+	if (!RollbackWriteTracker::Global().Attached()) {
+		Memory::WriteUnchecked_U32(value, address);
+		return;
+	}
+	RollbackWriteTracker::Global().MarkerWrite32((uint32_t *)GetPointerWriteUnchecked(address), value);
 }
 
 void Memset(const u32 addr, const u8 value, const u32 size, const char *tag) {

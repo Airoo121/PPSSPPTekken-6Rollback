@@ -72,6 +72,52 @@ void atrac3p_free(ATRAC3PContext *ctx)
     av_freep(&ctx);
 }
 
+template <typename T>
+static bool copy_history_pointer(T *&dst, const T *src, const T *src0, const T *src1, T *dst0, T *dst1) {
+    if (src == src0) {
+        dst = dst0;
+        return true;
+    }
+    if (src == src1) {
+        dst = dst1;
+        return true;
+    }
+    return false;
+}
+
+bool atrac3p_copy_state(ATRAC3PContext *dst, const ATRAC3PContext *src) {
+    if (!dst || !src || dst->num_channel_blocks != src->num_channel_blocks ||
+        memcmp(dst->channel_blocks, src->channel_blocks, sizeof(src->channel_blocks)) != 0)
+        return false;
+    // Transform tables belong to the destination. Bitreaders refer to the last
+    // compressed input and are initialized by the next decode, so do not copy them.
+    dst->block_align = src->block_align;
+    memcpy(dst->samples, src->samples, sizeof(src->samples));
+    memcpy(dst->mdct_buf, src->mdct_buf, sizeof(src->mdct_buf));
+    memcpy(dst->time_buf, src->time_buf, sizeof(src->time_buf));
+    memcpy(dst->outp_buf, src->outp_buf, sizeof(src->outp_buf));
+    for (int i = 0; i < src->num_channel_blocks; ++i) {
+        const auto &s = src->ch_units[i];
+        auto &d = dst->ch_units[i];
+        d = s;
+        for (int ch = 0; ch < 2; ++ch) {
+            const auto &sc = s.channels[ch];
+            auto &dc = d.channels[ch];
+            if (!copy_history_pointer(dc.wnd_shape, sc.wnd_shape, sc.wnd_shape_hist[0], sc.wnd_shape_hist[1], dc.wnd_shape_hist[0], dc.wnd_shape_hist[1]) ||
+                !copy_history_pointer(dc.wnd_shape_prev, sc.wnd_shape_prev, sc.wnd_shape_hist[0], sc.wnd_shape_hist[1], dc.wnd_shape_hist[0], dc.wnd_shape_hist[1]) ||
+                !copy_history_pointer(dc.gain_data, sc.gain_data, sc.gain_data_hist[0], sc.gain_data_hist[1], dc.gain_data_hist[0], dc.gain_data_hist[1]) ||
+                !copy_history_pointer(dc.gain_data_prev, sc.gain_data_prev, sc.gain_data_hist[0], sc.gain_data_hist[1], dc.gain_data_hist[0], dc.gain_data_hist[1]) ||
+                !copy_history_pointer(dc.tones_info, sc.tones_info, sc.tones_info_hist[0], sc.tones_info_hist[1], dc.tones_info_hist[0], dc.tones_info_hist[1]) ||
+                !copy_history_pointer(dc.tones_info_prev, sc.tones_info_prev, sc.tones_info_hist[0], sc.tones_info_hist[1], dc.tones_info_hist[0], dc.tones_info_hist[1]))
+                return false;
+        }
+        if (!copy_history_pointer(d.waves_info, s.waves_info, &s.wave_synth_hist[0], &s.wave_synth_hist[1], &d.wave_synth_hist[0], &d.wave_synth_hist[1]) ||
+            !copy_history_pointer(d.waves_info_prev, s.waves_info_prev, &s.wave_synth_hist[0], &s.wave_synth_hist[1], &d.wave_synth_hist[0], &d.wave_synth_hist[1]))
+            return false;
+    }
+    return true;
+}
+
 static int set_channel_params(ATRAC3PContext *ctx, int channels) {
     memset(ctx->channel_blocks, 0, sizeof(ctx->channel_blocks));
     switch (channels) {

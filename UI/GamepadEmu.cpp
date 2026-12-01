@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <cmath>
 
 #include "Common/Data/Color/RGBAUtil.h"
 #include "Common/Data/Text/I18n.h"
@@ -33,6 +34,7 @@
 #include "Core/HLE/sceCtrl.h"
 #include "Core/ControlMapper.h"
 #include "UI/GamepadEmu.h"
+#include "Core/Capture/Capture.h"
 
 const float TOUCH_SCALE_FACTOR = 1.5f;
 
@@ -211,6 +213,73 @@ void MultiTouchButton::Draw(UIContext &dc) {
 	if (img_ == ImageID("I_FAST_FORWARD_LINE"))
 		x += 2.0f * scale;
 	dc.Draw()->DrawImageRotated(img_, x, y, scale, angle_ * (M_PI * 2 / 360.0f), color);
+}
+
+CaptureButton::CaptureButton(Kind kind, std::string_view key, ImageID bgImg, float scale, UI::LayoutParams *layoutParams)
+	: MultiTouchButton(key, bgImg, bgImg, kind == Kind::REPLAY ? ImageID("I_ROTATE_LEFT") : ImageID::invalid(), scale, layoutParams), kind_(kind) {
+}
+
+bool CaptureButton::Touch(const TouchInput &input) {
+	const bool lastDown = pointerDownMask_ != 0;
+	const bool retval = MultiTouchButton::Touch(input);
+	const bool down = pointerDownMask_ != 0;
+	if (down && !lastDown) {
+		pressedAt_ = time_now_d();
+		if (kind_ == Kind::REPLAY)
+			Capture::SaveReplay();
+		else
+			Capture::ToggleRecording();
+	}
+	return retval;
+}
+
+bool CaptureButton::IsDownVisually() const {
+	return pointerDownMask_ != 0;
+}
+
+void CaptureButton::Draw(UIContext &dc) {
+	const Capture::Status status = Capture::GetStatus();
+	float opacity = kind_ == Kind::REPLAY ? g_Config.fCaptureReplayButtonOpacity : g_Config.fCaptureRecordButtonOpacity;
+	// Follow the touch controls' auto-hide only while they are shown.
+	if (g_Config.bShowTouchControls)
+		opacity *= std::min(1.0f, g_gamepadOpacity / std::max(0.01f, g_Config.iTouchButtonOpacity / 100.0f));
+	const bool available = kind_ == Kind::REPLAY ? (status.supported && status.replayReady) : status.supported;
+	if (!available)
+		opacity *= 0.45f;  // Disabled appearance.
+	if (opacity <= 0.01f)
+		return;
+
+	float scale = scale_;
+	if (IsDownVisually())
+		scale *= TOUCH_SCALE_FACTOR;
+	const float x = bounds_.centerX();
+	const float y = bounds_.centerY();
+	const ImageID bg = g_Config.iTouchButtonStyle ? ImageID("I_ROUND_LINE") : ImageID("I_ROUND");
+	const bool active = kind_ == Kind::RECORD && (status.recording || status.recordingPending);
+	uint32_t bgColor = colorAlpha(active ? 0x3030E0 : GetButtonColor(), opacity);
+	dc.Draw()->DrawImageRotated(bg, x, y, scale, 0.0f, bgColor, false);
+
+	const uint32_t white = colorAlpha(0xFFFFFF, opacity);
+	if (kind_ == Kind::REPLAY) {
+		// Brief green flash after a save.
+		const bool flash = time_now_d() - pressedAt_ < 0.6 && available;
+		dc.Draw()->DrawImageRotated(ImageID("I_ROTATE_LEFT"), x, y, scale * 0.9f, 0.0f, flash ? colorAlpha(0x40E040, opacity) : white);
+	} else {
+		// Recording circle: red dot, pulsing while recording.
+		float radius = 13.0f * scale;
+		uint32_t dot = 0x2D2DE6;  // Red (BGR)
+		float a = opacity;
+		if (active)
+			a *= 0.65f + 0.35f * (float)fabs(sin(time_now_d() * 3.0));
+		// Untextured, or the circle samples the atlas and comes out speckled.
+		dc.Flush();
+		dc.BeginNoTex();
+		dc.Draw()->FillCircle(x, y, radius, 24, colorAlpha(active ? 0xFFFFFF : dot, a));
+		if (active)
+			dc.Draw()->FillCircle(x, y, radius * 0.55f, 24, colorAlpha(dot, a));
+		dc.Flush();
+		dc.Begin();
+	}
 }
 
 bool BoolButton::Touch(const TouchInput &input) {
@@ -847,6 +916,10 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 	const float screenBottom = portrait ? (yres - yres * 0.13f) : yres;
 
 	auto initTouchPos = [=](ConfigTouchPos *touch, float x, float y, float extraScale = 1.0f) {
+		// Before the first layout the screen size can still be zero; placing a
+		// button then would store inf/NaN for good. Wait for a real size.
+		if (xres <= 0.0f || yres <= 0.0f)
+			return;
 		if (touch->x == -1.0f || touch->y == -1.0f) {
 			touch->x = x / xres;
 			touch->y = std::max(y, 20.0f * globalScale) / yres;
@@ -870,6 +943,17 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 	}
 
 	initTouchPos(&config->touchPauseKey, Pause_button_center_X, Pause_button_center_Y, 0.8f);
+
+	// Video capture buttons: top right of the pause button. Repair positions an
+	// earlier test build stored as inf (placed while the screen size was zero).
+	for (ConfigTouchPos *pos : { &config->touchCaptureReplayKey, &config->touchCaptureRecordKey }) {
+		if (!std::isfinite(pos->x) || !std::isfinite(pos->y) || pos->x < 0.0f || pos->x > 1.0f || pos->y < 0.0f || pos->y > 1.0f) {
+			pos->x = -1.0f;
+			pos->y = -1.0f;
+		}
+	}
+	initTouchPos(&config->touchCaptureReplayKey, Pause_button_center_X + 100.0f * scale, Pause_button_center_Y, 0.8f);
+	initTouchPos(&config->touchCaptureRecordKey, Pause_button_center_X + 170.0f * scale, Pause_button_center_Y, 0.8f);
 
 	// PSP buttons (triangle, circle, square, cross)---------------------
 	// space between the PSP buttons (triangle, circle, square and cross)
@@ -995,9 +1079,27 @@ UI::ViewGroup *CreatePadLayout(const TouchControlConfig &config, float xres, flo
 GamepadEmuView::GamepadEmuView(const TouchControlConfig &config, float xres, float yres, bool *pause, ControlMapper *controlMapper, UI::LayoutParams *layoutParams)
 	: UI::AnchorLayout(layoutParams)
 {
+	auto addCaptureButtons = [&]() {
+		using namespace UI;
+		const ImageID roundImg = g_Config.iTouchButtonStyle ? ImageID("I_ROUND_LINE") : ImageID("I_ROUND");
+		auto lp = [&](const ConfigTouchPos &touch) {
+			return new AnchorLayoutParams(touch.x * xres, touch.y * yres, NONE, NONE, Centering::Both);
+		};
+		if (g_Config.bCaptureInstantReplay && g_Config.bCaptureShowReplayButton && config.touchCaptureReplayKey.show)
+			Add(new CaptureButton(CaptureButton::Kind::REPLAY, "Save Instant Replay", roundImg, config.touchCaptureReplayKey.scale, lp(config.touchCaptureReplayKey)));
+		if (g_Config.bCaptureShowRecordButton && config.touchCaptureRecordKey.show)
+			Add(new CaptureButton(CaptureButton::Kind::RECORD, "Start/Stop Recording", roundImg, config.touchCaptureRecordKey.scale, lp(config.touchCaptureRecordKey)));
+	};
+
 	if (!g_Config.bShowTouchControls) {
+#if !PPSSPP_PLATFORM(ANDROID) && !PPSSPP_PLATFORM(IOS)
+		// Desktop: the recording buttons can be used without the touch controls.
+		if (g_Config.bCaptureDesktopButtons)
+			addCaptureButtons();
+#endif
 		return;
 	}
+	addCaptureButtons();
 
 	using namespace UI;
 

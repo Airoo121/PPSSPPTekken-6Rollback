@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <algorithm>
 #include <cfloat>
@@ -88,6 +89,23 @@ public:
 
 	// Dispatches the queued-up draws.
 	virtual void Flush() = 0;
+
+	// Tekken 6 rollback replay: an update that is followed by another replayed
+	// update is never presented, so its queued draws can be dropped before
+	// vertex decode, texture apply and backend submission. GE cycle estimates
+	// are made in Execute_Prim before this point, so emulated timing and RAM
+	// are unchanged. Clears are kept: the clear-to-RAM hack writes guest memory.
+	bool DiscardRollbackReplayFlush() {
+		if ((!g_discardRollbackReplayDraws.load(std::memory_order_relaxed) && !g_discardRollbackLiveDraws.load(std::memory_order_relaxed)) ||
+			gstate.isModeClear()) return false;
+		ResetAfterDrawInline();
+		g_discardedRollbackReplayFlushes.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	static std::atomic<bool> g_discardRollbackReplayDraws;
+	// Live frame that adaptive drawing will not present (slow device).
+	static std::atomic<bool> g_discardRollbackLiveDraws;
+	static std::atomic<uint64_t> g_discardedRollbackReplayFlushes;
 
 	// This would seem to be unnecessary now, but is still required for splines/beziers to work in the software backend since SubmitPrim
 	// is different. Should probably refactor that.

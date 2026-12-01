@@ -195,6 +195,9 @@ DisableHLEFlags HLEGetUnavailableDisableFlags();
 void HLEDoState(PointerWrap &p);
 void HLEShutdown();
 const HLEFunction *HLEGetFunctionBeingCalled();
+// Isolated immediate-call replay must reject deferred actions (including GE splits).
+// The log depth lets replay reproduce a return macro's single stack unwind.
+bool HLEGetImmediateCallState(int *logStackDepth);
 size_t HLEFormatLogArgs(const MIPSState *mips, char *message, size_t sz, const char *argmask);
 // Runs a printf-style format string from the emulated program, pulling the varargs out of the PSP's
 // registers and stack. firstVarArg is the index of the first vararg, counting a0 as 0 - so 1 for a

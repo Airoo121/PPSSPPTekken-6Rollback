@@ -211,6 +211,22 @@ void __SasWaitForMix() {
 	}
 }
 
+bool __SasCaptureRollbackState(SasRollbackState *state) {
+	if (!state)
+		return false;
+	__SasWaitForMix();
+	state->instancePresent = sas != nullptr;
+	state->reverb = sas ? sas->CaptureRollbackReverb() : SasReverb::RollbackState{};
+	return true;
+}
+
+bool __SasRestoreRollbackState(const SasRollbackState &state) {
+	__SasWaitForMix();
+	if (state.instancePresent != (sas != nullptr))
+		return false;
+	return !sas || sas->RestoreRollbackReverb(state.reverb);
+}
+
 void __SasShutdown() {
 	__SasDisableThread();
 

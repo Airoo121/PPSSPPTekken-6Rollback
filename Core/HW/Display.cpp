@@ -242,11 +242,11 @@ void DisplayFireVblankStart() {
 	}
 }
 
-void DisplayFireVblankEnd() {
+void DisplayFireVblankEnd(int cyclesLate) {
 	isVblank = 0;
 
 	__IoVblank();
-	__CtrlVblank();
+	__CtrlVblank(cyclesLate);
 }
 
 void DisplayFireFlip() {

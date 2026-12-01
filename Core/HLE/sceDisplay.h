@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #pragma once
+#include <array>
 
 #include "Core/MemMap.h"
 
@@ -37,6 +38,22 @@ void __DisplaySetWasPaused();
 // The frame rate throttling is actually aiming for right now, after fast-forward, the alternative
 // speeds, and the netplay/achievement restrictions have all had their say. 0 means unlimited.
 int __DisplayGetFrameTimingLimit();
+u64 __DisplayRollbackSuppressedPresents();
+// Rollback replay: drop draws of a replayed update that another replayed
+// update follows (never presented). Cleared at any flip outside a replay.
+void __DisplaySetRollbackReplayDrawDiscard(bool discard);
+u64 __DisplayRollbackDiscardedFlushes();
+// Adaptive drawing during live rollback (slow device): activations, frames not
+// drawn or presented, current level + 10 x escalations to level 2, hold in ms.
+std::array<u64, 4> __DisplayRollbackAdaptiveDrawStats();
+// Time sync: live-rollback frame-time factor (1.0..1.5), applied only while
+// rollback is active. CPU owner only.
+void __DisplaySetRollbackSpeedFactor(double factor);
+// The rollback session marks a frame that included a wait for the opponent's input.
+void __DisplayNoteRollbackWait();
+// This device's own achievable game FPS (frames without waits), reported to the opponent.
+double __DisplayRollbackCapabilityFps();
+u64 __DisplayRollbackSkippedWaitFrames();
 
 void Register_sceDisplay_driver();
 void __DisplayWaitForVblanks(const char* reason, int vblanks, bool callbacks = false);

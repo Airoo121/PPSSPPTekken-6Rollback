@@ -124,6 +124,9 @@ struct TouchControlConfig : public ConfigBlock {
 	ConfigTouchPos touchAnalogStick;
 	ConfigTouchPos touchRightAnalogStick;
 	ConfigTouchPos touchPauseKey;
+	// Video Capture & Instant Replay buttons.
+	ConfigTouchPos touchCaptureReplayKey;
+	ConfigTouchPos touchCaptureRecordKey;
 
 	enum { CUSTOM_BUTTON_COUNT = 20 };
 
@@ -232,6 +235,41 @@ public:
 	bool bFastMemory;
 	int iCpuCore;
 	bool bCheckForNewVersion;
+	// Ultra Low-Latency Mode (v1.0.5): present each frame as soon as it is
+	// rendered and do the frame-limiter wait before the next input sample.
+	bool bUltraLowLatency = true;
+	// v1.0.6: with Ultra Low-Latency, hold a fast frame's Present until its
+	// start + the 90th percentile of recent frame work (steady frame pacing).
+	bool bUltraLowLatencySteadyPresent = true;
+	// v1.0.5: slow frames up to 20% just before the rollback prediction limit
+	// instead of freezing at it (network spikes).
+	bool bRollbackSoftPacing = true;
+	// v1.0.5: Android rollback replays save a checkpoint every N frames
+	// (4 = default, 2 = original). Live play stays at 2. The PC saves every
+	// second frame in its own checkpoint mode and does not use this.
+	int iRollbackReplayCheckpointStride = 4;
+	// v1.0.5: checkpoints only while predicting the opponent (Android since
+	// v1.0.3; now the PC too). Off = the PC's old every-second-frame capture.
+	bool bRollbackDemandCheckpoints = true;
+	// v1.0.6: a rollback failure mid-match ends the match (both games see a
+	// disconnect) instead of stopping emulation (back to the PPSSPP menu).
+	bool bRollbackEndMatchOnFailure = true;
+	// v1.0.6 measurement only: compare each rollback checkpoint's RAM with the
+	// previous one and count changed 4 KiB pages (costs an extra compare).
+	bool bRollbackMeasureDirtyPages = false;
+	// v1.0.6: track written RAM blocks between rollback checkpoints
+	// (Core/RollbackWriteTracker.h): partial checkpoint copies and masked
+	// restores. On by default since 2026-11-13 (PC vs Samsung: 7 rounds in
+	// sync, 0 missed pages in self-checked runs, Samsung rollback RAM restore
+	// ~15 -> ~5.7 ms). Set False in the ini to go back to full copies.
+	bool bRollbackWriteTracking = true;
+	// Write-tracking block size in KiB (rounded up to a power of two, min the OS
+	// page, max 256). 16: one fault per clustered write instead of several.
+	int iRollbackWriteTrackingBlockKB = 16;
+	// v1.0.6: rollback restores leave PSP code blocks that differ from the
+	// checkpoint only by verified JIT tags untouched, and skip re-proving the
+	// JIT blocks inside them (Core/RollbackRestoreSkip.h).
+	bool bRollbackKeepUnchangedCode = true;
 	bool bWow64WarningDismissed;
 	bool bForceLagSync;
 	bool bFuncReplacements;
@@ -586,6 +624,15 @@ public:
 	bool bEncryptSave;
 
 	// Networking
+	// Network test simulator for relay sends (RollbackPSPTekken v1.0.5 spike
+	// tests). All 0 = off. Every NetSimPeriodSeconds, for NetSimSpikeSeconds,
+	// sends wait NetSimSpikeMs more on top of the always-on NetSimBaseMs;
+	// NetSimLossPermille of them act like a lost-and-resent TCP segment.
+	int iNetSimBaseMs = 0;
+	int iNetSimSpikeMs = 0;
+	int iNetSimSpikeSeconds = 5;
+	int iNetSimPeriodSeconds = 30;
+	int iNetSimLossPermille = 0;
 	bool bEnableAdhocServer;
 	std::string sProAdhocServer;
 	int iAdhocServerRelayMode;
@@ -601,6 +648,8 @@ public:
 	std::vector<std::string> vCustomAdhocServerListWithRelay;
 
 	bool bEnableWlan;
+	bool bEnableTekken6Rollback = false;
+	bool bTekken6RollbackVerifyCorrections = false;  // Extra independent replay; normal play uses one correction.
 	std::map<std::string, std::string> mHostToAlias;  // Local DNS database stored in ini file
 	bool bEnableUPnP;
 	bool bUPnPUseOriginalPort;
@@ -610,6 +659,19 @@ public:
 	int iWlanAdhocChannel;
 	bool bWlanPowerSave;
 	bool bEnableNetworkChat;
+	bool bShowRollbackStats;  // Legacy on/off; migrated once into iRollbackStatsPosition.
+	int iRollbackStatsPosition;  // RollbackStatsPosition: 0 = off.
+	int iRollbackProfile;  // 0 Standard, 1 Prioritize Response, 2 Prioritize Fluidity.
+	std::string sTekken6RollbackCoreProbe;  // Explicit launch-only localhost experiment.
+	bool bTekken6RollbackAuditOnly = false;  // Launch-only native baseline, no rollback.
+	bool bTekken6RollbackAuditReset = false;  // Observe a native reset and resumed inputs.
+	int iTekken6RollbackCoreFrames = 600;  // Launch-only bounded continuous target.
+	int iTekken6RollbackCoreStart = 0;  // Launch-only common native origin; 0 is automatic.
+	std::string sTekken6RollbackOneFrame;  // Launch-only owned 1F startup control; empty disables.
+	bool bTekken6RollbackTerminalProbe = false;  // Launch-only confirmed reset-tail replay.
+	bool bTekken6RollbackRoundDrainProbe = false;  // Launch-only owned relay round-tail observation.
+	bool bTekken6RollbackRoundRetireProbe = false;  // Stop at the native reset after confirmed retirement.
+	bool bTekken6RollbackRoundResumeProbe = false;  // Owned fresh-wire-epoch round handover.
 	bool bDontDownloadInfraJson;
 	int iChatButtonPosition;
 	int iChatScreenPosition;
@@ -726,6 +788,35 @@ public:
 	std::string sUpgradeVersion;
 	std::string sDismissedVersion;
 
+	// RollbackPSPTekken update checker (Core/RollbackUpdater.h).
+	std::string sRollbackUpdateLatest;     // Newer release with a package for this device, or empty.
+	uint64_t uRollbackUpdateLastCheck = 0;  // UTC seconds of the last automatic check.
+	std::string sRollbackUpdateFeedUrl;    // Testing only: replaces the GitHub release URL.
+
+	// Video Capture & Instant Replay (Core/Capture/Capture.h).
+	bool bCaptureInstantReplay = false;
+	int iCaptureReplaySeconds = 30;          // 15, 30, 60, 120
+	bool bCaptureShowReplayButton = true;
+	bool bCaptureReplayNotification = true;
+	bool bCaptureShowRecordButton = true;
+	bool bCaptureRecordAudio = true;
+	bool bCaptureRecIndicator = true;
+	bool bCaptureRecTimer = true;
+	bool bCaptureIncludeOverlays = true;     // Record the FPS / net stats overlays too.
+	int iCaptureResolution = 720;            // 480, 720, 1080
+	int iCaptureFps = 30;                    // 30, 60
+	int iCaptureBitrate = 1;                 // 0 low, 1 medium, 2 high, 3 custom
+	int iCaptureCustomBitrateKbps = 8000;
+	std::string sCaptureEncoder;             // Empty = automatic (hardware preferred).
+	bool bCapturePerformanceProtection = true;
+	bool bCaptureAdaptiveQuality = true;
+	bool bCaptureDropCaptureFramesFirst = true;
+	std::string sCaptureDirectory;           // Empty = default (desktop Videos/PPSSPP, Android Movies/PPSSPP); Android: a folder content URI.
+	float fCaptureReplayButtonOpacity = 0.65f;
+	float fCaptureRecordButtonOpacity = 0.65f;
+	bool bCaptureDesktopButtons = true;      // Desktop: show the buttons without touch controls.
+	bool bCaptureKeysDefaulted = false;      // Alt+F10 / Alt+F9 added once for existing key maps.
+
 	void Load(const char *iniFileName = nullptr, const char *controllerIniFilename = nullptr);
 	bool Save(const char *saveReason);
 	void Reload();
@@ -742,6 +833,7 @@ public:
 	void UnloadGameConfig();
 
 	bool HasGameConfig(std::string_view gameId);
+	bool Tekken6RollbackEnabledAtBoot(std::string_view gameId) const;
 	bool IsGameSpecific() const { return !gameId_.empty(); }
 
 	void SetSearchPath(const Path &path);

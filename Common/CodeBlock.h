@@ -59,6 +59,9 @@ private:
 	// A privately used function to set the executable RAM space to something invalid.
 	// For debugging usefulness it should be used to set the RAM to a host specific breakpoint instruction
 	virtual void PoisonMemory(int offset) = 0;
+	// Optional bounded poisoning. False means the implementation cleared the
+	// entire remaining arena; all existing backends retain that safe fallback.
+	virtual bool PoisonMemoryRange(int offset, size_t bytes) { PoisonMemory(offset); return false; }
 
 public:
 	CodeBlock() {}
@@ -69,6 +72,7 @@ public:
 
 	// Call this before you generate any code.
 	void AllocCodeSpace(int size) {
+		poisoned_ = false;
 		region_size = size;
 #if PPSSPP_PLATFORM(SWITCH)
 		Result rc = jitCreate(&jitController, size);
@@ -98,11 +102,33 @@ public:
 		}
 		// If not WX Exclusive, no need to call ProtectMemoryPages because we never change the protection from RWX.
 		PoisonMemory(offset);
+		poisoned_ = true;
+		poisonBegin_ = offset;
 		ResetCodePtr(offset);
 		if (PlatformIsWXExclusive() && offset != 0) {
 			// Need to re-protect the part we didn't clear.
 			ProtectMemoryPages(region, offset, MEM_PROT_READ | MEM_PROT_EXEC);
 		}
+	}
+
+	// After a full clear, unused bytes are already breakpoints. Discard only
+	// the emitted prefix on repeated internal state loads. Compiled blocks and
+	// links must have been retired first. Return the end of modified code.
+	size_t ClearUsedCodeSpace(int offset) {
+		if (!region) return 0;
+		_assert_(offset >= 0 && (size_t)offset <= region_size);
+		const size_t used = T::GetCodePointer() - region;
+		if (!poisoned_ || (size_t)offset < poisonBegin_ || used < (size_t)offset || used > region_size) {
+			ClearCodeSpace(offset);
+			return region_size;
+		}
+		if (PlatformIsWXExclusive())
+			ProtectMemoryPages(region, region_size, MEM_PROT_READ | MEM_PROT_WRITE);
+		const size_t end = PoisonMemoryRange(offset, used - offset) ? used : region_size;
+		ResetCodePtr(offset);
+		if (PlatformIsWXExclusive() && offset != 0)
+			ProtectMemoryPages(region, offset, MEM_PROT_READ | MEM_PROT_EXEC);
+		return end;
 	}
 
 	// BeginWrite/EndWrite assume that we keep appending.
@@ -161,6 +187,7 @@ public:
 		region = nullptr;
 		writableRegion = nullptr;
 		region_size = 0;
+		poisoned_ = false;
 	}
 
 	const u8 *GetCodePtr() const override {
@@ -193,6 +220,8 @@ protected:
 	}
 
 private:
+	bool poisoned_ = false;
+	size_t poisonBegin_ = 0;
 	// Note: this is a readable pointer.
 	const uint8_t *writeStart_ = nullptr;
 	uint8_t *writableRegion = nullptr;

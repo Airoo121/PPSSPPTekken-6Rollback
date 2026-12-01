@@ -66,6 +66,18 @@ class Texture;
 }
 
 struct ShaderInfo;
+
+namespace Capture {
+struct FrameBuffer;
+}
+class PresentationCommon;
+
+// Video capture with overlays: after the game image is rendered into the capture
+// framebuffer, the UI draws the overlays (FPS, net stats) into it and then calls
+// CaptureOverlayFinish() in the same frame to read it back.
+bool CaptureOverlayPending(Draw::Framebuffer **fb, int *w, int *h);
+void CaptureOverlayFinish();
+extern PresentationCommon *g_pendingCapturePresentation;
 class TextureCacheCommon;
 
 enum class OutputFlags {
@@ -197,6 +209,24 @@ protected:
 		int h;
 	};
 	std::vector<PrevFBO> postShaderFBOUsage_;
+
+	// Video Capture & Instant Replay: renders the game image into a small
+	// framebuffer and reads it back without waiting (Vulkan delayed readback).
+	void CaptureFrame();
+	void FinishCapture(Capture::FrameBuffer *frame, int w, int h, int64_t now);
+	void FinishPendingCapture();
+	friend bool CaptureOverlayPending(Draw::Framebuffer **fb, int *w, int *h);
+	friend void CaptureOverlayFinish();
+	Capture::FrameBuffer *pendingCaptureFrame_ = nullptr;
+	int pendingCaptureW_ = 0;
+	int pendingCaptureH_ = 0;
+	int64_t pendingCapturePts_ = 0;
+	Draw::Framebuffer *captureFb_ = nullptr;
+	enum { CAPTURE_SLOTS = 8 };
+	int64_t captureSlotPts_[CAPTURE_SLOTS]{};
+	int captureSlotW_[CAPTURE_SLOTS]{};
+	int captureSlotH_[CAPTURE_SLOTS]{};
+	int64_t lastCapturePts_ = 0;
 
 	// Carry over info between RunPostShaderPasses and CopyToOutput.
 	Draw::Framebuffer *postShaderOutput_ = nullptr;

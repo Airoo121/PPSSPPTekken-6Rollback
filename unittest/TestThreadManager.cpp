@@ -124,11 +124,40 @@ bool TestMultithreadedScheduling() {
 	return true;
 }
 
+bool TestParallelCaller(ThreadManager *manager) {
+	const auto owner = GetCurrentThreadIdForDebug();
+	int emptyCalls = 0;
+	EXPECT_TRUE(RunParallelWithCaller(manager, [&](int, int) { ++emptyCalls; }, 0) == nullptr);
+	EXPECT_EQ_INT(emptyCalls, 0);
+	for (int repeat = 0; repeat < 16; ++repeat) {
+		for (int parts = 1; parts <= 4; ++parts) {
+			std::atomic<unsigned> visited{0}, errors{0};
+			std::vector<int> values(parts, -1);
+			auto *counter = RunParallelWithCaller(manager, [&](int index, int total) {
+				if (total != parts || index < 0 || index >= parts) { ++errors; return; }
+				const bool isOwner = GetCurrentThreadIdForDebug() == owner;
+				if (isOwner != (index == parts - 1)) ++errors;
+				if (visited.fetch_or(1U << index) & (1U << index)) { ++errors; return; }
+				values[index] = index * 7 + repeat;
+			}, parts);
+			const bool hasWorkers = counter != nullptr;
+			if (counter) counter->WaitAndRelease();
+			EXPECT_TRUE(hasWorkers == (parts > 1));
+			EXPECT_EQ_INT(errors.load(), 0);
+			EXPECT_EQ_INT(visited.load(), (1U << parts) - 1);
+			for (int index = 0; index < parts; ++index)
+				EXPECT_EQ_INT(values[index], index * 7 + repeat);
+		}
+	}
+	return true;
+}
+
 bool TestThreadManager() {
 	ThreadManager manager;
 	manager.Init(8, 1);
 
 	g_threadMan = &manager;
+	if (!TestParallelCaller(&manager)) return false;
 
 	Promise<ResultObject *> *object(Promise<ResultObject *>::Spawn(&manager, &ResultProducer, TaskType::IO_BLOCKING));
 

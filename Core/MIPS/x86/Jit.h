@@ -49,6 +49,11 @@ public:
 	const JitOptions &GetJitOptions() { return jo; }
 
 	void DoState(PointerWrap &p) override;
+	bool ResetForStateLoad(bool retainBlocks = false) override;
+	void FinishStateLoad() override;
+	u32 GetRollbackCompilerPolicy() const override {
+		return (js.startDefaultPrefix ? 1U : 0U) | (js.hasSetRounding ? 2U : 0U);
+	}
 
 	// Compiled ops should ignore delay slots
 	// the compiler will take care of them by itself
@@ -163,7 +168,7 @@ public:
 	MIPSOpcode GetOriginalOp(MIPSOpcode op) override;
 
 	std::vector<u32> SaveAndClearEmuHackOps() override { return blocks.SaveAndClearEmuHackOps(); }
-	void RestoreSavedEmuHackOps(std::vector<u32> saved) override { blocks.RestoreSavedEmuHackOps(saved); }
+	void RestoreSavedEmuHackOps(const std::vector<u32> &saved) override { blocks.RestoreSavedEmuHackOps(saved); }
 
 	void ClearCache() override;
 	void InvalidateCacheAt(u32 em_address, int length = 4) override {
@@ -284,6 +289,8 @@ private:
 	JitBlockCache blocks;
 	JitOptions jo;
 	JitState js;
+	bool stateLoadPending_ = false;
+	bool stateLoadRetained_ = false, retainedPrefix_ = false, retainedRounding_ = false;
 
 	GPRRegCache gpr;
 	FPURegCache fpr;

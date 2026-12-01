@@ -327,6 +327,11 @@ void AtracBase::CreateDecoder(int codecType, int bytesPerFrame, int channels, bo
 	}
 }
 
+void AtracBase::ReplaceDecoder(AudioDecoder *decoder) {
+	delete decoder_;
+	decoder_ = decoder;
+}
+
 int Atrac::GetBufferInfoForResetting(AtracResetBufferInfo *bufferInfo, int sample, bool *delay) {
 	*delay = false;
 	if (BufferState() == ATRAC_STATUS_STREAMED_LOOP_WITH_TRAILER && !HasSecondBuffer()) {

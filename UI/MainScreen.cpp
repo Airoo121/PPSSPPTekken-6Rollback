@@ -38,7 +38,10 @@
 
 #include "UI/BackgroundAudio.h"
 #include "UI/EmuScreen.h"
+#include "Core/RollbackBuildInfo.h"
 #include "UI/MainScreen.h"
+#include "UI/RollbackAboutScreen.h"
+#include "UI/RollbackUpdateScreen.h"
 #include "UI/GameScreen.h"
 #include "UI/GameInfoCache.h"
 #include "UI/GameSettingsScreen.h"
@@ -243,23 +246,26 @@ public:
 			return;
 		}
 
-		dc.Draw()->DrawImage(ImageID("I_LOGO"), bounds_.x + iconImg->w + 8, bounds_.y + 4, 1.0f);
-
-		std::string versionString = PPSSPP_GIT_VERSION;
-		// Strip the 'v' from the displayed version, and shorten the commit hash.
-		if (versionString.size() > 2) {
-			if (versionString[0] == 'v' && isdigit(versionString[1])) {
-				versionString = versionString.substr(1);
-			}
-			if (CountChar(versionString, '-') == 2) {
-				// Shorten the commit hash.
-				size_t cutPos = versionString.find_last_of('-') + 8;
-				versionString = versionString.substr(0, std::min(cutPos, versionString.size()));
-			}
-		}
+		// RollbackTekken6 name (in place of the PPSSPP logo image), sized to the
+		// same box, and this build's version below it.
 		dc.Flush();
+		{
+			const FontStyle *big = GetTextStyle(dc, TextSize::Big);
+			float textW = 0.0f, textH = 0.0f;
+			dc.MeasureText(*big, 1.0f, 1.0f, ROLLBACK_BRAND_NAME, &textW, &textH);
+			// Leave room for the fullscreen button in the top-right corner.
+			const float available = bounds_.w - iconImg->w - 12.0f - 64.0f;
+			float scale = textH > 0.0f ? (float)logoImg->h / textH : 1.0f;
+			if (textW * scale > available && textW > 0.0f) scale = available / textW;
+			dc.SetFontStyle(*big);
+			dc.SetFontScale(scale, scale);
+			dc.DrawText(ROLLBACK_BRAND_NAME, bounds_.x + iconImg->w + 8, bounds_.y + 4, 0xFFFFFFFF);
+			dc.SetFontScale(1.0f, 1.0f);
+			dc.Flush();
+		}
 
-		const bool tiny = versionString.size() > 10;
+		const std::string versionString = ROLLBACK_APP_VERSION;
+		const bool tiny = false;
 
 		const FontStyle *style = GetTextStyle(dc, tiny ? TextSize::Tiny : TextSize::Small);
 		dc.SetFontStyle(*style);
@@ -280,8 +286,8 @@ public:
 		bool retval = UI::AnchorLayout::Touch(touch);
 		if (!portrait_ && (touch.flags & TouchInputFlags::DOWN) && bounds_.Contains(touch.x, touch.y) && touch.y >= bounds_.y2() - 20) {
 			auto di = GetI18NCategory(I18NCat::DIALOG);
-			System_CopyStringToClipboard(PPSSPP_GIT_VERSION);
-			g_OSD.Show(OSDType::MESSAGE_INFO, ApplySafeSubstitutions(di->T("Copied to clipboard: %1"), PPSSPP_GIT_VERSION), 0.0f, "copyToClip");
+			System_CopyStringToClipboard(ROLLBACK_APP_VERSION);
+			g_OSD.Show(OSDType::MESSAGE_INFO, ApplySafeSubstitutions(di->T("Copied to clipboard: %1"), ROLLBACK_APP_VERSION), 0.0f, "copyToClip");
 			return true;
 		}
 		return retval;
@@ -306,21 +312,26 @@ void MainScreen::CreateMainButtons(UI::ViewGroup *parent, bool portrait) {
 		parent->Add(portrait ? new Choice(ImageID("I_FOLDER_OPEN"), portrait ? new LinearLayoutParams() : nullptr) : new Choice(mm->T("Load", "Load...")))->OnClick.Handle(this, &MainScreen::OnLoadFile);
 	}
 	parent->Add(portrait ? new Choice(ImageID("I_GEAR"), portrait ? new LinearLayoutParams() : nullptr) : new Choice(mm->T("Game Settings", "Settings")))->OnClick.Handle(this, &MainScreen::OnGameSettings);
-	parent->Add(portrait ? new Choice(ImageID("I_INFO"), portrait ? new LinearLayoutParams() : nullptr) : new Choice(mm->T("About PPSSPP")))->OnClick.Handle(this, &MainScreen::OnCredits);
-
-	if (!portrait) {
-		parent->Add(new Choice(mm->T("www.ppsspp.org")))->OnClick.Handle(this, &MainScreen::OnPPSSPPOrg);
-	}
-
-	if (!System_GetPropertyBool(SYSPROP_APP_GOLD) && (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) != DEVICE_TYPE_VR)) {
-		Choice *gold = parent->Add(portrait ? new Choice(ImageID("I_ICON_GOLD"), portrait ? new LinearLayoutParams() : nullptr) : new Choice(mm->T("Buy PPSSPP Gold")));
-		gold->OnClick.Add([this](UI::EventParams &) {
-			LaunchBuyGold(this->screenManager());
+	if (RollbackUpdater::Supported()) {
+		// Opens the update dialog only when pressed; a red dot shows when the
+		// silent background check found a newer RollbackPSPTekken release.
+		Choice *checkUpdates = portrait ? new RollbackUpdateChoice(ImageID("I_DOWNLOAD"), new LinearLayoutParams()) : new RollbackUpdateChoice(mm->T("Check for Updates"));
+		parent->Add(checkUpdates)->OnClick.Add([this](UI::EventParams &e) {
+			RollbackUpdater::StartManualCheck();
+			screenManager()->push(new RollbackUpdateScreen());
 		});
-		gold->SetIconRight(ImageID("I_ICON_GOLD"), 0.5f);
-		gold->SetImageScale(0.6f);  // for the left-icon in case of vertical.
-		gold->SetShine(true);
 	}
+	// About this fork, below Check for Updates. In portrait the single About icon
+	// opens it; it links to the original PPSSPP credits.
+	auto openAbout = [this](UI::EventParams &e) { screenManager()->push(new RollbackAboutScreen()); };
+	if (portrait) {
+		parent->Add(new Choice(ImageID("I_INFO"), new LinearLayoutParams()))->OnClick.Add(openAbout);
+	} else {
+		parent->Add(new Choice("About Tekken 6 Rollback PPSSPP"))->OnClick.Add(openAbout);
+		parent->Add(new Choice(mm->T("About PPSSPP")))->OnClick.Handle(this, &MainScreen::OnCredits);
+	}
+
+	// RollbackTekken6: no website or "Buy PPSSPP Gold" buttons on the main menu.
 
 	if (!portrait) {
 		parent->Add(new Spacer(16.0));

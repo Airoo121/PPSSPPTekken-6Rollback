@@ -27,7 +27,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
-    <None Include="miniupnp\miniupnpc\msvc\genminiupnpcstrings.vbs">
+    <None Include="..\Tools\gen_miniupnpc_strings.py">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
     </None>
   </ItemGroup>
@@ -61,6 +61,7 @@
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>16.0</VCProjectVersion>
+    <MiniUPnPcPython Condition="'$(MiniUPnPcPython)'==''">python</MiniUPnPcPython>
     <ProjectGuid>{D8A71225-178B-424E-96C1-CC3BE2C1B047}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>miniupnpc</RootNamespace>
@@ -193,9 +194,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <PreBuildEvent>
-      <Command>cd miniupnp\miniupnpc\msvc
-genminiupnpcstrings.vbs
-cd..\..\..</Command>
+      <Command>&quot;$(MiniUPnPcPython)&quot; &quot;$(MSBuildThisFileDirectory)..\Tools\gen_miniupnpc_strings.py&quot; --source &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot; --output &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot;</Command>
     </PreBuildEvent>
     <Lib>
       <OutputFile>$(OutDir)$(TargetName)$(TargetExt)</OutputFile>
@@ -223,9 +222,7 @@ cd..\..\..</Command>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <PreBuildEvent>
-      <Command>cd miniupnp\miniupnpc\msvc
-genminiupnpcstrings.vbs
-cd..\..\..</Command>
+      <Command>&quot;$(MiniUPnPcPython)&quot; &quot;$(MSBuildThisFileDirectory)..\Tools\gen_miniupnpc_strings.py&quot; --source &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot; --output &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot;</Command>
     </PreBuildEvent>
     <Lib>
       <AdditionalDependencies>iphlpapi.lib</AdditionalDependencies>
@@ -257,9 +254,7 @@ cd..\..\..</Command>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <PreBuildEvent>
-      <Command>cd miniupnp\miniupnpc\msvc
-genminiupnpcstrings.vbs
-cd..\..\..</Command>
+      <Command>&quot;$(MiniUPnPcPython)&quot; &quot;$(MSBuildThisFileDirectory)..\Tools\gen_miniupnpc_strings.py&quot; --source &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot; --output &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot;</Command>
     </PreBuildEvent>
     <Lib>
       <OutputFile>$(OutDir)$(TargetName)$(TargetExt)</OutputFile>
@@ -295,16 +290,12 @@ cd..\..\..</Command>
       <AdditionalDependencies>iphlpapi.lib</AdditionalDependencies>
     </Lib>
     <PreBuildEvent>
-      <Command>cd miniupnp\miniupnpc\msvc
-genminiupnpcstrings.vbs
-cd..\..\..</Command>
+      <Command>&quot;$(MiniUPnPcPython)&quot; &quot;$(MSBuildThisFileDirectory)..\Tools\gen_miniupnpc_strings.py&quot; --source &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot; --output &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot;</Command>
     </PreBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
     <PreBuildEvent>
-      <Command>cd miniupnp\miniupnpc\msvc
-genminiupnpcstrings.vbs
-cd..\..\..</Command>
+      <Command>&quot;$(MiniUPnPcPython)&quot; &quot;$(MSBuildThisFileDirectory)..\Tools\gen_miniupnpc_strings.py&quot; --source &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot; --output &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot;</Command>
     </PreBuildEvent>
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -321,9 +312,7 @@ cd..\..\..</Command>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
     <PreBuildEvent>
-      <Command>cd miniupnp\miniupnpc\msvc
-genminiupnpcstrings.vbs
-cd..\..\..</Command>
+      <Command>&quot;$(MiniUPnPcPython)&quot; &quot;$(MSBuildThisFileDirectory)..\Tools\gen_miniupnpc_strings.py&quot; --source &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot; --output &quot;$(MSBuildThisFileDirectory)miniupnp\miniupnpc&quot;</Command>
     </PreBuildEvent>
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>

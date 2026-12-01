@@ -17,6 +17,9 @@
 
 #pragma once
 
+#include <memory>
+#include <vector>
+
 #include "Core/HLE/sceAudiocodec.h"
 #include "Core/Util/AtracTrack.h"
 #include "Core/HLE/AtracCtx.h"
@@ -28,6 +31,12 @@ void __AtracInit();
 void __AtracDoState(PointerWrap &p);
 void __AtracShutdown();
 int __AtracMaxContexts();
+
+// Supplemental native decoder state for in-process offline rollback experiments.
+// Never written to ordinary savestates or sent to another host.
+using AtracRollbackDecoders = std::vector<std::shared_ptr<const AudioDecoder>>;
+bool __AtracCaptureRollbackDecoders(AtracRollbackDecoders *state);
+bool __AtracRestoreRollbackDecoders(const AtracRollbackDecoders &state);
 
 void __AtracNotifyLoadModule(int version, u32 crc, u32 bssAddr, int bssSize);
 void __AtracNotifyUnloadModule();

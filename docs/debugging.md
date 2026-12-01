@@ -310,3 +310,14 @@ relocations, and immediately showed that the first fix attempt scored worse than
 Reach for that before trying to reason a fix out of a disassembly. A few dozen lines of Python over the ELF beats
 re-running the game.
 
+
+### Real-time headless network checks
+
+`--realtime` is an opt-in headless flag that paces emulated time against the host
+clock. It leaves default regression and benchmark runs unthrottled. Use it for
+owned multiplayer instances whose networking workers and peers have wall-clock
+heartbeats. Stepping the CPU every frame to impose a rate can starve those workers.
+The flag adds host sleeps without changing emulated cycles or the game clock.
+Debugger pauses and emulated clock jumps re-anchor the pacing deadline; a slow
+host does not accumulate an unbounded catch-up burst. This is test-runner pacing,
+not a rollback coordinator or a guarantee of real-time rendering performance.
