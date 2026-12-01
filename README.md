@@ -18,6 +18,10 @@ a fork of the PPSSPP emulator with rollback netcode for Tekken 6 on Android and 
   the next commit adds this release, so the diff between them shows every change.
 - **[ROLLBACK-SOURCE.md](ROLLBACK-SOURCE.md)** lists the modifications, licenses and the exact
   Windows and Android build steps.
+- **Submodules:** GitHub's "Download ZIP" leaves out the submodules (FFmpeg, glslang,
+  SPIRV-Cross and others). Clone with
+  `git clone --recursive -b source-v1.0.6 https://github.com/Airoo121/PPSSPPTekken-6Rollback.git`,
+  or run `git submodule update --init --recursive` in an existing clone.
 - License: GPL-2.0-or-later (PPSSPP and all modifications, see [LICENSE.TXT](LICENSE.TXT)).
   The included aemu_postoffice is GPL-3.0, so the builds as a whole are GPL-3.0-or-later.
 
