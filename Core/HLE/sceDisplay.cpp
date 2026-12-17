@@ -185,6 +185,8 @@ static Tekken6Rollback::AdaptiveDrawThinning rollbackAdaptiveDraw;
 static double rollbackSpeedFactor = 1.0;
 static Tekken6Rollback::LocalPaceMeter rollbackPace;
 static bool rollbackWaitedThisFrame = false;
+static double rollbackFrameStart = 0.0;
+double __DisplayRollbackFrameStart() { return rollbackFrameStart; }
 void __DisplayNoteRollbackWait() { rollbackWaitedThisFrame = true; }
 double __DisplayRollbackCapabilityFps() { return rollbackPace.CapabilityFps(); }
 u64 __DisplayRollbackSkippedWaitFrames() { return rollbackAdaptiveDraw.SkippedWaitFrames(); }
@@ -762,7 +764,9 @@ void __DisplayFlip(int cyclesLate) {
 	// slower, so this device does not run into the prediction barrier.
 	if (liveRollback && rollbackSpeedFactor > 1.0) scaledTimestep *= (float)rollbackSpeedFactor;
 	bool skipFrame;
+	Tekken6Rollback::UpdateRollbackMatchState();
 	DoFrameTiming(throttle, &skipFrame, scaledTimestep, nextFrame);
+	rollbackFrameStart = time_now_d();
 	{
 		// Measured against the paced frame time, so a time-sync frame is not "slow";
 		// frames that waited for the opponent's input measure the network instead.

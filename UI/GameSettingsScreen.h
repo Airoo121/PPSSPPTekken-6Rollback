@@ -126,6 +126,29 @@ private:
 	int restoreFlags_ = (int)(RestoreSettingsBits::SETTINGS);  // RestoreSettingsBits enum
 };
 
+// v1.0.6.2: the Tekken 6 Enhanced Features switches, edited together in one pop-up.
+struct Tekken6FeatureSwitches {
+	bool enabled, lobby, selector, stages, rank;
+	static Tekken6FeatureSwitches FromConfig();
+	void ToConfig() const;
+	bool operator==(const Tekken6FeatureSwitches &o) const {
+		return enabled == o.enabled && lobby == o.lobby && selector == o.selector && stages == o.stages && rank == o.rank;
+	}
+};
+
+class Tekken6FeaturesScreen : public UI::PopupScreen {
+public:
+	Tekken6FeaturesScreen(std::string_view title, std::function<void(const Tekken6FeatureSwitches &)> onOK);
+	void CreatePopupContents(UI::ViewGroup *parent) override;
+	const char *tag() const override { return "Tekken6Features"; }
+private:
+	void OnCompleted(DialogResult result) override;
+	UI::Size PopupWidth() const override { return 700; }
+	bool ShowButtons() const override { return false; }  // own row: Cancel left, Confirm right on every platform
+	Tekken6FeatureSwitches switches_;
+	std::function<void(const Tekken6FeatureSwitches &)> onOK_;
+};
+
 void TriggerRestart(const char *why, bool editThenRestore, const Path &gamePath);
 
 #if PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS)

@@ -1006,11 +1006,13 @@ constexpr int MAX_AUTO_DELAY_FRAMES = 4, LEGACY_MAX_DELAY_FRAMES = 3;
 // logs), not because of 4F; the full 4F round start is covered by tests. That
 // failure now hands the match to the game instead of stopping emulation.
 constexpr int ENABLED_MAX_DELAY_FRAMES = 4;
-// v1.0.6: Ultra Low-Latency keeps automatic delay at 1-2F (freeze and slow
-// device bumps included). High ping then means more rollback, not more delay.
-constexpr int ULTRA_LOW_LATENCY_MAX_DELAY_FRAMES = 2;
+// v1.0.6 capped automatic delay at 2F with Ultra Low-Latency on. v1.0.6.2:
+// Ultra Low-Latency only changes frame timing; the delay follows the selected
+// Rollback Profile, the same as with it off. v1.0.6/v1.0.6.1 players with it
+// on still announce 2F, and AgreedMaxDelayFrames keeps the lower limit.
 inline int LocalMaxDelayFrames(bool ultraLowLatency) {
-	return ultraLowLatency ? ULTRA_LOW_LATENCY_MAX_DELAY_FRAMES : ENABLED_MAX_DELAY_FRAMES;
+	(void)ultraLowLatency;
+	return ENABLED_MAX_DELAY_FRAMES;
 }
 // Both sides play the larger proposal, so a cap only holds if both honor it:
 // the round's limit is the lower of this build's own limit and the limit the

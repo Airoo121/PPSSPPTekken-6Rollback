@@ -45,6 +45,10 @@ private:
 // Published by the CPU owner. UI reads never inspect the live session or guest memory.
 enum class NetcodeStatus { DelayBased, RollbackActive, RoundTransition, Stopped };
 NetcodeStatus GetNetcodeStatus();
+// Emu thread, every flip: while a rollback match runs, settings that let the two
+// players' games drift apart are held at safe values (the player's own come back
+// afterwards, and settings files keep them), and Android holds low-latency Wi-Fi.
+void UpdateRollbackMatchState();
 
 // CPU owner only. Research uses a launch-only report path; automatic relay
 // startup uses the saved network setting and writes its own diagnostic report.

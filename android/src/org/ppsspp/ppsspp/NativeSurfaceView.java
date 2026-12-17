@@ -20,6 +20,11 @@ public class NativeSurfaceView extends SurfaceView {
 		if (ev.getAction() == MotionEvent.ACTION_UP) {
 			super.performClick();
 		}
+		// Deliver this gesture's events as they arrive instead of batched to the
+		// next display frame (up to ~16 ms less touch latency for on-screen buttons).
+		if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+			requestUnbufferedDispatch(ev);
+		}
 		NativeApp.processTouchEvent(ev);
 		return true;
 	}

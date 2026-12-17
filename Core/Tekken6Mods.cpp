@@ -29,6 +29,7 @@ std::array<uint8_t, 32> Sha256(const uint8_t *data, size_t size) {
 }
 
 std::array<uint8_t, 32> g_bootDigest{};
+uint32_t g_activeFeatures = 0;
 
 std::mutex g_noticeLock;  // set on the emu thread, taken on the UI thread
 bool g_noticePending = false;
@@ -80,16 +81,16 @@ static bool ParseRuns(const std::string &body, std::vector<Run> *runs) {
 	return at == end;
 }
 
-// Update 72 (2026-11-23): importing must not remove or hide a modded ISO's own
-// features. An already modded executable keeps everything it has. Each change
+// Update 72 (2026-11-23, user: "the iso should not remove or hide the other
+// features"): an already modded executable keeps everything it has. Each change
 // of this mod is added only where the executable still holds the original game
 // code (known from the restore section) or, past the original, empty space; a
 // change already present is skipped. Anything else means the ISO has its own
 // version of these features: then nothing is added and it runs exactly as is.
 // The PSP load size (ELF program header, file offsets 68..75) becomes the larger
 // of the two. Returns false with KEPT_AS_IS on any conflict.
-// Update 73 (2026-11-24, a modded ISO without lobby or rank was kept as is):
-// decided per hook spot, word by word. A spot where the ISO
+// Update 73 (2026-11-24, user: "TPPSSPP6 [DX Tech Android]" has no lobby or rank
+// but was kept as is): decided per hook spot, word by word. A spot where the ISO
 // has its own code (e.g. DX Tech's own stage select at 08933C84, where this mod's
 // all-stages hook also sits) keeps the ISO's version and that one change is
 // skipped; every other spot gets this mod. Bytes past the ISO's loaded ELF
@@ -181,7 +182,7 @@ bool ApplyPatch(const uint8_t *patch, size_t patchSize, const uint8_t *base, siz
 	if (patchSize < HEADER_BYTES || memcmp(patch, "T6MD", 4) != 0)
 		return fail(DAMAGED);
 	const uint32_t version = Read32(patch + 4);
-	if (version != 1 && version != 2)
+	if (version < 1 || version > 3)
 		return fail(DAMAGED);
 	const uint32_t expectedBase = Read32(patch + 8);
 	const uint32_t targetSize = Read32(patch + 44);
@@ -227,8 +228,61 @@ bool ApplyPatch(const uint8_t *patch, size_t patchSize, const uint8_t *base, siz
 	return true;
 }
 
+bool SwitchOffFeatures(const uint8_t *patch, size_t patchSize, uint32_t enabled, std::vector<uint8_t> *exe) {
+	if (!patch || !exe || patchSize < HEADER_BYTES || memcmp(patch, "T6MD", 4) != 0 || Read32(patch + 4) != 3) return false;
+	// Skip the runs and the restore section to the feature groups.
+	size_t at = HEADER_BYTES;
+	const uint32_t packedSize = Read32(patch + 80);
+	if (packedSize > patchSize - at) return false;
+	at += packedSize;
+	if (patchSize - at < 4) return false;
+	const uint32_t restorePacked = Read32(patch + at);
+	at += 4;
+	if (restorePacked > patchSize - at) return false;
+	at += restorePacked;
+	if (patchSize - at < 4) return false;
+	const uint32_t groups = Read32(patch + at);
+	at += 4;
+	for (uint32_t g = 0; g < groups; ++g) {
+		if (patchSize - at < 8) return false;
+		const uint32_t bit = Read32(patch + at), size = Read32(patch + at + 4);
+		at += 8;
+		if (size > patchSize - at) return false;
+		const size_t groupAt = at;
+		at += size;
+		if (enabled & bit) continue;
+		std::string body;
+		if (!decompress_string(std::string((const char *)patch + groupAt, size), &body) || body.size() < 4) return false;
+		const uint8_t *p = (const uint8_t *)body.data();
+		const size_t end = body.size();
+		const uint32_t count = Read32(p);
+		size_t q = 4;
+		for (uint32_t i = 0; i < count; ++i) {
+			if (end - q < 8) return false;
+			const uint32_t offset = Read32(p + q), length = Read32(p + q + 4);
+			q += 8;
+			if (length > (end - q) / 2) return false;
+			const uint8_t *on = p + q, *off = p + q + length;
+			q += 2 * (size_t)length;
+			// A modded ISO may keep its own code here: then it stays as it is.
+			if (offset <= exe->size() && length <= exe->size() - offset && memcmp(exe->data() + offset, on, length) == 0)
+				memcpy(exe->data() + offset, off, length);
+		}
+		if (q != end) return false;
+	}
+	return at == patchSize;
+}
+
+void SetActiveFeatures(uint32_t features) {
+	g_activeFeatures = features;
+}
+
+uint32_t ActiveFeatures() {
+	return g_activeFeatures;
+}
+
 bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elfSize,
-	std::vector<uint8_t> *out, std::string *reason) {
+	std::vector<uint8_t> *out, std::string *reason, uint32_t enabled) {
 	if (reason) reason->clear();
 	if (discID != "ULUS10466") return false;
 	size_t size = 0;
@@ -239,6 +293,11 @@ bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elf
 	}
 	bool restored = false;
 	const bool applied = ApplyPatch(patch.get(), size, elf, elfSize, out, reason, &restored);
+	if (applied && (enabled & FEATURE_ALL) != FEATURE_ALL && !SwitchOffFeatures(patch.get(), size, enabled, out)) {
+		out->clear();
+		if (reason) *reason = DAMAGED;
+		return false;
+	}
 	if (applied && restored && reason) *reason = MERGED;
 	return applied;
 }

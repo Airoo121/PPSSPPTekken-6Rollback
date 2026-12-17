@@ -34,6 +34,7 @@
     <ClCompile Include="ChatScreen.cpp" />
     <ClCompile Include="RollbackUpdateScreen.cpp" />
     <ClCompile Include="RollbackAboutScreen.cpp" />
+    <ClCompile Include="RollbackReportScreen.cpp" />
     <ClCompile Include="CaptureSettingsScreen.cpp" />
     <ClCompile Include="ControlMappingScreen.cpp" />
     <ClCompile Include="CustomButtonMappingScreen.cpp" />
@@ -99,6 +100,7 @@
     <ClInclude Include="ChatScreen.h" />
     <ClInclude Include="RollbackUpdateScreen.h" />
     <ClInclude Include="RollbackAboutScreen.h" />
+    <ClInclude Include="RollbackReportScreen.h" />
     <ClInclude Include="ControlMappingScreen.h" />
     <ClInclude Include="CustomButtonMappingScreen.h" />
     <ClInclude Include="DebugOverlay.h" />

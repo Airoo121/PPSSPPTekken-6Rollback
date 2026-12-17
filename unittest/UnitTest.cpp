@@ -52,6 +52,8 @@
 #include "Core/Tekken6Chat.h"
 #include "Common/Data/Encoding/Compression.h"
 #include "Core/Tekken6Mods.h"
+#include "Core/RollbackReport.h"
+#include <zlib.h>
 #include "Common/Crypto/sha256.h"
 #include "Core/RollbackHeadDelta.h"
 #include "Core/RollbackRestoreSkip.h"
@@ -88,6 +90,7 @@
 
 #include <typeinfo>
 #include <thread>
+#include <tuple>
 
 #include <algorithm>
 #include <atomic>
@@ -4327,6 +4330,38 @@ bool TestTekken6Mods() {
 		// Truncated restore section.
 		EXPECT_FALSE(Tekken6Mods::ApplyPatch(v2.data(), v2.size() - 3, otherMod.data(), otherMod.size(), &out, &reason));
 	}
+	// v1.0.6.2 Enhanced Features switches (version 3): a switched-off feature puts
+	// back the original bytes at its spots, only where this mod's bytes are.
+	{
+		auto put32 = [](std::string &s, uint32_t v) { for (int i = 0; i < 4; ++i) s.push_back((char)((v >> (8 * i)) & 0xFF)); };
+		auto v3 = MakeTekken6ModPatchV2(base, target, {{100, 2}, {4000, 1}, {(uint32_t)base.size(), 3000}}, {{100, 4}, {4000, 4}});
+		v3[4] = 3;
+		std::string tail; put32(tail, 2);
+		for (const auto &[bit, offset, length] : {std::tuple<uint32_t, uint32_t, uint32_t>{Tekken6Mods::FEATURE_LOBBY, 100, 2},
+				{Tekken6Mods::FEATURE_STAGES, 4000, 1}}) {
+			std::string body; put32(body, 1); put32(body, offset); put32(body, length);
+			body.append((const char *)target.data() + offset, length); body.append((const char *)base.data() + offset, length);
+			std::string packed; compress_string(body, &packed);
+			put32(tail, bit); put32(tail, (uint32_t)packed.size()); tail += packed;
+		}
+		v3.insert(v3.end(), tail.begin(), tail.end());
+		EXPECT_TRUE(Tekken6Mods::ApplyPatch(v3.data(), v3.size(), base.data(), base.size(), &out, &reason) && out == target);
+		std::vector<uint8_t> exe = out;
+		EXPECT_TRUE(Tekken6Mods::SwitchOffFeatures(v3.data(), v3.size(), Tekken6Mods::FEATURE_ALL, &exe) && exe == target);
+		EXPECT_TRUE(Tekken6Mods::SwitchOffFeatures(v3.data(), v3.size(), Tekken6Mods::FEATURE_ALL & ~Tekken6Mods::FEATURE_STAGES, &exe));
+		EXPECT_TRUE(exe[4000] == base[4000] && exe[100] == target[100] && exe[101] == target[101]);
+		exe = out;
+		EXPECT_TRUE(Tekken6Mods::SwitchOffFeatures(v3.data(), v3.size(), 0, &exe));
+		EXPECT_TRUE(exe[100] == base[100] && exe[101] == base[101] && exe[4000] == base[4000] &&
+			memcmp(exe.data() + base.size(), target.data() + base.size(), 3000) == 0);
+		// A modded ISO's own code at a switched-off spot stays as it is.
+		exe = out; exe[100] = 0x11;
+		EXPECT_TRUE(Tekken6Mods::SwitchOffFeatures(v3.data(), v3.size(), 0, &exe) && exe[100] == 0x11 && exe[101] == target[101]);
+		// Version 2 has no switches; a truncated section is refused.
+		EXPECT_FALSE(Tekken6Mods::SwitchOffFeatures(v3.data(), v3.size() - 2, 0, &exe));
+		auto v2 = v3; v2[4] = 2;
+		EXPECT_FALSE(Tekken6Mods::SwitchOffFeatures(v2.data(), v2.size(), 0, &exe));
+	}
 	std::vector<uint8_t> changed = base; changed[5] ^= 1;
 	EXPECT_FALSE(Tekken6Mods::ApplyPatch(patch.data(), patch.size(), changed.data(), changed.size(), &out, &reason));
 	EXPECT_FALSE(Tekken6Mods::ApplyPatch(patch.data(), patch.size(), base.data(), base.size() - 1, &out, &reason));
@@ -4346,6 +4381,101 @@ bool TestTekken6Mods() {
 	EXPECT_TRUE(digest != Tekken6Mods::BootExecutableDigest());
 	Tekken6Mods::SetBootExecutableDigest(nullptr, 0);
 	EXPECT_TRUE(Tekken6Mods::BootExecutableDigest() == (std::array<uint8_t, 32>{}));
+	return true;
+}
+
+// v1.0.6.2 Report a Problem: private data is removed and the .zip is readable.
+static uint32_t ReportRead32(const std::vector<uint8_t> &z, size_t at) {
+	return z[at] | (z[at + 1] << 8) | (z[at + 2] << 16) | ((uint32_t)z[at + 3] << 24);
+}
+static uint16_t ReportRead16(const std::vector<uint8_t> &z, size_t at) {
+	return (uint16_t)(z[at] | (z[at + 1] << 8));
+}
+
+bool TestRollbackReport() {
+	const std::string in =
+		"{\"continuousPeerIP\": 1235537008, \"frame\": 12, \"relayIp\": \"203.0.113.9\"}\n"
+		"connect to 192.168.1.20:27312 ok\r\n"
+		"RollbackPSPTekken v1.0.6.2 on Windows 10.0.26200\n"
+		"mac 00:1A:2b:3C:4d:5E end\n"
+		"C:\\Users\\Some One\\Documents\\x.txt\n"
+		"\"path\": \"C:\\\\Users\\\\Some One\\\\memstick\"\n"
+		"AdhocServer: Player One (MAC: 00:11:22:33:44:55 - IP: 10.0.0.5) joined ULUS10466 group X\n"
+		"AdhocServer: Invalid Opcode 0x07 in Logged-In State from Nick (MAC: 00:11:22:33:44:55 - IP: 10.0.0.5)\n"
+		"Peer [00:11:22:33:44:55][10.0.0.5][Nick][123]\n"
+		"Received chat message hello there\n"
+		"Send Chat hi to Adhoc Server\n"
+		"sceNetAdhocctlGetNameByAddr - [PlayerName:Nick]\n"
+		"ramDifferences address 146792268\n"
+		"last line without newline";
+	const std::string expected =
+		"{\"continuousPeerIP\": \"\", \"frame\": 12, \"relayIp\": \"\"}\n"
+		"connect to x.x.x.x:27312 ok\r\n"
+		"RollbackPSPTekken v1.0.6.2 on Windows 10.0.26200\n"
+		"mac xx:xx:xx:xx:xx:xx end\n"
+		"C:\\Users\\<user>\\Documents\\x.txt\n"
+		"\"path\": \"C:\\\\Users\\\\<user>\\\\memstick\"\n"
+		"AdhocServer: <player> (MAC: xx:xx:xx:xx:xx:xx - IP: x.x.x.x) joined ULUS10466 group X\n"
+		"AdhocServer: Invalid Opcode 0x07 in Logged-In State from <player> (MAC: xx:xx:xx:xx:xx:xx - IP: x.x.x.x)\n"
+		"Peer [xx:xx:xx:xx:xx:xx][x.x.x.x][<player>][123]\n"
+		"[chat message removed]\n"
+		"[chat message removed]\n"
+		"sceNetAdhocctlGetNameByAddr - [PlayerName:<player>]\n"
+		"ramDifferences address 146792268\n"
+		"last line without newline";
+	const std::string out = RollbackReport::Sanitize(in);
+	if (out != expected) {
+		size_t i = 0;
+		while (i < out.size() && i < expected.size() && out[i] == expected[i]) i++;
+		printf("Sanitize differs at %d: got \"%s\"\n", (int)i, out.substr(i > 20 ? i - 20 : 0, 80).c_str());
+	}
+	EXPECT_EQ_STR(out, expected);
+
+	// The zip: two entries, one compressible, one empty; read it back.
+	std::string big;
+	for (int i = 0; i < 200; i++) big += "frame 1234 rollback 2\n";
+	const std::vector<std::pair<std::string, std::string>> files = { {"match-reports/a.json", big}, {"info.txt", ""} };
+	const std::vector<uint8_t> zip = RollbackReport::MakeZip(files, 0x5B81, 0x6000);
+	EXPECT_TRUE(zip.size() > 22 && zip.size() < big.size());
+	EXPECT_EQ_INT(ReportRead32(zip, 0), 0x04034b50);
+	const size_t eocd = zip.size() - 22;
+	EXPECT_EQ_INT(ReportRead32(zip, eocd), 0x06054b50);
+	EXPECT_EQ_INT(ReportRead16(zip, eocd + 10), 2);
+	const uint32_t centralSize = ReportRead32(zip, eocd + 12);
+	const uint32_t centralOffset = ReportRead32(zip, eocd + 16);
+	EXPECT_EQ_INT(centralOffset + centralSize, (uint32_t)eocd);
+	size_t cd = centralOffset;
+	for (const auto &[name, data] : files) {
+		EXPECT_EQ_INT(ReportRead32(zip, cd), 0x02014b50);
+		const uint16_t method = ReportRead16(zip, cd + 10);
+		const uint32_t crc = ReportRead32(zip, cd + 16);
+		const uint32_t packedSize = ReportRead32(zip, cd + 20);
+		const uint32_t size = ReportRead32(zip, cd + 24);
+		const uint16_t nameLen = ReportRead16(zip, cd + 28);
+		const uint32_t local = ReportRead32(zip, cd + 42);
+		EXPECT_EQ_STR(std::string((const char *)&zip[cd + 46], nameLen), name);
+		EXPECT_EQ_INT(size, (uint32_t)data.size());
+		EXPECT_EQ_INT(crc, (uint32_t)crc32(0, (const Bytef *)data.data(), (uInt)data.size()));
+		EXPECT_EQ_INT(ReportRead32(zip, local), 0x04034b50);
+		const size_t dataAt = local + 30 + ReportRead16(zip, local + 26) + ReportRead16(zip, local + 28);
+		std::string unpacked;
+		if (method == 0) {
+			unpacked.assign(packedSize ? (const char *)&zip[dataAt] : "", packedSize);
+		} else {
+			EXPECT_EQ_INT(method, 8);
+			unpacked.resize(size);
+			z_stream zs{};
+			EXPECT_EQ_INT(inflateInit2(&zs, -MAX_WBITS), Z_OK);
+			zs.next_in = (Bytef *)&zip[dataAt];
+			zs.avail_in = packedSize;
+			zs.next_out = (Bytef *)&unpacked[0];
+			zs.avail_out = (uInt)unpacked.size();
+			EXPECT_EQ_INT(inflate(&zs, Z_FINISH), Z_STREAM_END);
+			inflateEnd(&zs);
+		}
+		EXPECT_TRUE(unpacked == data);
+		cd += 46 + nameLen;
+	}
 	return true;
 }
 
@@ -4849,8 +4979,9 @@ bool TestRollbackProfiles() {
 	// An opponent that has not announced 4F support caps every profile at 3F.
 	EXPECT_EQ_INT(recommend(P::FLUIDITY, 100, 0, LEGACY_MAX_DELAY_FRAMES), 3);
 	EXPECT_EQ_INT(recommend(P::STANDARD, 200, 0, LEGACY_MAX_DELAY_FRAMES), 3);
-	// v1.0.6 Ultra Low-Latency: 2F at most, for both sides.
-	EXPECT_EQ_INT(LocalMaxDelayFrames(true), 2);
+	// v1.0.6.2: Ultra Low-Latency no longer caps the delay; a v1.0.6.1 opponent
+	// with it on still announces 2F, and the lower limit wins.
+	EXPECT_EQ_INT(LocalMaxDelayFrames(true), 4);
 	EXPECT_EQ_INT(LocalMaxDelayFrames(false), 4);
 	EXPECT_EQ_INT(AgreedMaxDelayFrames(4, true, 4), 4);
 	EXPECT_EQ_INT(AgreedMaxDelayFrames(4, false, 0), 3);  // older opponent
@@ -10162,6 +10293,70 @@ bool TestRollbackClockReadIndependence() {
 	return true;
 }
 
+// v1.0.6.2: a tap pressed and released between two samples (a stalled frame)
+// still reaches the next sample once, live and while rollback records input.
+bool TestControllerTapLatch() {
+	EXPECT_FALSE(Memory::IsActive());
+	struct Environment {
+		MIPSState *mips = currentMIPS;
+		CPUCore cpu = PSP_CoreParameter().cpuCore;
+		u32 memorySize = Memory::g_MemorySize;
+		bool memory = false, timing = false, hle = false, controls = false;
+		~Environment() {
+			if (controls) __CtrlShutdown();
+			if (hle) HLEShutdown();
+			if (timing) CoreTiming::Shutdown();
+			if (memory) { mipsr4k.Shutdown(); Memory::Shutdown(); }
+			currentMIPS = mips;
+			PSP_CoreParameter().cpuCore = cpu;
+			Memory::g_MemorySize = memorySize;
+		}
+	} environment;
+	Memory::g_MemorySize = Memory::RAM_NORMAL_SIZE;
+	environment.memory = Memory::Init(Memory::MemMapSetupFlags::Default);
+	EXPECT_TRUE(environment.memory);
+	PSP_CoreParameter().cpuCore = CPUCore::INTERPRETER;
+	mipsr4k.Reset();
+	CoreTiming::Init(currentMIPS); environment.timing = true;
+	HLEInit(); environment.hle = true;
+	__CtrlInit(); environment.controls = true;
+	const HLEFunction *peek = GetHLEFunc("sceCtrl", GetNibByName("sceCtrl", "sceCtrlPeekBufferPositive"));
+	EXPECT_TRUE(peek && peek->func);
+	const u32 addr = 0x08800000;
+	const int initialDown = currentMIPS->downcount;
+	int tick = 0;
+	auto sample = [&]() {
+		currentMIPS->downcount = initialDown - ++tick * 1000;
+		__CtrlVblank();
+		currentMIPS->r[MIPS_REG_A0] = addr;
+		currentMIPS->r[MIPS_REG_A1] = 1;
+		peek->func();
+		return (int)(Memory::ReadUnchecked_U32(addr + 4) & CTRL_MASK_USER);
+	};
+	for (int recording = 0; recording < 2; ++recording) {
+		std::string error;
+		CtrlRollbackHistoryPtr history;
+		if (recording) EXPECT_TRUE(__CtrlStartRollbackHistory(&history, &error));
+		// Tap during a stall: pressed and released before the next sample.
+		__CtrlUpdateButtons(CTRL_CROSS, 0);
+		__CtrlUpdateButtons(0, CTRL_CROSS);
+		EXPECT_EQ_INT(__CtrlPeekButtons(), 0);
+		EXPECT_EQ_INT(sample(), CTRL_CROSS);
+		EXPECT_EQ_INT(sample(), 0);  // Delivered once, then released.
+		// A held button stays held; releasing it is seen at the next sample.
+		__CtrlUpdateButtons(CTRL_SQUARE | CTRL_RIGHT, 0);
+		EXPECT_EQ_INT(sample(), CTRL_SQUARE | CTRL_RIGHT);
+		EXPECT_EQ_INT(sample(), CTRL_SQUARE | CTRL_RIGHT);
+		__CtrlUpdateButtons(0, CTRL_MASK_USER);
+		EXPECT_EQ_INT(sample(), 0);
+		if (recording) {
+			EXPECT_FALSE(__CtrlGetRollbackStats(history).failed);
+			EXPECT_TRUE(__CtrlEndRollbackHistory(history, &error));
+		}
+	}
+	return true;
+}
+
 bool TestRollbackControllerHistory() {
 	EXPECT_FALSE(Memory::IsActive());
 	struct Environment {
@@ -14081,6 +14276,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(RollbackDelaySimulation),
 	TEST_ITEM(Tekken6Chat),
 	TEST_ITEM(Tekken6Mods),
+	TEST_ITEM(RollbackReport),
 	TEST_ITEM(RollbackHeadDelta),
 	TEST_ITEM(RollbackUpdate),
 	TEST_ITEM(Capture),
@@ -14101,6 +14297,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(CoreCPUOwnerHandover),
 	TEST_ITEM(RollbackClockReadIndependence),
 	TEST_ITEM(RollbackControllerHistory),
+	TEST_ITEM(ControllerTapLatch),
 	TEST_ITEM(GGPORollback),
 	TEST_ITEM(GGPORollbackDeferred),
 	TEST_ITEM(RollbackReportWriter),

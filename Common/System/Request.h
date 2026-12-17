@@ -187,12 +187,22 @@ inline bool System_PublishCaptureVideo(std::string_view path, std::string_view s
 	return g_requestManager.MakeSystemRequest(SystemRequestType::PUBLISH_CAPTURE_VIDEO, NO_REQUESTER_TOKEN, nullptr, nullptr, path, subfolder, 0);
 }
 
+// Android: Report a Problem. mode "save" copies the .zip to Download/RollbackPSPTekken,
+// "share" opens the share menu for it.
+inline bool System_PublishReportFile(std::string_view path, std::string_view mode) {
+	return g_requestManager.MakeSystemRequest(SystemRequestType::PUBLISH_REPORT_FILE, NO_REQUESTER_TOKEN, nullptr, nullptr, path, mode, 0);
+}
+
 inline void System_NotifyUIEvent(UIEventNotification notification) {
 	g_requestManager.MakeSystemRequest(SystemRequestType::NOTIFY_UI_EVENT, NO_REQUESTER_TOKEN, nullptr, nullptr, "", "", (int64_t)notification, 0);
 }
 
 inline void System_SetKeepScreenBright(bool keepScreenBright) {
 	g_requestManager.MakeSystemRequest(SystemRequestType::SET_KEEP_SCREEN_BRIGHT, NO_REQUESTER_TOKEN, nullptr, nullptr, "", "", (int64_t)keepScreenBright);
+}
+
+inline void System_SetRollbackWifiLock(bool held) {
+	g_requestManager.MakeSystemRequest(SystemRequestType::SET_ROLLBACK_WIFI_LOCK, NO_REQUESTER_TOKEN, nullptr, nullptr, "", "", (int64_t)held);
 }
 
 inline void System_SetWindowTitle(std::string_view param) {

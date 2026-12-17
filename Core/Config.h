@@ -661,6 +661,13 @@ public:
 	bool bEnableNetworkChat;
 	bool bShowRollbackStats;  // Legacy on/off; migrated once into iRollbackStatsPosition.
 	int iRollbackStatsPosition;  // RollbackStatsPosition: 0 = off.
+	int iRollbackStatsOpacity;  // 0..100 percent opacity for rollback network statistics overlay.
+	bool bEnableTekken6Mods = true;  // Tekken 6 USA enhanced features: lobby system, rank overlay, all stages, chat bridge.
+	// v1.0.6.2: one switch per enhanced feature (used only while bEnableTekken6Mods is on).
+	bool bTekken6ModLobby = false;  // automatic lobby: off by default, best only on good connections
+	bool bTekken6ModLobbySelector = true;
+	bool bTekken6ModStages = true;
+	bool bTekken6ModRank = true;
 	int iRollbackProfile;  // 0 Standard, 1 Prioritize Response, 2 Prioritize Fluidity.
 	std::string sTekken6RollbackCoreProbe;  // Explicit launch-only localhost experiment.
 	bool bTekken6RollbackAuditOnly = false;  // Launch-only native baseline, no rollback.
@@ -798,7 +805,7 @@ public:
 	int iCaptureReplaySeconds = 30;          // 15, 30, 60, 120
 	bool bCaptureShowReplayButton = true;
 	bool bCaptureReplayNotification = true;
-	bool bCaptureShowRecordButton = true;
+	bool bCaptureShowRecordButton = false;
 	bool bCaptureRecordAudio = true;
 	bool bCaptureRecIndicator = true;
 	bool bCaptureRecTimer = true;
@@ -814,7 +821,7 @@ public:
 	std::string sCaptureDirectory;           // Empty = default (desktop Videos/PPSSPP, Android Movies/PPSSPP); Android: a folder content URI.
 	float fCaptureReplayButtonOpacity = 0.65f;
 	float fCaptureRecordButtonOpacity = 0.65f;
-	bool bCaptureDesktopButtons = true;      // Desktop: show the buttons without touch controls.
+	bool bCaptureDesktopButtons = false;     // Desktop: show the buttons without touch controls.
 	bool bCaptureKeysDefaulted = false;      // Alt+F10 / Alt+F9 added once for existing key maps.
 
 	void Load(const char *iniFileName = nullptr, const char *controllerIniFilename = nullptr);
@@ -873,6 +880,13 @@ public:
 
 	static int GetDefaultValueInt(int *configSetting);
 
+	// Session-only value (rollback match): memory keeps `value`, the ini files keep
+	// the player's own value, and ReleaseHeldSettings() puts the player's values back.
+	void HoldSetting(int *setting, int value);
+	void HoldSetting(bool *setting, bool value);
+	void ReleaseHeldSettings();
+	bool HeldUserValue(const void *setting, int *value, bool *isBool) const;
+
 	void DoNotSaveSetting(void *configSetting) {
 		settingsNotToSave_.push_back(configSetting);
 	}
@@ -907,6 +921,9 @@ private:
 	// A set make more sense, but won't have many entry, and I dont want to include the whole std::set header here
 	std::vector<std::string> appendedConfigUpdatedGames_;
 	std::vector<void *> settingsNotToSave_;
+	struct HeldSetting { void *ptr; bool isBool; int userValue; };
+	std::vector<HeldSetting> heldSettings_;
+	mutable std::mutex heldSettingsLock_;
 
 	bool ShouldSaveSetting(const void *configSetting) const;
 };

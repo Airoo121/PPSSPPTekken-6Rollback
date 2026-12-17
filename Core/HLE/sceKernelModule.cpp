@@ -1540,20 +1540,31 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		return nullptr;
 	}
 
-	// v1.0.6.1: the Tekken 6 USA mods (lobby picker, rank overlay, all stages) are
+	// v1.0.6.1: the Tekken 6 USA mods (lobby picker, rank progress, all stages) are
 	// built in memory from the original executable, as if the EBOOT were a modded one.
-	if (endsWith(filename, "BOOT.BIN") && g_paramSFO.GetDiscID() == "ULUS10466") {
+	if (endsWith(filename, "BOOT.BIN"))
+		Tekken6Mods::SetActiveFeatures(0);
+	if (g_Config.bEnableTekken6Mods && endsWith(filename, "BOOT.BIN") && g_paramSFO.GetDiscID() == "ULUS10466") {
 		std::vector<u8> modded;
 		std::string reason;
-		if (Tekken6Mods::PatchBootExecutable(g_paramSFO.GetDiscID(), ptr, elfSize, &modded, &reason)) {
+		// v1.0.6.2: each Enhanced Feature has its own switch.
+		uint32_t features = 0;
+		if (g_Config.bTekken6ModLobby) features |= Tekken6Mods::FEATURE_LOBBY;
+		if (g_Config.bTekken6ModLobbySelector) features |= Tekken6Mods::FEATURE_LOBBY_SELECTOR;
+		if (g_Config.bTekken6ModStages) features |= Tekken6Mods::FEATURE_STAGES;
+		if (g_Config.bTekken6ModRank) features |= Tekken6Mods::FEATURE_RANK;
+		if (Tekken6Mods::PatchBootExecutable(g_paramSFO.GetDiscID(), ptr, elfSize, &modded, &reason, features)) {
 			u8 *buffer = new u8[modded.size()];
 			memcpy(buffer, modded.data(), modded.size());
 			delete [] newptr;
 			newptr = buffer;
 			ptr = newptr;
 			elfSize = modded.size();
-			NOTICE_LOG(Log::sceModule, "Tekken 6 mods applied: lobby system, rank overlay, all stages (%d bytes)%s", (int)elfSize,
+			NOTICE_LOG(Log::sceModule, "Tekken 6 mods applied (%d bytes): automatic lobby %s, lobby selector %s, all stages %s, rank progress %s%s", (int)elfSize,
+				features & Tekken6Mods::FEATURE_LOBBY ? "on" : "off", features & Tekken6Mods::FEATURE_LOBBY_SELECTOR ? "on" : "off",
+				features & Tekken6Mods::FEATURE_STAGES ? "on" : "off", features & Tekken6Mods::FEATURE_RANK ? "on" : "off",
 				reason.empty() ? "" : " - merged into an already modded ISO, its own features kept");
+			Tekken6Mods::SetActiveFeatures(features | 0x80000000u);  // high bit: mods applied, even with every switch off
 			Tekken6Mods::SetBootNotice(true, reason);
 		} else if (!reason.empty()) {
 			WARN_LOG(Log::sceModule, "Tekken 6 mods not applied: %s", reason.c_str());

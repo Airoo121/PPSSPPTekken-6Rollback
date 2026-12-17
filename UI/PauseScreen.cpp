@@ -518,7 +518,7 @@ void GamePauseScreen::UpdateNetcodeStatus() {
 	auto nw = GetI18NCategory(I18NCat::NETWORKING);
 	switch (Tekken6Rollback::GetNetcodeStatus()) {
 	case Tekken6Rollback::NetcodeStatus::RollbackActive:
-		netcodeStatus_->SetLevelAndText(NoticeLevel::SUCCESS, nw->T("Netcode: Rollback active (1F)"));
+		netcodeStatus_->SetLevelAndText(NoticeLevel::SUCCESS, nw->T("Netcode: Rollback active"));
 		break;
 	case Tekken6Rollback::NetcodeStatus::RoundTransition:
 		netcodeStatus_->SetLevelAndText(NoticeLevel::INFO, nw->T("Netcode: Rollback round transition"));

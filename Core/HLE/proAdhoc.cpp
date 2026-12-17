@@ -360,7 +360,8 @@ void addFriend(SceNetAdhocctlConnectPacketS2C * packet) {
 	// addFriend/deleteFriendByIP for players who were not the opponent).
 	const bool endpointChanged = peer && (peer->ip_addr != packet->ip || peer->port_offset != offset);
 	const bool routeChanged = !peer || !peer->last_recv || endpointChanged;
-	PdpRouteChange change(__func__, routeChanged && __NetAdhocPeerChangeAffectsRollback(&packet->mac, endpointChanged));
+	const bool tekkenRollback = g_Config.bEnableTekken6Rollback && __NetAdhocTekkenRoomChatGame();
+	PdpRouteChange change(__func__, !tekkenRollback && routeChanged && __NetAdhocPeerChangeAffectsRollback(&packet->mac, endpointChanged));
 	// Already existed
 	if (peer != NULL) {
 		u32 tmpip = packet->ip;
@@ -1438,7 +1439,8 @@ void notifyAdhocctlHandlers(u32 flag, u32 error) {
 void freeFriendsRecursive(SceNetAdhocctlPeerInfo * node, int32_t* count) {
 	// End of List
 	if (node == NULL) return;
-	PdpRouteChange change(__func__);
+	const bool tekkenRollback = g_Config.bEnableTekken6Rollback && __NetAdhocTekkenRoomChatGame();
+	PdpRouteChange change(__func__, !tekkenRollback);
 
 	// Increase Recursion Depth
 	freeFriendsRecursive(node->next, count);
@@ -1452,7 +1454,8 @@ void freeFriendsRecursive(SceNetAdhocctlPeerInfo * node, int32_t* count) {
 void timeoutFriendsRecursive(SceNetAdhocctlPeerInfo * node, int32_t* count) {
 	// End of List
 	if (node == NULL) return;
-	PdpRouteChange change(__func__);
+	const bool tekkenRollback = g_Config.bEnableTekken6Rollback && __NetAdhocTekkenRoomChatGame();
+	PdpRouteChange change(__func__, !tekkenRollback);
 
 	// Increase Recursion Depth
 	timeoutFriendsRecursive(node->next, count);
@@ -1516,7 +1519,7 @@ static void CloseTekkenBridge(bool sayGoodbye) {
 }
 
 static bool TekkenBridgeWanted() {
-	return __NetAdhocTekkenRoomChatGame() && g_Config.bEnableNetworkChat && g_Config.bEnableWlan && friendFinderRunning &&
+	return g_Config.bEnableTekken6Mods && __NetAdhocTekkenRoomChatGame() && g_Config.bEnableNetworkChat && g_Config.bEnableWlan && friendFinderRunning &&
 		g_adhocServerConnected && adhocctlState == ADHOCCTL_STATE_CONNECTED && parameter.group_name.data[0] != 0 &&
 		!Tekken6Chat::IsGlobalGroup(parameter.group_name.data, ADHOCCTL_GROUPNAME_LEN) &&
 		g_adhocServerIP.in.sin_addr.s_addr != INADDR_NONE;

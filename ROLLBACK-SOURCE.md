@@ -1,9 +1,9 @@
-# RollbackPSPTekken v1.0.6.1 - corresponding source code
+# RollbackPSPTekken v1.0.6.2 - corresponding source code
 
-This tree is the complete corresponding source code of the **RollbackPSPTekken v1.0.6.1**
-release (Windows `RollbackPSPTekken.v1.0.6.1.Windows.zip`, Android
-`RollbackPSPTekken.v1.0.6.1.Android.apk`), published at
-https://github.com/Airoo121/PPSSPPTekken-6Rollback/releases/tag/v1.0.6.1
+This tree is the complete corresponding source code of the **RollbackPSPTekken v1.0.6.2**
+release (Windows `RollbackPSPTekken.v1.0.6.2.Windows.zip`, Android
+`RollbackPSPTekken.v1.0.6.2.Android.apk`), published at
+https://github.com/Airoo121/PPSSPPTekken-6Rollback/releases/tag/v1.0.6.2
 
 RollbackPSPTekken is a modified version of **PPSSPP**, the PSP emulator by Henrik Rydgård
 and the PPSSPP contributors (https://github.com/hrydgard/ppsspp). It adds GGPO-style
@@ -13,8 +13,9 @@ rollback netcode for Tekken 6 (USA, ULUS10466) on Android and Windows.
 
 Upstream PPSSPP commit `3c6c7f5` (2026-10-06, "Merge pull request #22433 from
 hrydgard/softgpu-threading", https://github.com/hrydgard/ppsspp/commit/3c6c7f548b1582956478779952e424e2e3ed8ddd).
-The first commit of this branch is that upstream tree, unmodified; the second commit adds
-this release, so `git diff HEAD~1 HEAD` shows every modification.
+The first commit of this branch is that upstream tree, unmodified; the next commit adds
+v1.0.6.1 and the last commit adds this release, so `git diff HEAD~1 HEAD` shows every
+change since v1.0.6.1 and the diff against the first commit shows every modification.
 
 Main modifications:
 - `Core/GGPORollback.*`, `Core/Tekken6Rollback*`, `Core/Rollback*`: rollback session,
@@ -33,6 +34,11 @@ Main modifications:
   are not in the upstream repository (https://github.com/Kethen/aemu_postoffice).
 - `Core/Capture/`, `UI/Rollback*`, `UI/CaptureSettingsScreen.*`, `Core/RollbackUpdater.*`,
   Android `Rollback*.java`: video capture, about/update screens and the in-app updater.
+- `Core/RollbackReport.*`, `UI/RollbackReportScreen.*`, Android `RollbackReportSaver.java`:
+  Report a Problem (sanitized log .zip).
+- `UI/GameSettingsScreen.*`: Rollback Netcode settings section and the Enhanced Features
+  pop-up; `Core/Tekken6Mods.*` and the version-3 mods asset add per-feature switches.
+- `Core/HLE/sceCtrl.cpp`: taps made between two controller samples reach the next sample.
 - `docs/GGPORollback.md`, `docs/rollback-*.md`, `Tools/rollback/`: design notes and tools.
 
 ## License
@@ -58,22 +64,23 @@ Submodules (unmodified upstream versions, pinned by this commit): run
 ### Windows (x64)
 - Visual Studio 2026 (18) Community, MSVC toolset 14.51, Windows SDK.
 - `MSBuild Windows\PPSSPP.sln /m /p:Configuration=Release /p:Platform=x64`
-- Output: `PPSSPPWindows64.exe`, distributed as `RollbackPSPTekken v1.0.6.1.exe` next to
-  the `assets` folder. `UnitTest.exe all` runs the unit tests (123 pass).
+- Output: `PPSSPPWindows64.exe`, distributed as `RollbackPSPTekken v1.0.6.2.exe` next to
+  the `assets` folder. `UnitTest.exe all` (run from the repository root) runs the unit tests (125 pass).
 
 ### Android
 - JDK 21, Android SDK (compileSdk 37), NDK 29.0.14206865, Gradle wrapper in this tree.
-- `gradlew :android:assembleNormalOptimized --init-script Tools/rollback/android/rollbackpsptekken.init.gradle -PANDROID_VERSION_CODE=1200601 -PANDROID_VERSION_NAME=v1.0.6.1`
-- The init script only sets the application id `org.ppsspp.ppsspp.rollbacktest` and the
-  app name `RollbackPSPTekken`.
+- `gradlew :android:assembleNormalOptimized -PANDROID_VERSION_CODE=1200603 -PANDROID_VERSION_NAME=v1.0.6.2`
+- The application id `org.ppsspp.ppsspp.rollbacktest` (same as v1.0.6.1, so it installs as an
+  update) is set in `android/build.gradle.kts` and the app name `RollbackPSPTekken` in
+  `android/res/values/strings.xml`; no init script is needed.
 - Output: `android/build/outputs/apk/normal/optimized/android-normal-optimized.apk`,
   signed with the PPSSPP repository's debug key (`android/debug.keystore`).
 
 ## Released files (SHA-256)
 
-- Windows exe `RollbackPSPTekken v1.0.6.1.exe`: `0aae524151ee283672b0ff139961b7160e81a22cc4a7bf94cc203a424157e6ff`
-- Windows zip `RollbackPSPTekken.v1.0.6.1.Windows.zip`: `aea78f6fa5779b07a94fcecbc4405d19f016f19789017e08c54f3a7a61c241c3`
-- Android `RollbackPSPTekken.v1.0.6.1.Android.apk`: `1a52ec878262748afa15046d004e72e02ed23871038adf4e1a889b3334fd6fba`
+- Windows exe `RollbackPSPTekken v1.0.6.2.exe`: `cb41aea37d1fd0496983a1a0ffa5b6806077609a9d5b2d8001c21900bf059d37`
+- Windows zip `RollbackPSPTekken.v1.0.6.2.Windows.zip`: `453a5d9c5abf2a380c3e952f6ed106b8ca56dbc048b6631252c8fd190fc231c5`
+- Android `RollbackPSPTekken.v1.0.6.2.Android.apk`: `b24acfa20c3dcaaafc91fc0725c698fbc676976dc80d9e776483cff84c0fc513`
 
 Exact byte-for-byte rebuilds depend on the build paths and build date (embedded in the
 binaries); the code itself rebuilds identically from this tree.

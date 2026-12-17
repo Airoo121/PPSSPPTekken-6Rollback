@@ -41,6 +41,7 @@
 #include "Core/RollbackBuildInfo.h"
 #include "UI/MainScreen.h"
 #include "UI/RollbackAboutScreen.h"
+#include "UI/RollbackReportScreen.h"
 #include "UI/RollbackUpdateScreen.h"
 #include "UI/GameScreen.h"
 #include "UI/GameInfoCache.h"
@@ -321,6 +322,12 @@ void MainScreen::CreateMainButtons(UI::ViewGroup *parent, bool portrait) {
 			screenManager()->push(new RollbackUpdateScreen());
 		});
 	}
+	// v1.0.6.2: Report a Problem. Makes a .zip of the logs (private data removed)
+	// and opens the GitHub "New issue" page to attach it.
+	Choice *report = portrait ? new Choice(ImageID("I_WARNING"), new LinearLayoutParams()) : new Choice("Report a Problem");
+	parent->Add(report)->OnClick.Add([this](UI::EventParams &e) {
+		screenManager()->push(new RollbackReportScreen());
+	});
 	// About this fork, below Check for Updates. In portrait the single About icon
 	// opens it; it links to the original PPSSPP credits.
 	auto openAbout = [this](UI::EventParams &e) { screenManager()->push(new RollbackAboutScreen()); };

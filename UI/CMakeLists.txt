@@ -35,6 +35,8 @@ list(APPEND UISource
 	RollbackUpdateScreen.cpp
 	RollbackAboutScreen.h
 	RollbackAboutScreen.cpp
+	RollbackReportScreen.h
+	RollbackReportScreen.cpp
 	CaptureSettingsScreen.h
 	CaptureSettingsScreen.cpp
 	BaseScreens.h

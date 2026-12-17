@@ -1025,9 +1025,43 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	PopupMultiChoice *relayModePopup = networkingSettings->Add(new PopupMultiChoice(&g_Config.iAdhocServerRelayMode, n->T("Try to use server-provided packet relay"), relayModes, 0, ARRAY_SIZE(relayModes), I18NCat::DIALOG, screenManager()));
 	relayModePopup->SetEnabled(!PSP_IsInited());
 	networkingSettings->Add(new SettingHint(n->T("PacketRelayHint", "Available on servers that provide 'aemu_postoffice' packet relay, like socom.cc. Disable this for LAN or VPN play. Can be more reliable, but sometimes slower."), relayModePopup));
-	CheckBox *rollback = networkingSettings->Add(new CheckBox(&g_Config.bEnableTekken6Rollback, n->T("Enable Tekken 6 rollback netcode (experimental)")));
+	networkingSettings->Add(new CheckBox(&g_Config.bEnableAdhocServer, n->T("Enable built-in ad hoc server")));
+	PopupTextInputChoice *nickname = networkingSettings->Add(new PopupTextInputChoice(GetRequesterToken(), &g_Config.sNickName, sy->T("Nickname"), "", 32, screenManager()));
+	if (g_Config.sNickName == "PPSSPP") {
+		nickname->SetIconRight(ImageID("I_WARNING"));
+	}
+	nickname->OnChange.Add([this](UI::EventParams &e) {
+		RecreateViews();
+	});
+	networkingSettings->Add(new SettingHint(n->T("Try to pick a unique nickname for ad hoc play"), nullptr));
+	networkingSettings->Add(new ItemHeader(n->T("Rollback Netcode")));
+	CheckBox *rollback = networkingSettings->Add(new CheckBox(&g_Config.bEnableTekken6Rollback, n->T("Enable Rollback Netcode")));
 	rollback->SetEnabled(!PSP_IsInited());
-	networkingSettings->Add(new SettingHint(n->T("Both players need compatible rollback builds and this setting enabled before starting the game. Input delay is chosen automatically each round (1-4F) from the connection."), rollback));
+	networkingSettings->Add(new SettingHint(n->T("EnableRollbackNetcodeHint", "Currently available for Tekken 6 (USA) only. Both players need compatible rollback builds enabled before starting the game. Input delay is chosen automatically each round (1-4F) from the connection."), rollback));
+	// v1.0.6.2: one item; pressing it opens a pop-up with the main switch and each feature.
+	auto *tekkenMods = networkingSettings->Add(new ChoiceWithCallbackValueDisplay(n->T("Tekken 6 Enhanced Features"), [] {
+		const Tekken6FeatureSwitches s = Tekken6FeatureSwitches::FromConfig();
+		if (!s.enabled) return std::string("Off");
+		const int on = (int)s.lobby + (int)s.selector + (int)s.stages + (int)s.rank;
+		return on == 4 ? std::string("On") : StringFromFormat("On (%d of 4)", on);
+	}));
+	tekkenMods->OnClick.Add([this](UI::EventParams &e) {
+		auto n = GetI18NCategory(I18NCat::NETWORKING);
+		auto *popup = new Tekken6FeaturesScreen(n->T("Tekken 6 Enhanced Features"), [this](const Tekken6FeatureSwitches &chosen) {
+			const Tekken6FeatureSwitches old = Tekken6FeatureSwitches::FromConfig();
+			if (chosen == old) return;
+			chosen.ToConfig();
+			RecreateViews();
+			// Restart puts the new switches to work; Cancel puts the old ones back.
+			TriggerRestartOrDo([this, old]() {
+				old.ToConfig();
+				RecreateViews();
+			});
+		});
+		if (e.v) popup->SetPopupOrigin(e.v);
+		screenManager()->push(popup);
+	});
+	networkingSettings->Add(new SettingHint(n->T("EnableTekken6ModsHint", "Tekken 6 (USA) only: automatic lobby, lobby selector, all multiplayer stages (maps), rank progress and lobby chat bridge. Press to switch each one on or off. Both players need the same All multiplayer stages and Rank progress for rollback. Turn it off for normal/vanilla Tekken 6 or delay-based play. Requires restarting the app."), tekkenMods));
 	static const char *rollbackProfiles[] = { "Standard", "Prioritize Response", "Prioritize Fluidity" };
 	PopupMultiChoice *rollbackProfile = networkingSettings->Add(new PopupMultiChoice(&g_Config.iRollbackProfile, n->T("Rollback Profile"), rollbackProfiles, 0, ARRAY_SIZE(rollbackProfiles), I18NCat::NETWORKING, screenManager()));
 	// Grayed out (and kept) while rollback is off; a change applies from the next round.
@@ -1037,19 +1071,13 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	static const char *rollbackStatsPositions[] = { "Off", "Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Center", "Bottom Right" };
 	auto *rollbackStats = networkingSettings->Add(new PopupMultiChoice(&g_Config.iRollbackStatsPosition, n->T("Show rollback network statistics"), rollbackStatsPositions, 0, ARRAY_SIZE(rollbackStatsPositions), I18NCat::DIALOG, screenManager()));
 	networkingSettings->Add(new SettingHint(n->T("RollbackStatsHint", "Ping, applied input delay, and latest correction during an active rollback match."), rollbackStats));
+	PopupSliderChoice *rollbackStatsOpacity = networkingSettings->Add(new PopupSliderChoice(&g_Config.iRollbackStatsOpacity, 0, 100, 72, n->T("RollbackStatsOpacity", "Rollback network statistics opacity"), 1, screenManager(), "%"));
+	rollbackStatsOpacity->SetEnabledFunc([] { return g_Config.iRollbackStatsPosition != (int)RollbackStatsPosition::OFF; });
+	rollbackStatsOpacity->SetFormat("%i%%");
 	// "Verify rollback corrections (slow)" is a diagnostics-only mode; it is no
 	// longer in the menu (ppsspp.ini Tekken6RollbackVerifyCorrections still works).
 
-	PopupTextInputChoice *nickname = networkingSettings->Add(new PopupTextInputChoice(GetRequesterToken(), &g_Config.sNickName, sy->T("Nickname"), "", 32, screenManager()));
-	if (g_Config.sNickName == "PPSSPP") {
-		nickname->SetIconRight(ImageID("I_WARNING"));
-	}
-	nickname->OnChange.Add([this](UI::EventParams &e) {
-		RecreateViews();
-	});
-	networkingSettings->Add(new SettingHint(n->T("Try to pick a unique nickname for ad hoc play"), nullptr));
 
-	networkingSettings->Add(new CheckBox(&g_Config.bEnableAdhocServer, n->T("Enable built-in ad hoc server")));
 
 	networkingSettings->Add(new ItemHeader(n->T("Infrastructure")));
 	if (g_Config.sInfrastructureUsername.empty()) {
@@ -1913,6 +1941,64 @@ void RestoreSettingsScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	parent->Add(new BitCheckBox(&restoreFlags_, (int)RestoreSettingsBits::SETTINGS, ga->T("Game Settings")));
 	parent->Add(new BitCheckBox(&restoreFlags_, (int)RestoreSettingsBits::CONTROLS, ms->T("Controls")));
 	parent->Add(new BitCheckBox(&restoreFlags_, (int)RestoreSettingsBits::RECENT, mm->T("Recent")));
+}
+
+Tekken6FeatureSwitches Tekken6FeatureSwitches::FromConfig() {
+	return { g_Config.bEnableTekken6Mods, g_Config.bTekken6ModLobby, g_Config.bTekken6ModLobbySelector,
+		g_Config.bTekken6ModStages, g_Config.bTekken6ModRank };
+}
+
+void Tekken6FeatureSwitches::ToConfig() const {
+	g_Config.bEnableTekken6Mods = enabled;
+	g_Config.bTekken6ModLobby = lobby;
+	g_Config.bTekken6ModLobbySelector = selector;
+	g_Config.bTekken6ModStages = stages;
+	g_Config.bTekken6ModRank = rank;
+}
+
+Tekken6FeaturesScreen::Tekken6FeaturesScreen(std::string_view title, std::function<void(const Tekken6FeatureSwitches &)> onOK)
+	: PopupScreen(title), switches_(Tekken6FeatureSwitches::FromConfig()), onOK_(std::move(onOK)) {}
+
+// Each feature is a checkbox; Cancel (left) and Confirm (right) close the list.
+void Tekken6FeaturesScreen::CreatePopupContents(UI::ViewGroup *parent) {
+	using namespace UI;
+	auto n = GetI18NCategory(I18NCat::NETWORKING);
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	ScrollView *scroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
+	LinearLayout *items = new LinearLayoutList(ORIENT_VERTICAL);
+	items->SetSpacing(0.0f);
+	Tekken6FeatureSwitches *s = &switches_;
+	auto add = [&](bool *value, std::string_view label, std::function<bool()> enabled) {
+		CheckBox *box = items->Add(new CheckBox(value, label));
+		if (enabled) box->SetEnabledFunc(enabled);
+	};
+	// "Name (short description)": the checkbox wraps and squeezes text to fit the row.
+	add(&s->enabled, n->T("Tekken6ModsMainLabel", "Enable Tekken 6 Enhanced Features (USA only)"), nullptr);
+	add(&s->lobby, n->T("Tekken6ModLobbyLabel", "Automatic lobby (private lobby - Warning: both need it ON)"),
+		[s] { return s->enabled; });
+	add(&s->selector, n->T("Tekken6ModLobbySelectorLabel", "Lobby selector (L/R picks the lobby or room)"),
+		[s] { return s->enabled; });
+	add(&s->stages, n->T("Tekken6ModStagesLabel", "All multiplayer stages (every stage online)"), [s] { return s->enabled; });
+	add(&s->rank, n->T("Tekken6ModRankLabel", "Rank progress (shows your progress to the next rank)"), [s] { return s->enabled; });
+	scroll->Add(items);
+	parent->Add(scroll);
+
+	LinearLayout *buttons = parent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	buttons->SetSpacing(0);
+	const Margins margins(5, 5);
+	buttons->Add(new Choice(di->T("Cancel"), new LinearLayoutParams(1.0f, margins)))->OnClick.Add([this](EventParams &e) {
+		TriggerFinish(DialogResult::DR_CANCEL);
+	});
+	buttons->Add(new Choice(di->T("Confirm"), new LinearLayoutParams(1.0f, margins)))->OnClick.Add([this](EventParams &e) {
+		TriggerFinish(DialogResult::DR_OK);
+	});
+}
+
+// Confirm saves the switches and restarts the app (the restart prompt warns first);
+// Cancel, back or a press outside the list changes nothing.
+void Tekken6FeaturesScreen::OnCompleted(DialogResult result) {
+	if (result == DialogResult::DR_OK && onOK_)
+		onOK_(switches_);
 }
 
 void RestoreSettingsScreen::OnCompleted(DialogResult result) {

@@ -124,6 +124,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	private SizeManager sizeManager = null;
 	private static LocationHelper mLocationHelper;
 	private static InfraredHelper mInfraredHelper;
+	private static boolean mInfraredHelperFailed = false;
 	private static CameraHelper mCameraHelper;
 
 	private static final String[] permissionsForStorage = {
@@ -491,14 +492,6 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		if (mLocationHelper == null) {
 			mLocationHelper = new LocationHelper(this);
 		}
-		try {
-			if (mInfraredHelper == null) {
-				mInfraredHelper = new InfraredHelper(this);
-			}
-		} catch (Exception e) {
-			mInfraredHelper = null;
-			Log.i(TAG, "InfraredHelper exception: " + e);
-		}
 		// android.graphics.SurfaceTexture is not available before version 11.
 		mCameraHelper = new CameraHelper(this);
 	}
@@ -593,8 +586,11 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		}
 	}
 
-	private boolean useImmersive() {
-		String immersive = NativeApp.queryConfig("immersiveMode");
+	// The setting is per orientation. During a rotation the native side still has the old one (it follows
+	// the surface size), so say which one we mean (PPSSPP v2.0 978772d1).
+	private boolean useImmersive(int orientation) {
+		boolean portrait = orientation == Configuration.ORIENTATION_PORTRAIT;
+		String immersive = NativeApp.queryConfig(portrait ? "immersiveModePortrait" : "immersiveModeLandscape");
 		return immersive.equals("1");
 	}
 
@@ -623,15 +619,16 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 		);
 
+		final boolean immersive = useImmersive(orientation);
 		if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
-			if (useImmersive()) {
+			if (immersive) {
 				controller.hide(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
 			} else {
 				controller.hide(WindowInsetsCompat.Type.statusBars());  // we always hide the status bar in landscape.
 				controller.show(WindowInsetsCompat.Type.navigationBars());
 			}
 		} else {
-			if (useImmersive()) {
+			if (immersive) {
 				controller.hide(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
 			} else {
 				controller.show(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
@@ -1023,10 +1020,39 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		lifeCycle.onStop();
 	}
 
+	// Low-latency Wi-Fi (Android 10+) is held only while a rollback match runs
+	// ("rollback_wifi_lock" from native) and only while the app is in front.
+	private android.net.wifi.WifiManager.WifiLock lowLatencyWifiLock = null;
+	private boolean rollbackWifiLockWanted = false;
+
+	private void updateLowLatencyWifi(boolean hold) {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+		try {
+			if (hold) {
+				if (lowLatencyWifiLock == null) {
+					android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+					if (wifi == null) return;
+					lowLatencyWifiLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "RollbackPSPTekken:match");
+					lowLatencyWifiLock.setReferenceCounted(false);
+				}
+				if (!lowLatencyWifiLock.isHeld()) {
+					lowLatencyWifiLock.acquire();
+					Log.i(TAG, "Low-latency Wi-Fi lock held for the rollback match");
+				}
+			} else if (lowLatencyWifiLock != null && lowLatencyWifiLock.isHeld()) {
+				lowLatencyWifiLock.release();
+				Log.i(TAG, "Low-latency Wi-Fi lock released");
+			}
+		} catch (Exception e) {
+			Log.w(TAG, "Low-latency Wi-Fi lock unavailable: " + e);
+		}
+	}
+
 	@Override
 	protected void onPause() {
 		super.onPause();
 		lifeCycle.onPause();
+		updateLowLatencyWifi(false);
 
 		InputManager inputManager = (InputManager)getSystemService(Context.INPUT_SERVICE);
 		inputManager.unregisterInputDeviceListener(inputDeviceListener);
@@ -1058,6 +1084,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	protected void onResume() {
 		super.onResume();
 		lifeCycle.onResume();
+		if (rollbackWifiLockWanted) updateLowLatencyWifi(true);
 		// Back from the "Install unknown apps" screen: continue a pending update.
 		RollbackUpdateInstaller.resumeIfPending(this);
 
@@ -1510,6 +1537,8 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			return RollbackUpdateInstaller.install(this, params);
 		} else if (command.equals("publish_capture_video")) {
 			return RollbackCaptureSaver.publish(this, params);
+		} else if (command.equals("publish_report_zip")) {
+			return RollbackReportSaver.publish(this, params);
 		} else if (command.equals("launchEmail")) {
 			try {
 				Intent send = new Intent(Intent.ACTION_SENDTO);
@@ -1730,6 +1759,16 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			}
 			return true;
 		} else if (command.equals("infrared_command")) {
+			// Created on first use: asking the IR service about the emitter can hang, and only the
+			// games that use the IR port need it (PPSSPP v2.0 510e4d0b).
+			if (mInfraredHelper == null && !mInfraredHelperFailed) {
+				try {
+					mInfraredHelper = new InfraredHelper(getApplicationContext());
+				} catch (Exception e) {
+					mInfraredHelperFailed = true;
+					Log.i(TAG, "InfraredHelper exception: " + e);
+				}
+			}
 			if (mInfraredHelper == null) {
 				return false;
 			}
@@ -1774,6 +1813,10 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			} else if (params.equals("stopRecording")) {
 				NativeApp.audioRecording_Stop();
 			}
+		} else if (command.equals("rollback_wifi_lock")) {
+			rollbackWifiLockWanted = params.equals("on");
+			updateLowLatencyWifi(rollbackWifiLockWanted);
+			return true;
 		} else if (command.equals("set_keep_screen_bright")) {
 			Window window = this.getWindow();
 			if (params.equals("on")) {

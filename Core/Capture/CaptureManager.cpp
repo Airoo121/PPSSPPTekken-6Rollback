@@ -246,7 +246,15 @@ struct Manager {
 	std::atomic<int> captureWidth{ 0 };
 	std::atomic<int> captureHeight{ 0 };
 	std::atomic<int> effectiveFps{ 30 };
-	int64_t nextCaptureUs = 0;
+	// Cadence clock (render thread only). Frames are picked by emulated frame
+	// (vblank) count and stamped on an even grid of the PSP's 59.94 Hz frame
+	// time, which is slowly pulled toward the wall clock so audio stays in sync.
+	bool cadenceValid = false;
+	int64_t lastSlot = 0;
+	double cadenceUs = 0.0;      // Timestamp of the last captured frame (smoothed).
+	double cadencePeriodUs = 0.0;  // Current frame period estimate.
+	int64_t lastPtsUs = 0;
+	int cadenceFps = 0;  // Capture rate the clock runs at; a change restarts it.
 	std::atomic<int> renderSupport{ -1 };  // -1 unknown, 0 no, 1 yes
 	std::string renderReason;
 
@@ -551,7 +559,11 @@ void EncoderThread(EncoderConfig cfg, uint32_t generation) {
 
 		if (frame) {
 			const bool force = m.forceKeyframe.exchange(false);
-			backend->EncodeVideo(frame->pixels.data(), frame->width * 4, framePts, force);
+			if (!backend->EncodeVideo(frame->pixels.data(), frame->width * 4, framePts, force)) {
+				m.droppedFrames++;
+				if (force)
+					m.forceKeyframe = true;  // Ask again with the next frame.
+			}
 			std::lock_guard<std::mutex> guard(m.mutex);
 			m.freeFrames.push_back(frame);
 		}
@@ -720,7 +732,10 @@ void StartEncoder(const EncoderConfig &cfg) {
 #endif
 		size_t want = (size_t)(bytesPerSecond * (seconds + 3) * 3 / 2) + 4 * 1024 * 1024;
 		m.replay.SetLimits((seconds + 2) * 1000000LL, std::min(want, cap));
-		m.maxQueuedFrames = g_Config.bCaptureDropCaptureFramesFirst ? 2 : 4;
+		// Deep enough to ride out a slow encoder frame (or a GC pause in the
+		// Android MediaCodec glue) without losing frames: 720p is 3.7 MB a frame.
+		// "Drop capture frames first" keeps it shorter to save memory.
+		m.maxQueuedFrames = g_Config.bCaptureDropCaptureFramesFirst ? 4 : 6;
 		const size_t poolSize = (size_t)m.maxQueuedFrames + 2;
 		if (m.allFrames.size() < poolSize) {
 			while (m.allFrames.size() < poolSize) {
@@ -737,6 +752,7 @@ void StartEncoder(const EncoderConfig &cfg) {
 	m.captureWidth = cfg.width;
 	m.captureHeight = cfg.height;
 	m.effectiveFps = cfg.fps;
+	m.cadenceValid = false;
 	m.stopEncoder = false;
 	m.encoderRunning = true;
 	m.wantFrames = true;
@@ -1014,26 +1030,68 @@ void Update() {
 	ShowNotices();
 }
 
-bool WantFrame(int64_t nowUs, int *width, int *height) {
+bool WantFrame(int64_t nowUs, int gameFrame, int64_t *ptsUs, int *width, int *height) {
 	if (!g_manager || !M().wantFrames || !M().encoderReady)
 		return false;
 	Manager &m = M();
-	int fps = m.effectiveFps;
+	int fps = std::max(1, m.effectiveFps.load());
 	if (g_Config.bCapturePerformanceProtection) {
-		// While emulation runs below full speed, capture at most every other
-		// frame so the GPU copy and readback never deepen the slowdown.
+		// While emulation runs below full speed, capture fewer frames so the GPU
+		// copy and readback never deepen the slowdown.
 		float vps = 0.0f, fpsEstimate = 0.0f, actualFps = 0.0f;
 		__DisplayGetFPS(&vps, &fpsEstimate, &actualFps);
 		if (actualFps > 1.0f && actualFps < 54.0f)
 			fps = std::min(fps, 20);
 	}
-	const int64_t interval = 1000000 / std::max(1, fps);
-	if (nowUs < m.nextCaptureUs)
+	if (fps != m.cadenceFps) {
+		// The capture rate changed (performance protection, adaptive quality):
+		// restart the clock at the new rate.
+		m.cadenceFps = fps;
+		m.cadenceValid = false;
+	}
+	// One capture per emulated frame slot: every vblank at 60 FPS, every second
+	// one at 30. A host present that shows the same game frame again (120 Hz
+	// screens, UI-only redraws) is never captured twice, and the choice no
+	// longer depends on host present timing, which jitters on phones.
+	const int64_t slot = (int64_t)gameFrame * fps / 60;
+	// PSP frame time is 1001/60000 s, so 30 FPS is 29.97 and 60 is 59.94.
+	const double frameUs = 1001000.0 / fps;  // 33366.7 us at 30, 16683.3 at 60
+	if (m.cadenceValid && slot == m.lastSlot)
 		return false;
-	// Stay on the grid, but never try to catch up on missed frames.
-	m.nextCaptureUs += interval;
-	if (m.nextCaptureUs < nowUs)
-		m.nextCaptureUs = nowUs + interval / 2;
+	const int64_t step = m.cadenceValid ? slot - m.lastSlot : 0;
+	double ideal;
+	if (!m.cadenceValid || step < 0 || step > fps) {
+		// Start, reset, or a long gap (pause, load, fast-forward): restart the clock.
+		ideal = (double)nowUs;
+		m.cadencePeriodUs = frameUs;
+		m.cadenceValid = true;
+	} else {
+		// Skipped slots (emulator frameskip) advance the clock by whole frames;
+		// the video holds the last frame for them rather than squeezing time.
+		ideal = m.cadenceUs + (double)step * m.cadencePeriodUs;
+		const double err = (double)nowUs - ideal;
+		if (err > 4.0 * frameUs || err < -4.0 * frameUs) {
+			// Far off (a stall): snap back to real time.
+			ideal = (double)nowUs;
+			m.cadencePeriodUs = frameUs;
+		} else {
+			// A small phase-locked loop on the wall clock: present jitter (a few
+			// ms on phones) moves a timestamp by 1/16 of it, so frame spacing in
+			// the file stays even, while the period term follows a sustained speed
+			// change (emulation at 95%) so audio and video stay in sync.
+			ideal += err / 16.0;
+			m.cadencePeriodUs = std::clamp(m.cadencePeriodUs + err / 256.0, frameUs * 0.5, frameUs * 2.0);
+		}
+	}
+	m.cadenceUs = ideal;
+	m.lastSlot = slot;
+
+	int64_t pts = (int64_t)(ideal + 0.5);
+	if (pts <= m.lastPtsUs)
+		pts = m.lastPtsUs + (int64_t)(frameUs / 2.0);
+	m.lastPtsUs = pts;
+
+	*ptsUs = pts;
 	*width = m.captureWidth;
 	*height = m.captureHeight;
 	return true;

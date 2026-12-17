@@ -84,6 +84,9 @@
     <ClCompile Include="RollbackAboutScreen.cpp">
       <Filter>Screens</Filter>
     </ClCompile>
+    <ClCompile Include="RollbackReportScreen.cpp">
+      <Filter>Screens</Filter>
+    </ClCompile>
     <ClCompile Include="CaptureSettingsScreen.cpp">
       <Filter>Screens</Filter>
     </ClCompile>
@@ -251,6 +254,9 @@
       <Filter>Screens</Filter>
     </ClInclude>
     <ClInclude Include="RollbackAboutScreen.h">
+      <Filter>Screens</Filter>
+    </ClInclude>
+    <ClInclude Include="RollbackReportScreen.h">
       <Filter>Screens</Filter>
     </ClInclude>
     <ClInclude Include="Store.h">

@@ -36,7 +36,7 @@ Android: Java/SDK/NDK/CMake are installed. The daemon JVM criteria were adjusted
 
 ## Additional requested features
 
-The goal was a top-center horizontal status line for both players and rollback frames, then ISO Find Match / Ranked Match integrated with rollback and relay.
+The user requested a top-center horizontal status line for both players and rollback frames, then ISO Find Match / Ranked Match integrated with rollback and relay.
 
 - Display real session metrics only. Unknown ping must be unavailable, not zero. A peer round-trip time is one path measurement; do not fabricate distinct one-way P1/P2 delays. If both sides are shown, each must be labeled as that peer's measured/reported RTT, with freshness handling. Relay RTT and peer RTT are different measurements.
 - Show the actual number of simulation frames replayed during a correction. Distinguish prediction depth, configured rollback limit, and correction count. They are not interchangeable statistics.

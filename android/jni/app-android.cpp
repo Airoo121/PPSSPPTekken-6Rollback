@@ -567,6 +567,11 @@ static std::string QueryConfig(std::string_view query) {
 		INFO_LOG(Log::G3D, "g_Config.screenRotation = %d", g_Config.iScreenRotation);
 		snprintf(temp, sizeof(temp), "%d", g_Config.iScreenRotation);
 		return temp;
+	} else if (query == "immersiveModePortrait") {
+		// The caller names the orientation: mid-rotation, g_display still has the old one (PPSSPP v2.0 978772d1).
+		return g_Config.GetDisplayLayoutConfig(DeviceOrientation::Portrait).bImmersiveMode ? "1" : "0";
+	} else if (query == "immersiveModeLandscape") {
+		return g_Config.GetDisplayLayoutConfig(DeviceOrientation::Landscape).bImmersiveMode ? "1" : "0";
 	} else if (query == "immersiveMode") {
 		return g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation()).bImmersiveMode ? "1" : "0";
 	} else if (query == "sustainedPerformanceMode") {
@@ -1120,6 +1125,9 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 	case SystemRequestType::SET_KEEP_SCREEN_BRIGHT:
 		PushCommand("set_keep_screen_bright", param3 ? "on" : "off");
 		return true;
+	case SystemRequestType::SET_ROLLBACK_WIFI_LOCK:
+		PushCommand("rollback_wifi_lock", param3 ? "on" : "off");
+		return true;
 	case SystemRequestType::SHOW_FILE_IN_FOLDER:
 		PushCommand("show_folder", param1);
 		return true;
@@ -1128,6 +1136,9 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 		return true;
 	case SystemRequestType::PUBLISH_CAPTURE_VIDEO:
 		PushCommand("publish_capture_video", param1 + "|" + param2);
+		return true;
+	case SystemRequestType::PUBLISH_REPORT_FILE:
+		PushCommand("publish_report_zip", param1 + "|" + param2);
 		return true;
 	default:
 		return false;

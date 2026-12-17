@@ -88,6 +88,7 @@ enum class SystemRequestType {
 
 	NOTIFY_UI_EVENT,  // Used to manage events that are useful for popup virtual keyboards.
 	SET_KEEP_SCREEN_BRIGHT,
+	SET_ROLLBACK_WIFI_LOCK,  // Android: low-latency Wi-Fi only while a rollback match runs.
 
 	// High-level hardware control
 	CAMERA_COMMAND,
@@ -108,6 +109,8 @@ enum class SystemRequestType {
 	INSTALL_UPDATE_PACKAGE,  // Android: RollbackPSPTekken update APK.
 
 	PUBLISH_CAPTURE_VIDEO,  // Android: move a finished capture MP4 into the shared Movies collection.
+
+	PUBLISH_REPORT_FILE,  // Android: Report a Problem .zip, saved to Download/RollbackPSPTekken or shared.
 };
 
 // Run a closure on the main thread. Used to safely implement UI that runs on another thread.

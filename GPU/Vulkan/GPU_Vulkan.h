@@ -83,4 +83,7 @@ private:
 	PipelineManagerVulkan *pipelineManager_;
 
 	Path shaderCachePath_;
+	// Periodic pipeline cache save outside rollback matches (BeginHostFrame).
+	int lastSavedPipelineCount_ = 0;
+	double lastPipelineSaveTime_ = 0.0;
 };

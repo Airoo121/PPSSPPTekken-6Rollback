@@ -28,6 +28,8 @@
 #include "Common/Data/Text/StringWriter.h"
 
 #include "Core/Config.h"
+#include "Core/Core.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "Core/Reporting.h"
 #include "Core/System.h"
 #include "Core/ELF/ParamSFO.h"
@@ -91,6 +93,9 @@ GPU_Vulkan::GPU_Vulkan(GraphicsContext *gfxCtx, Draw::DrawContext *draw)
 		File::CreateFullPath(GetSysDirectory(DIRECTORY_APP_CACHE));
 		shaderCachePath_ = GetSysDirectory(DIRECTORY_APP_CACHE) / (discID + ".vkshadercache");
 		LoadCache(shaderCachePath_, true);
+		// Baseline for the periodic save: what was just loaded needs no rewrite.
+		lastSavedPipelineCount_ = pipelineManager_->GetNumPipelines();
+		lastPipelineSaveTime_ = time_now_d();
 	}
 
 	InitDeviceObjects();
@@ -266,6 +271,21 @@ void GPU_Vulkan::BeginHostFrame(const DisplayLayoutConfig &config) {
 		shaderManager_->ClearShaders();
 		framebufferManager_->ClearAllDepthBuffers();
 		gstate_c.useFlagsChanged = false;
+	}
+
+	// Save new pipelines now and then instead of only at exit, so a crash or an Android
+	// task-kill doesn't lose them. Never during a rollback match (the file write would
+	// land on a frame), only every 30 s or more and only when there is something new.
+	const Tekken6Rollback::NetcodeStatus netcode = Tekken6Rollback::GetNetcodeStatus();
+	if (shaderCachePath_.Valid() && coreState == CORE_RUNNING_CPU &&
+		netcode != Tekken6Rollback::NetcodeStatus::RollbackActive && netcode != Tekken6Rollback::NetcodeStatus::RoundTransition) {
+		const int pipelines = pipelineManager_->GetNumPipelines();
+		const double now = time_now_d();
+		if (pipelines > lastSavedPipelineCount_ && now - lastPipelineSaveTime_ >= 30.0) {
+			lastSavedPipelineCount_ = pipelines;
+			lastPipelineSaveTime_ = now;
+			SaveCache(shaderCachePath_);
+		}
 	}
 
 	if (dumpNextFrame_) {

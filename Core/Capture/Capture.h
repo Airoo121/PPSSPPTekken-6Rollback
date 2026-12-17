@@ -27,8 +27,9 @@ void StopAll();
 
 // --- Render thread ---------------------------------------------------------
 
-// Whether the presentation code should capture this frame, and at what size.
-bool WantFrame(int64_t nowUs, int *width, int *height);
+// Whether the presentation code should capture this frame, at what size, and
+// with which timestamp. gameFrame is the emulated vblank count.
+bool WantFrame(int64_t nowUs, int gameFrame, int64_t *ptsUs, int *width, int *height);
 
 struct FrameBuffer {
 	std::vector<uint8_t> pixels;  // RGBA8888, width*4 stride.

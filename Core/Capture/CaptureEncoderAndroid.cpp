@@ -93,9 +93,20 @@ public:
 			Extras().setParameters(video_, params);
 			AMediaFormat_delete(params);
 		}
-		// Never wait: if the encoder has no free input buffer it is behind, and
-		// the frame is dropped.
-		ssize_t index = AMediaCodec_dequeueInputBuffer(video_, 0);
+		// This runs on the capture encoder thread, so waiting here never slows the
+		// game. A codec with no free input buffer is usually only waiting for its
+		// output to be collected: drain it and retry for up to ~one frame instead
+		// of dropping the frame (a dropped frame shows up as a hitch in the file
+		// that was never visible while playing). Frames waiting meanwhile queue up
+		// in the capture manager.
+		ssize_t index = -1;
+		for (int attempt = 0; attempt < 8; ++attempt) {
+			index = AMediaCodec_dequeueInputBuffer(video_, 4000);
+			if (index >= 0)
+				break;
+			if (out_)
+				DrainCodec(video_, false, out_);
+		}
 		if (index < 0)
 			return false;
 		size_t capacity = 0;
@@ -136,6 +147,7 @@ public:
 	}
 
 	void Drain(const OutputFn &out) override {
+		out_ = out;
 		if (video_)
 			DrainCodec(video_, false, out);
 		if (audio_)
@@ -284,6 +296,7 @@ private:
 
 	EncoderConfig cfg_;
 	AMediaCodec *video_ = nullptr;
+	OutputFn out_;  // Last output sink, so EncodeVideo can drain while it waits.
 	AMediaCodec *audio_ = nullptr;
 	std::string name_;
 	bool hardware_ = false;

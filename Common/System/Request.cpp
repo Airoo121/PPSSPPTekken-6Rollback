@@ -41,6 +41,7 @@ const char *RequestTypeAsString(SystemRequestType type) {
 	case SystemRequestType::SHOW_FILE_IN_FOLDER: return "SHOW_FILE_IN_FOLDER";
 	case SystemRequestType::NOTIFY_UI_EVENT: return "NOTIFY_UI_EVENT";
 	case SystemRequestType::SET_KEEP_SCREEN_BRIGHT: return "SET_KEEP_SCREEN_BRIGHT";
+	case SystemRequestType::SET_ROLLBACK_WIFI_LOCK: return "SET_ROLLBACK_WIFI_LOCK";
 	case SystemRequestType::CAMERA_COMMAND: return "CAMERA_COMMAND";
 	case SystemRequestType::GPS_COMMAND: return "GPS_COMMAND";
 	case SystemRequestType::INFRARED_COMMAND: return "INFRARED_COMMAND";

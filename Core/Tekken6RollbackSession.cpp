@@ -52,6 +52,7 @@
 #include "Core/FrameTiming.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/GGPORollback.h"
+#include "Core/Tekken6Mods.h"
 #include "ext/aemu_postoffice/client/postoffice_client.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/ReplaceTables.h"
@@ -73,6 +74,13 @@
 #include "Core/System.h"
 #include "Core/Tekken6RollbackGame.h"
 #include "Core/RollbackReportWriter.h"
+#include "Core/RollbackReport.h"
+#include "Core/RollbackBuildInfo.h"
+#include "Common/CPUDetect.h"
+#include "Common/File/DirListing.h"
+#include "Common/System/Request.h"
+#include "Common/System/System.h"
+#include "Common/Thread/ThreadManager.h"
 #include "Core/HLE/sceKernelThread.h"
 
 namespace Tekken6Rollback {
@@ -100,6 +108,64 @@ static uint64_t delayCapabilityPeer = 0;
 static int delayCapabilityMax = 0;
 static double delayCapabilityAt = -1e9;
 NetcodeStatus GetNetcodeStatus() { return netcodeStatus.load(std::memory_order_relaxed); }
+static bool rollbackMatchStateHeld = false;
+static void SetRollbackMatchState(bool inMatch) {
+	const bool skipBuffersBefore = g_Config.bSkipBufferEffects;
+	if (inMatch) {
+		g_Config.HoldSetting(&g_Config.iFrameSkip, 0);
+		g_Config.HoldSetting(&g_Config.bAutoFrameSkip, false);
+		g_Config.HoldSetting(&g_Config.bSkipBufferEffects, false);
+		if (g_Config.iDepthRasterMode == (int)DepthRasterMode::FORCE_ON)
+			g_Config.HoldSetting(&g_Config.iDepthRasterMode, (int)DepthRasterMode::DEFAULT);
+	} else {
+		g_Config.ReleaseHeldSettings();
+	}
+	if (skipBuffersBefore != g_Config.bSkipBufferEffects)
+		System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
+	if (inMatch != rollbackMatchStateHeld) {
+		rollbackMatchStateHeld = inMatch;
+		INFO_LOG(Log::sceNet, "Rollback match %s: frameskip/buffer effects/forced depth raster %s", inMatch ? "started" : "over",
+			inMatch ? "held at safe values" : "back to the player's settings");
+#if PPSSPP_PLATFORM(ANDROID)
+		System_SetRollbackWifiLock(inMatch);
+#endif
+	}
+}
+void UpdateRollbackMatchState() {
+	const NetcodeStatus status = GetNetcodeStatus();
+	const bool inMatch = g_Config.bEnableTekken6Rollback &&
+		(status == NetcodeStatus::RollbackActive || status == NetcodeStatus::RoundTransition);
+	if (inMatch || rollbackMatchStateHeld) SetRollbackMatchState(inMatch);
+}
+
+// Device and build identity for every match report, so reports from different
+// phones and PCs can be compared.
+static void WriteReportDeviceInfo(json::JsonWriter &j) {
+	j.writeString("appVersion", ROLLBACK_APP_VERSION);
+	j.writeString("buildVersion", PPSSPP_GIT_VERSION);
+	j.writeString("deviceName", System_GetProperty(SYSPROP_NAME));
+	j.writeInt("systemVersion", System_GetPropertyInt(SYSPROP_SYSTEMVERSION));
+	j.writeString("socModel", RollbackReport::SystemProperty("ro.soc.model"));
+	j.writeString("boardPlatform", RollbackReport::SystemProperty("ro.board.platform"));
+	j.writeInt("cpuCores", cpu_info.num_cores);
+	j.writeFloat("totalRamMiB", RollbackReport::TotalRamMiB());
+	j.writeInt("gpuBackend", g_Config.iGPUBackend);
+	j.writeBool("softwareRendering", g_Config.bSoftwareRendering);
+	j.writeFloat("displayRefreshHz", System_GetPropertyFloat(SYSPROP_DISPLAY_REFRESH_RATE));
+	j.writeInt("displayFramerateMode", g_Config.iDisplayFramerateMode);
+	j.writeInt("presentMode", (int)g_frameTiming.PresentMode());
+	j.writeBool("lowLatencyPresent", g_Config.bLowLatencyPresent);
+	j.writeInt("inflightFrames", g_Config.iInflightFrames);
+	j.writeBool("matchSettingsHeld", rollbackMatchStateHeld);
+	// Enhanced Features switches at boot: 1 lobby, 2 selector, 4 stages, 8 rank; -1 = mods not applied.
+	j.writeInt("enhancedFeatures", (Tekken6Mods::ActiveFeatures() & 0x80000000u) ? (int)(Tekken6Mods::ActiveFeatures() & Tekken6Mods::FEATURE_ALL) : -1);
+	// How far into the emulated frame this device's game sent its input (ms, this round).
+	u64 sends = 0; double sendAvgMs = 0.0, sendMaxMs = 0.0;
+	__NetAdhocInputSendTiming(&sends, &sendAvgMs, &sendMaxMs);
+	j.writeFloat("inputSendCount", (double)sends);
+	j.writeFloat("inputSendOffsetAvgMs", sendAvgMs);
+	j.writeFloat("inputSendOffsetMaxMs", sendMaxMs);
+}
 static u32 ReportProcessID() {
 #if PPSSPP_PLATFORM(UWP)
 	return (u32)GetCurrentProcessId();
@@ -531,7 +597,7 @@ private:
 			return;
 		}
 		if (pc == Tekken6Rollback::READINESS_PC) {
-			if (!BeforeRun()) Core_Stop();
+			if (!BeforeRun() && failureRequiresStop_) Core_Stop();
 			return;
 		}
 		if (!shadowTransaction_.active) return;
@@ -860,6 +926,11 @@ private:
 		return automaticRoundHandover_ || (g_Config.bTekken6RollbackRoundDrainProbe && IsOwnedResearchServer());
 	}
 	enum class DelayStartResult { Waiting, Ready, Failed };
+	// The game was booted with the mods but without all match-changing features.
+	static bool MatchFeaturesReduced() {
+		const uint32_t active = Tekken6Mods::ActiveFeatures();
+		return (active & 0x80000000u) && (active & Tekken6Mods::MATCH_FEATURES) != Tekken6Mods::MATCH_FEATURES;
+	}
 	bool OneFrameProfile(std::array<u8, 32> *out) const {
 		if (!out) return false;
 		sha256_context hash; sha256_starts(&hash);
@@ -1016,6 +1087,18 @@ private:
 			relayDelayProposal_ = RecommendRoundDelay();
 			offer.delayFrames = (u8)relayDelayProposal_;
 			if (!OneFrameProfile(&offer.profile)) return reject("Relay rollback executable profile is unsupported");
+			if (MatchFeaturesReduced()) {
+				// v1.0.6.2: stages or rank progress switched off changes the match, so only a
+				// player with the same switches matches this offer (others stay delay-based).
+				// With every switch on the profile is unchanged: v1.0.6.1 players still match.
+				sha256_context hash; sha256_starts(&hash);
+				static constexpr char domain[] = "ULUS10466:enhanced-features:v1";
+				sha256_update(&hash, reinterpret_cast<const u8 *>(domain), sizeof(domain));
+				const u8 features = (u8)(Tekken6Mods::ActiveFeatures() & Tekken6Mods::MATCH_FEATURES);
+				sha256_update(&hash, &features, 1);
+				sha256_update(&hash, offer.profile.data(), offer.profile.size());
+				sha256_finish(&hash, offer.profile.data());
+			}
 			if (g_Config.bTekken6RollbackRoundResumeProbe) {
 				sha256_context hash; sha256_starts(&hash);
 				static constexpr char domain[] = "ULUS10466:owned-round-wire:v14";
@@ -1030,7 +1113,9 @@ private:
 			relayStartup_ = std::make_unique<GGPORollback::RelayStartup>(offer, nowMs);
 			WriteReport();
 		}
-		if (!PumpRelayStartup()) return reject("Relay rollback startup expired, was cancelled or lost its control connection");
+		if (!PumpRelayStartup()) return reject(MatchFeaturesReduced() ?
+			"Relay rollback startup expired (All multiplayer stages or Rank progress is off here; rollback needs both players on the same Enhanced Features switches, so the match stays delay-based)" :
+			"Relay rollback startup expired, was cancelled or lost its control connection");
 		const auto action = relayStartup_->AtSequence(cut.slots[0].sequence, (u64)(time_now_d() * 1000.0));
 		if (action == GGPORollback::RelayStartup::Cut::Failed) return reject("Relay rollback missed its negotiated starting frame");
 		if (action == GGPORollback::RelayStartup::Cut::Native) return DelayStartResult::Waiting;
@@ -1817,7 +1902,15 @@ private:
 		return true;
 	}
 	void StopResetFence(const std::string &reason) {
-		Fail(reason); failureRequiresStop_ = true; WriteReport(); Core_Stop();
+		Fail(reason);
+		// If Fail() already handed the match end back to Tekken 6 cleanly,
+		// stay inside Tekken's menu/lobby instead of calling Core_Stop().
+		if (automatic_ && g_Config.bRollbackEndMatchOnFailure &&
+			(phase_ == "match-ended" || nativeAborting_ || phase_ == "native-aborted" || phase_ == "native-aborting")) {
+			WriteReport();
+			return;
+		}
+		failureRequiresStop_ = true; WriteReport(); Core_Stop();
 	}
 	bool ReplayTerminalPoll() {
 		ReadinessCut cut;
@@ -2219,7 +2312,8 @@ private:
 		if (time_now_d() >= roundDrainDeadline_) {
 			StopResetFence(agreed ? "Owned post-round agreement observed; next-round release remains fenced" : confirmed ?
 				"Owned post-round tail confirmed; peer agreement was not completed" :
-				"Owned post-round tail did not receive all real confirmations before its deadline"); return false;
+				"Owned post-round tail did not receive all real confirmations before its deadline");
+			return !failureRequiresStop_;
 		}
 		++roundDrainPolls_;
 		if (roundDrainPolls_ == 1 || roundDrainPolls_ % 100 == 0) WriteReport();
@@ -3625,6 +3719,7 @@ private:
 			j.writeString("literalReferenceJitCache", g_Config.bEnableTekken6Rollback ? "validated-instructions" : "cold");
 		}
 		j.writeString("phase", phase_); j.writeBool("passed", passed_); j.writeString("error", error_);
+		WriteReportDeviceInfo(j);
 		const auto storage = SaveState::GetPdpRollbackTimelineStats(timeline_);
 		j.writeString("snapshotStorage", storage.ownedFlatStorage ? "owned-flat" : "paged");
 		j.writeUint("snapshotCheckpointInterval", continuousCheckpointInterval_);
@@ -4408,6 +4503,7 @@ private:
 				GetRollbackMetrics().SetJitter(statsSession_, (uint32_t)(netMeter.JitterMs() + 0.5));
 		}
 		if (statsSession_) GetRollbackMetrics().SetGameplayActive(statsSession_, true);
+		__NetAdhocResetInputSendTiming();
 	}
 	void EndNetworkStats() {
 		if (!statsSession_) return;
@@ -4581,6 +4677,36 @@ void PollCoreExperiment() {
 		if (automaticCoreSession) {
 			const Path directory = GetSysDirectory(DIRECTORY_SYSTEM);
 			File::CreateFullPath(directory);
+			// Once per app launch, delete old match reports (keeps the newest 30, more
+			// than Report a Problem packs) on a background I/O thread.
+			static std::atomic<bool> prunedOnce{false};
+			if (!prunedOnce.exchange(true, std::memory_order_relaxed) && g_threadManager.IsInitialized()) {
+				class PruneRollbackLogsTask : public Task {
+				public:
+					explicit PruneRollbackLogsTask(Path dir) : dir_(std::move(dir)) {}
+					TaskType Type() const override { return TaskType::IO_BLOCKING; }
+					TaskPriority Priority() const override { return TaskPriority::LOW; }
+					void Run() override {
+						constexpr size_t KEEP = 30;
+						std::vector<File::FileInfo> existing;
+						if (!File::GetFilesInDir(dir_, &existing, "json")) return;
+						std::vector<File::FileInfo> autoLogs;
+						for (const auto &entry : existing) {
+							if (!entry.isDirectory && entry.name.rfind("tekken6-rollback-auto-", 0) == 0)
+								autoLogs.push_back(entry);
+						}
+						if (autoLogs.size() <= KEEP) return;
+						std::sort(autoLogs.begin(), autoLogs.end(), [](const File::FileInfo &a, const File::FileInfo &b) {
+							return a.mtime > b.mtime;
+						});
+						for (size_t i = KEEP; i < autoLogs.size(); ++i)
+							File::Delete(autoLogs[i].fullName);
+					}
+				private:
+					Path dir_;
+				};
+				g_threadManager.EnqueueTask(new PruneRollbackLogsTask(directory));
+			}
 			report = (directory / ("tekken6-rollback-auto-" + std::to_string(ReportProcessID()) + "-" + std::to_string(generation) + ".json")).ToString();
 		} else {
 			report = g_Config.sTekken6RollbackCoreProbe + (generation == 1 ? std::string() : ".session-" + std::to_string(generation) + ".json");
@@ -4596,6 +4722,7 @@ void ResetCoreExperiment() {
 	coreExperiment.reset(); pendingRoundContinuation.reset(); automaticCoreSession = false;
 	SaveState::ClearPdpRollbackBufferCache();
 	netcodeStatus.store(NetcodeStatus::DelayBased, std::memory_order_relaxed);
+	UpdateRollbackMatchState();  // the game is closing: the player's settings come back now
 }
 bool CoreExperimentReplaying() { return coreExperiment && coreExperiment->Replaying(); }
 bool OwnsExperimentalCut() {

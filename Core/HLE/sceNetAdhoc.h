@@ -190,6 +190,9 @@ bool __NetAdhocPeerChangeAffectsRollback(const SceNetEtherAddr *mac, bool endpoi
 // Lobby peer changes that left the rollback route alone (reported per round).
 u64 __NetAdhocIgnoredOtherPeerChanges();
 const char *__NetAdhocPdpInvalidationReason();
+// Live Tekken input sends this round: ms after the emulated frame started. Diagnosis only.
+void __NetAdhocResetInputSendTiming();
+void __NetAdhocInputSendTiming(u64 *count, double *avgMs, double *maxMs);
 // Last retired native relay socket: guest ID, local port, guest PC, round-wire ID.
 std::array<u32, 4> __NetAdhocPdpRetirementContext();
 std::array<u64, 5> __NetAdhocOwnedRelaySenderStats();

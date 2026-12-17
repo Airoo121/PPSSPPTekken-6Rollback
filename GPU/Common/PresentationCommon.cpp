@@ -934,9 +934,9 @@ void PresentationCommon::CaptureFrame() {
 	// without overlays, so its frame and timestamp are not lost.
 	FinishPendingCapture();
 
-	const int64_t now = Capture::NowUs();
+	int64_t now = 0;
 	int w = 0, h = 0;
-	if (!Capture::WantFrame(now, &w, &h) || w <= 0 || h <= 0)
+	if (!Capture::WantFrame(Capture::NowUs(), __DisplayGetNumVblanks(), &now, &w, &h) || w <= 0 || h <= 0)
 		return;
 
 	int fbW = 0, fbH = 0;
@@ -955,8 +955,16 @@ void PresentationCommon::CaptureFrame() {
 
 	Capture::FrameBuffer *frame = Capture::AcquireFrame(w, h);
 	if (!frame) {
-		// Encoder is behind: skip this capture entirely (no GPU work either).
-		return;
+		// Encoder is behind. Still render and queue this frame's readback (the
+		// older frame it returns is discarded into a scratch buffer): skipping
+		// the GPU copy would leave this readback slot stale and lose the next
+		// capture from it too.
+		frame = &captureScratch_;
+		const size_t bytes = (size_t)w * h * 4;
+		if (frame->pixels.size() != bytes)
+			frame->pixels.resize(bytes);
+		frame->width = w;
+		frame->height = h;
 	}
 
 	draw_->BindFramebufferAsRenderTarget(captureFb_, { Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE }, "VideoCapture");
@@ -994,8 +1002,10 @@ void PresentationCommon::CaptureFrame() {
 
 void PresentationCommon::FinishCapture(Capture::FrameBuffer *frame, int w, int h, int64_t now) {
 	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
+	const bool scratch = frame == &captureScratch_;
 	if (!vulkan || !captureFb_) {
-		Capture::ReleaseFrame(frame);
+		if (!scratch)
+			Capture::ReleaseFrame(frame);
 		return;
 	}
 	// The delayed readback hands back what this frame slot copied last time and
@@ -1012,8 +1022,9 @@ void PresentationCommon::FinishCapture(Capture::FrameBuffer *frame, int w, int h
 	// Drop anything stale or out of order (e.g. after a skipped capture).
 	if (ok && haveOld && oldPts > lastCapturePts_ && now - oldPts < 250000) {
 		lastCapturePts_ = oldPts;
-		Capture::CommitFrame(frame, oldPts);
-	} else {
+		if (!scratch)
+			Capture::CommitFrame(frame, oldPts);
+	} else if (!scratch) {
 		Capture::ReleaseFrame(frame);
 	}
 }

@@ -67,9 +67,7 @@ class Texture;
 
 struct ShaderInfo;
 
-namespace Capture {
-struct FrameBuffer;
-}
+#include "Core/Capture/Capture.h"
 class PresentationCommon;
 
 // Video capture with overlays: after the game image is rendered into the capture
@@ -218,6 +216,7 @@ protected:
 	friend bool CaptureOverlayPending(Draw::Framebuffer **fb, int *w, int *h);
 	friend void CaptureOverlayFinish();
 	Capture::FrameBuffer *pendingCaptureFrame_ = nullptr;
+	Capture::FrameBuffer captureScratch_;  // Target for readbacks while the encoder is behind.
 	int pendingCaptureW_ = 0;
 	int pendingCaptureH_ = 0;
 	int64_t pendingCapturePts_ = 0;

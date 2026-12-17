@@ -55,6 +55,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/Core.h"
 #include "Core/Tekken6RollbackSession.h"
+#include "Core/HLE/sceDisplay.h"
 #include "Core/Tekken6Chat.h"
 #include "Core/RollbackBuildInfo.h"
 #include "Core/ELF/ParamSFO.h"
@@ -214,6 +215,16 @@ static void ObserveNativeTekkenInput(uint64_t token, int socket, const void *sou
 }
 
 const char *__NetAdhocPdpInvalidationReason() { return pdpInvalidationReason.load(); }
+static std::atomic<u64> inputSendCount{0}, inputSendSumUs{0}, inputSendMaxUs{0};
+void __NetAdhocResetInputSendTiming() {
+	inputSendCount.store(0); inputSendSumUs.store(0); inputSendMaxUs.store(0);
+}
+void __NetAdhocInputSendTiming(u64 *count, double *avgMs, double *maxMs) {
+	const u64 n = inputSendCount.load(), sum = inputSendSumUs.load(), mx = inputSendMaxUs.load();
+	if (count) *count = n;
+	if (avgMs) *avgMs = n ? (double)sum / (double)n / 1000.0 : 0.0;
+	if (maxMs) *maxMs = (double)mx / 1000.0;
+}
 std::array<u32, 4> __NetAdhocPdpRetirementContext() {
 	const u64 context = pdpRetirementContext.load();
 	return {(u32)(context & 0xFFFF), (u32)((context >> 16) & 0xFFFF), (u32)(context >> 32), pdpRetirementRoundSocket.load()};
@@ -3401,6 +3412,19 @@ static int pdp_send_postoffice(int idx, const SceNetEtherAddr *daddr, uint16_t d
 
 	PinOwnedRelaySender(idx, fixed_daddr, dport);
 
+	// Diagnosis: how far into the emulated frame the game sent a live (not replayed) input.
+	if (len > 0 && g_Config.bEnableTekken6Rollback && !Tekken6Rollback::CoreExperimentReplaying() &&
+		Tekken6Rollback::RoundInputDatagram::HasInput(static_cast<const u8 *>(data), len)) {
+		const double start = __DisplayRollbackFrameStart(), now = time_now_d();
+		if (start > 0.0 && now >= start && now - start < 0.25) {
+			const u64 us = (u64)((now - start) * 1000000.0);
+			inputSendCount.fetch_add(1, std::memory_order_relaxed);
+			inputSendSumUs.fetch_add(us, std::memory_order_relaxed);
+			u64 prev = inputSendMaxUs.load(std::memory_order_relaxed);
+			while (us > prev && !inputSendMaxUs.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {}
+		}
+	}
+
 	Tekken6Rollback::RoundInputDatagram::Bytes scopedBytes;
 	size_t scopedSize = 0;
 	const bool scoped = tekkenRoundWire.Live() && !memcmp(&fixed_daddr, tekkenRoundWire.peer.data(), 6) &&
@@ -4390,7 +4414,10 @@ void __NetAdhocDoState(PointerWrap &p, const AdhocPdpEffectWindow *pdpWindow) {
 
 void __UpdateAdhocctlHandlers(u32 flag, u32 error) {
 	std::lock_guard<std::recursive_mutex> adhocGuard(adhocEvtMtx);
-	__NetAdhocInvalidatePdpCheckpoints(__func__);
+	// Only real disconnect/error events invalidate rollback PDP checkpoints;
+	// benign lobby/scan/game notifications should not abort an active round.
+	if (flag == ADHOCCTL_EVENT_DISCONNECT || flag == ADHOCCTL_EVENT_ERROR)
+		__NetAdhocInvalidatePdpCheckpoints(__func__);
 	adhocctlEvents.push_back({ flag, error });
 }
 

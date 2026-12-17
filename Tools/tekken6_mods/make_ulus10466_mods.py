@@ -21,6 +21,20 @@ this mod or one of the user's known modded ISOs (--restore-from) changes - the
 hooks and stubs, a few hundred bytes, no other game code. A modded ISO's
 executable is put back to the original with them (checked against the base
 sha256) before the mods are applied, so every player runs the same game.
+
+Version 3 (2026-12-16, user: Enhanced Features switches) appends u32 group count,
+then per group u32 feature bit, u32 zlib size, zlib(u32 run count, runs of
+(u32 offset, u32 length, on bytes, off bytes)). The app applies a group's runs
+only when that feature is switched off, and only where the executable holds this
+mod's bytes (a modded ISO's own code is never touched). Groups never overlap.
+  1 lobby system    the automatic lobby: the private lobby hooks and imports
+  2 lobby selector  the L/R picker on BATTLE LOBBY (off: always ROLLBACK LOBBY)
+The two lobby features are independent. The lobby group getter (-> ROLLBACK by
+default) belongs to neither, so the picker works without the automatic lobby.
+  4 stages          all multiplayer stages selectable (the stage memory budget and
+                    loader stay: the rank overlay's per-frame hook goes through it)
+  8 rank overlay    the rank meter hooks
+The combo display stays off whatever the switches.
 """
 import argparse, hashlib, importlib.util, struct, zlib
 from pathlib import Path
@@ -34,7 +48,7 @@ LOAD_ADDRESS = 0x08803000  # file offset = address - LOAD_ADDRESS
 # (address, bytes before, bytes after, why). Each must match exactly or the build stops.
 EDITS = [
     # The stage build turns on the native Practice combo display (hits, damage) in
-    # Ghost Battle and multiplayer. It is turned off here: the rank overlay's
+    # Ghost Battle and multiplayer. The user asked for it off: the rank overlay's
     # per-frame hook jumps straight to the game's own display-flag check (as retail).
     (0x08C65008, struct.pack("<II", 0x8C420000, 0x10400014),  # lw v0,0(v0); beq v0,zero,+0x14
      struct.pack("<II", 0x08000000 | (0x08C65060 >> 2) & 0x3FFFFFF, 0), "combo display off"),
@@ -216,6 +230,91 @@ def selector_v2(target):
     return bytes(t)
 
 
+FEATURE_LOBBY, FEATURE_SELECTOR, FEATURE_STAGES, FEATURE_RANK = 1, 2, 4, 8
+# (address, length): where each feature changes the original executable.
+SELECTOR_SPOTS = [(SEL_VTABLE + 14 * 4, 4), (LABEL_VTABLE + 5 * 4, 4)]
+STAGE_SPOTS = [(0x08930610, 4), (0x08932498, 4), (0x089324B8, 4), (0x08932570, 4), (0x08932594, 4),
+               (0x08932F50, 8), (0x089334E0, 4), (0x08933F44, 4), (0x0899C710, 8), (0x08B9C7D8, 8)]
+RANK_SPOTS = [(0x0883ADAC, 8), (0x0883AEDC, 8), (0x0892B16C, 8), (0x08970590, 8)]
+# The rank overlay took the first two instructions of the stage build's per-frame
+# hook (lui/ori v0, 08BFDAF0) and runs them itself; off puts them back.
+RANK_HOOK = (0x08C65000, struct.pack("<II", 0x0A319800, 0), struct.pack("<II", 0x3C0208BF, 0x3442DAF0))
+
+
+def lobby_spots(work):
+    import json
+    m = json.loads((work / "lobby-system" / "private-lobby-test10-iso-manifest.json").read_text())
+    spots = [(int(h["pointer_address"], 16), len(bytes.fromhex(h["before"]))) for h in m["hooks"]]
+    for c in m["import_changes"]["changes"]:
+        address = c["file_offset"] + LOAD_ADDRESS
+        if 0x100 <= c["file_offset"] < ELF_SIZE:  # not the ELF header (load size) or appended code
+            spots.append((address, len(bytes.fromhex(c["before"]))))
+    return spots
+
+
+def feature_groups(base, target, work):
+    """Feature bit -> [(offset, on bytes, off bytes)], checked to be disjoint."""
+    D = LOAD_ADDRESS
+    groups = {}
+    for bit, spots in ((FEATURE_SELECTOR, SELECTOR_SPOTS), (FEATURE_LOBBY, lobby_spots(work)),
+                       (FEATURE_STAGES, STAGE_SPOTS), (FEATURE_RANK, RANK_SPOTS)):
+        runs = []
+        for address, length in sorted(set(spots)):
+            at = address - D
+            on, off = target[at:at + length], base[at:at + length]
+            if on == off:
+                raise SystemExit(f"feature {bit}: {address:08X} is not changed by the mod")
+            runs.append((at, on, off))
+        groups[bit] = runs
+    at = RANK_HOOK[0] - D
+    if target[at:at + 8] != RANK_HOOK[1]:
+        raise SystemExit("rank overlay per-frame hook not found where expected")
+    groups[FEATURE_RANK].append((at, RANK_HOOK[1], RANK_HOOK[2]))
+    taken = {}
+    for bit, runs in groups.items():
+        for at, on, _ in runs:
+            for i in range(at, at + len(on)):
+                if taken.setdefault(i, bit) != bit:
+                    raise SystemExit(f"features {taken[i]} and {bit} overlap at {i + D:08X}")
+    return groups
+
+
+def pack_features(groups):
+    out = struct.pack("<I", len(groups))
+    for bit in (FEATURE_SELECTOR, FEATURE_LOBBY, FEATURE_STAGES, FEATURE_RANK):
+        runs = groups[bit]
+        body = struct.pack("<I", len(runs)) + b"".join(struct.pack("<II", at, len(on)) + on + off for at, on, off in runs)
+        packed = zlib.compress(body, 9)
+        out += struct.pack("<II", bit, len(packed)) + packed
+    return out
+
+
+def switch_off(asset, executable, disabled):
+    """What the app does after applying the mod: switched-off features go back to the original."""
+    packed_size, = struct.unpack_from("<I", asset, 80)
+    rpacked_size, = struct.unpack_from("<I", asset, 84 + packed_size)
+    at = 88 + packed_size + rpacked_size
+    count, = struct.unpack_from("<I", asset, at)
+    at += 4
+    out = bytearray(executable)
+    for _ in range(count):
+        bit, size = struct.unpack_from("<II", asset, at)
+        body = zlib.decompress(asset[at + 8:at + 8 + size])
+        at += 8 + size
+        if not disabled & bit:
+            continue
+        n, = struct.unpack_from("<I", body, 0)
+        p = 4
+        for _ in range(n):
+            offset, length = struct.unpack_from("<II", body, p)
+            on, off = body[p + 8:p + 8 + length], body[p + 8 + length:p + 8 + 2 * length]
+            p += 8 + 2 * length
+            if out[offset:offset + length] == on:
+                out[offset:offset + length] = off
+    assert at == len(asset)
+    return bytes(out)
+
+
 def runs_between(base, target):
     runs, i, n = [], 0, len(target)
     while i < n:
@@ -322,7 +421,7 @@ def restore(asset, executable):
 
 
 def apply(asset, base):
-    assert asset[:4] == b"T6MD" and struct.unpack_from("<I", asset, 4)[0] in (1, 2)
+    assert asset[:4] == b"T6MD" and struct.unpack_from("<I", asset, 4)[0] in (1, 2, 3)
     base_size, = struct.unpack_from("<I", asset, 8)
     assert len(base) == base_size and hashlib.sha256(base).digest() == asset[12:44]
     target_size, = struct.unpack_from("<I", asset, 44)
@@ -340,6 +439,20 @@ def apply(asset, base):
     return bytes(out)
 
 
+def check_features(asset, base, target, groups):
+    """Every switch combination gives the target with exactly those spots put back."""
+    for disabled in range(16):
+        expected = bytearray(target)
+        for bit, runs in groups.items():
+            if disabled & bit:
+                for at, on, off in runs:
+                    expected[at:at + len(off)] = off
+        if switch_off(asset, apply(asset, base), disabled) != bytes(expected):
+            raise SystemExit(f"feature self-check failed for switches-off mask {disabled}")
+    if switch_off(asset, apply(asset, base), 15)[:len(base)] == base:
+        raise SystemExit("all switches off should keep the combo display edit and stage memory budget")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("base", type=Path)
@@ -348,6 +461,8 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--restore-from", type=Path, nargs="*", default=[],
                    help="modded ISOs (or their EBOOT.BIN) whose changes the app may undo")
+    p.add_argument("--upgrade", type=Path,
+                   help="a version 2 asset: keep its runs and restore section, add the feature switches")
     a = p.parse_args()
     base = a.base.read_bytes()[:ELF_SIZE]
     if not hashlib.sha256(base).hexdigest().startswith(BASE_SHA):
@@ -360,6 +475,21 @@ def main():
         raise SystemExit("builder output is not the expected lobby + rank + stages executable")
     target = apply_edits(target)
     target = selector_v2(target)  # Update 70
+    groups = feature_groups(base, target, a.work)
+    if a.upgrade:
+        old = a.upgrade.read_bytes()
+        if struct.unpack_from("<I", old, 4)[0] != 2 or apply(old, base) != target:
+            raise SystemExit("--upgrade: not a version 2 asset of this target")
+        packed_size, = struct.unpack_from("<I", old, 80)
+        rpacked_size, = struct.unpack_from("<I", old, 84 + packed_size)
+        if len(old) != 88 + packed_size + rpacked_size:
+            raise SystemExit("--upgrade: unexpected trailing data")
+        asset = old[:4] + struct.pack("<I", 3) + old[8:] + pack_features(groups)
+        check_features(asset, base, target, groups)
+        a.output.write_bytes(asset)
+        print(f"{a.output}: {len(asset)} bytes, version 3, feature runs " +
+              ", ".join(f"{bit}:{len(r)}" for bit, r in groups.items()))
+        return
     runs = runs_between(base, target)
     body = struct.pack("<I", len(runs)) + b"".join(struct.pack("<II", o, len(d)) + d for o, d in runs)
     packed = zlib.compress(body, 9)
@@ -367,15 +497,16 @@ def main():
     sources = [("this mod", target)] + [(str(p), iso_eboot(p)) for p in a.restore_from]
     rruns = restore_runs(base, [s for _, s in sources])
     rpacked = pack_runs(rruns)
-    asset = (b"T6MD" + struct.pack("<II", 2, len(base)) + hashlib.sha256(base).digest() +
+    asset = (b"T6MD" + struct.pack("<II", 3, len(base)) + hashlib.sha256(base).digest() +
              struct.pack("<I", len(target)) + hashlib.sha256(target).digest() + struct.pack("<I", len(packed)) + packed +
-             struct.pack("<I", len(rpacked)) + rpacked)
+             struct.pack("<I", len(rpacked)) + rpacked + pack_features(groups))
     if apply(asset, base) != target:  # self-check: the asset rebuilds the target exactly
         raise SystemExit("self-check failed")
     for name, src in sources:
         restored = restore(asset, src)
         if restored is None or apply(asset, restored) != target:
             raise SystemExit(f"restore self-check failed for {name}")
+    check_features(asset, base, target, groups)
     print(f"restore: {len(rruns)} runs, {sum(len(d) for _, d in rruns)} original bytes, from {len(sources)} executables")
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_bytes(asset)

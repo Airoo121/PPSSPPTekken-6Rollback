@@ -1,7 +1,7 @@
 #pragma once
 
 // v1.0.7: the user's three Tekken 6 USA (ULUS10466) mods - multiplayer lobby
-// system, rank overlay and all multiplayer stages - applied to the original
+// system, rank progress and all multiplayer stages - applied to the original
 // game executable in memory at boot. The ISO is never touched.
 //
 // assets/tekken6/ulus10466-mods.bin (built by Tools/tekken6_mods/
@@ -22,6 +22,18 @@
 namespace Tekken6Mods {
 
 constexpr char ASSET_PATH[] = "tekken6/ulus10466-mods.bin";
+
+// v1.0.6.2 Enhanced Features switches (Settings > Networking), one bit each. The
+// lobby chat bridge follows the master switch; the combo display stays off.
+enum Feature : uint32_t {
+	FEATURE_LOBBY = 1,           // automatic lobby: accepted players move to their own lobby
+	FEATURE_LOBBY_SELECTOR = 2,  // L/R lobby picker (independent of the automatic lobby)
+	FEATURE_STAGES = 4,          // all multiplayer stages selectable
+	FEATURE_RANK = 8,            // rank progress
+	FEATURE_ALL = 15,
+};
+// Features that change the match itself: both players need the same ones for rollback.
+constexpr uint32_t MATCH_FEATURES = FEATURE_STAGES | FEATURE_RANK;
 extern const char KEPT_AS_IS[];  // Update 72: a modded ISO left exactly as it is
 
 // Rebuilds the modded executable from `base` with a "T6MD" patch. Checks the
@@ -39,8 +51,19 @@ bool ApplyPatch(const uint8_t *patch, size_t patchSize, const uint8_t *base, siz
 // the modded executable; false with an empty reason when the game is not
 // ULUS10466, or with the reason the mods were skipped. On success from an
 // already modded ISO, `reason` says so (shown to the player).
+// `enabled` (Feature bits) picks the features: a switched-off one keeps the
+// original game code at its spots (a version 3 asset says which).
 bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elfSize,
-	std::vector<uint8_t> *out, std::string *reason);
+	std::vector<uint8_t> *out, std::string *reason, uint32_t enabled = FEATURE_ALL);
+
+// Puts back the original code of every feature not in `enabled`, only where `exe`
+// holds this mod's bytes. False if the patch is not version 3 or is damaged.
+bool SwitchOffFeatures(const uint8_t *patch, size_t patchSize, uint32_t enabled, std::vector<uint8_t> *exe);
+
+// Feature bits the running game was booted with, plus 0x80000000 when the mods
+// were applied at all (0: not applied).
+void SetActiveFeatures(uint32_t features);
+uint32_t ActiveFeatures();
 
 // SHA-256 of the boot executable the game actually runs (all zero before a
 // boot). Rollback includes it in its executable profile, so two players only

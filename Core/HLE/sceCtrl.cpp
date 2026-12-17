@@ -84,6 +84,12 @@ static u32 ctrlOldButtons = 0;
 
 static CtrlData ctrlBufs[NUM_CTRL_BUFFERS];
 static CtrlData ctrlCurrent;
+// v1.0.6.2: buttons pressed since the last live sample, even if already released.
+// A tap made while the emulator is stalled (rollback wait, slow frame) would
+// otherwise fall between two samples and never reach the game. Host input only:
+// the sample that includes it is what gets recorded and replayed, so rollback
+// stays deterministic. Guarded by ctrlMutex; not saved.
+static u32 ctrlTappedButtons = 0;
 static u32 ctrlBuf = 0;
 static u32 ctrlBufRead = 0;
 static CtrlLatch latch;
@@ -320,7 +326,7 @@ static bool __CtrlUpdateLatch(int cyclesLate)
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 	u64 t = CoreTiming::GetGlobalTimeUs();
 
-	u32 buttons = ctrlCurrent.buttons;
+	u32 buttons = ctrlCurrent.buttons | ctrlTappedButtons;
 	if (emuRapidFire && emuRapidFireToggle)
 		buttons &= CTRL_EMU_RAPIDFIRE_MASK;
 
@@ -335,6 +341,7 @@ static bool __CtrlUpdateLatch(int cyclesLate)
 		if (!CtrlRollbackValid(ctrlRollback, nullptr)) { Core_Stop(); return false; }
 		const auto status = ctrlRollback->journal.Call(request, &sample, [&]() noexcept { return sample; });
 		if (status == CtrlRollbackHistory::Journal::Status::Live) {
+			ctrlTappedButtons = 0;  // Delivered in this recorded sample.
 			ctrlRollback->end = ctrlRollback->journal.Mark().index;
 			ctrlRollback->lastRecordedSampleTicks = request.ticks;
 		} else if (status == CtrlRollbackHistory::Journal::Status::Replayed) {
@@ -377,6 +384,7 @@ static bool __CtrlUpdateLatch(int cyclesLate)
 		}
 		buttons = sample.buttons;
 	} else {
+		ctrlTappedButtons = 0;
 		ReplayApplyCtrl(buttons, ctrlCurrent.analog, t);
 		sample = ctrlCurrent;
 	}
@@ -523,6 +531,7 @@ void __CtrlUpdateButtons(u32 bitsToSet, u32 bitsToClear)
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 	// There's no atomic operation for this, so mutex it is.
 	ctrlCurrent.buttons = (ctrlCurrent.buttons & ~bitsToClear) | bitsToSet;
+	ctrlTappedButtons |= bitsToSet;
 }
 
 void __CtrlSetAnalogXY(int stick, float x, float y)
@@ -691,6 +700,7 @@ void __CtrlInit() {
 	ctrlOldButtons = 0;
 	ctrlLatchBufs = 0;
 	dialogBtnMake = 0;
+	ctrlTappedButtons = 0;
 
 	memset(&latch, 0, sizeof(latch));
 	// Start with everything released.

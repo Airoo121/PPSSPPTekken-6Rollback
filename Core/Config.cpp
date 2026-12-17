@@ -1086,6 +1086,12 @@ static const ConfigSetting networkSettings[] = {
 	ConfigSetting("EnableNetworkChat", SETTING(g_Config, bEnableNetworkChat), false, CfgFlag::PER_GAME),
 	ConfigSetting("ShowRollbackStats", SETTING(g_Config, bShowRollbackStats), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackStatsPosition", SETTING(g_Config, iRollbackStatsPosition), (int)RollbackStatsPosition::TOP_CENTER, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackStatsOpacity", SETTING(g_Config, iRollbackStatsOpacity), 72, CfgFlag::DEFAULT),
+	ConfigSetting("EnableTekken6Mods", SETTING(g_Config, bEnableTekken6Mods), true, CfgFlag::PER_GAME),
+	ConfigSetting("Tekken6ModLobby", SETTING(g_Config, bTekken6ModLobby), false, CfgFlag::PER_GAME),
+	ConfigSetting("Tekken6ModLobbySelector", SETTING(g_Config, bTekken6ModLobbySelector), true, CfgFlag::PER_GAME),
+	ConfigSetting("Tekken6ModStages", SETTING(g_Config, bTekken6ModStages), true, CfgFlag::PER_GAME),
+	ConfigSetting("Tekken6ModRank", SETTING(g_Config, bTekken6ModRank), true, CfgFlag::PER_GAME),
 	ConfigSetting("RollbackProfile", SETTING(g_Config, iRollbackProfile), 0, CfgFlag::DEFAULT),
 	ConfigSetting("ChatButtonPosition", SETTING(g_Config, iChatButtonPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
 	ConfigSetting("ChatScreenPosition", SETTING(g_Config, iChatScreenPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
@@ -1160,7 +1166,7 @@ static const ConfigSetting captureSettings[] = {
 	ConfigSetting("ReplaySeconds", SETTING(g_Config, iCaptureReplaySeconds), 30, CfgFlag::DEFAULT),
 	ConfigSetting("ShowReplayButton", SETTING(g_Config, bCaptureShowReplayButton), true, CfgFlag::DEFAULT),
 	ConfigSetting("ReplayNotification", SETTING(g_Config, bCaptureReplayNotification), true, CfgFlag::DEFAULT),
-	ConfigSetting("ShowRecordButton", SETTING(g_Config, bCaptureShowRecordButton), true, CfgFlag::DEFAULT),
+	ConfigSetting("ShowRecordButton", SETTING(g_Config, bCaptureShowRecordButton), false, CfgFlag::DEFAULT),
 	ConfigSetting("RecordAudio", SETTING(g_Config, bCaptureRecordAudio), true, CfgFlag::DEFAULT),
 	ConfigSetting("RecIndicator", SETTING(g_Config, bCaptureRecIndicator), true, CfgFlag::DEFAULT),
 	ConfigSetting("RecTimer", SETTING(g_Config, bCaptureRecTimer), true, CfgFlag::DEFAULT),
@@ -1176,7 +1182,7 @@ static const ConfigSetting captureSettings[] = {
 	ConfigSetting("Directory", SETTING(g_Config, sCaptureDirectory), "", CfgFlag::DEFAULT),
 	ConfigSetting("ReplayButtonOpacity", SETTING(g_Config, fCaptureReplayButtonOpacity), 0.65f, CfgFlag::DEFAULT),
 	ConfigSetting("RecordButtonOpacity", SETTING(g_Config, fCaptureRecordButtonOpacity), 0.65f, CfgFlag::DEFAULT),
-	ConfigSetting("DesktopButtons", SETTING(g_Config, bCaptureDesktopButtons), true, CfgFlag::DEFAULT),
+	ConfigSetting("DesktopButtons", SETTING(g_Config, bCaptureDesktopButtons), false, CfgFlag::DEFAULT),
 	ConfigSetting("KeysDefaulted", SETTING(g_Config, bCaptureKeysDefaulted), false, CfgFlag::DEFAULT),
 };
 
@@ -1489,6 +1495,48 @@ void Config::Load(const char *iniFileName, const char *controllerIniFilename) {
 	INFO_LOG(Log::Config, "Config loaded: '%s' (%0.1f ms)", iniFilename_.c_str(), (time_now_d() - startTime) * 1000.0);
 }
 
+void Config::HoldSetting(int *setting, int value) {
+	std::lock_guard<std::mutex> guard(heldSettingsLock_);
+	if (std::none_of(heldSettings_.begin(), heldSettings_.end(), [&](const HeldSetting &h) { return h.ptr == setting; }))
+		heldSettings_.push_back({setting, false, *setting});
+	*setting = value;
+}
+
+void Config::HoldSetting(bool *setting, bool value) {
+	std::lock_guard<std::mutex> guard(heldSettingsLock_);
+	if (std::none_of(heldSettings_.begin(), heldSettings_.end(), [&](const HeldSetting &h) { return h.ptr == setting; }))
+		heldSettings_.push_back({setting, true, *setting ? 1 : 0});
+	*setting = value;
+}
+
+void Config::ReleaseHeldSettings() {
+	std::lock_guard<std::mutex> guard(heldSettingsLock_);
+	for (const HeldSetting &h : heldSettings_) {
+		if (h.isBool) *(bool *)h.ptr = h.userValue != 0;
+		else *(int *)h.ptr = h.userValue;
+	}
+	heldSettings_.clear();
+}
+
+bool Config::HeldUserValue(const void *setting, int *value, bool *isBool) const {
+	std::lock_guard<std::mutex> guard(heldSettingsLock_);
+	for (const HeldSetting &h : heldSettings_) {
+		if (h.ptr == setting) { *value = h.userValue; *isBool = h.isBool; return true; }
+	}
+	return false;
+}
+
+// A setting held for a rollback match is written with the player's own value.
+static void WriteSettingKeepingPlayerValue(const Config &config, const ConfigSetting &setting, ConfigBlock *configBlock, Section *section) {
+	setting.WriteToIniSection(configBlock, section);
+	int value = 0;
+	bool isBool = false;
+	if (config.HeldUserValue(setting.GetVoidPtr(configBlock), &value, &isBool)) {
+		if (isBool) section->Set(setting.IniKey(), value != 0);
+		else section->Set(setting.IniKey(), value);
+	}
+}
+
 bool Config::ShouldSaveSetting(const void *ptr) const {
 	return std::find(settingsNotToSave_.begin(), settingsNotToSave_.end(), ptr) == settingsNotToSave_.end();
 }
@@ -1537,7 +1585,7 @@ bool Config::Save(const char *saveReason) {
 					DEBUG_LOG(Log::Config, "Not saving setting '%.*s' as marked as don't save.", STR_VIEW(meta.settings[j].IniKey()));
 					continue;
 				}
-				meta.settings[j].WriteToIniSection(configBlock, section);
+				WriteSettingKeepingPlayerValue(*this, meta.settings[j], configBlock, section);
 			}
 		}
 
@@ -1625,6 +1673,8 @@ void Config::PostLoadCleanup() {
 	}
 	if (iRollbackStatsPosition < (int)RollbackStatsPosition::OFF || iRollbackStatsPosition > (int)RollbackStatsPosition::BOTTOM_RIGHT)
 		iRollbackStatsPosition = (int)RollbackStatsPosition::TOP_CENTER;
+	if (iRollbackStatsOpacity < 0 || iRollbackStatsOpacity > 100)
+		iRollbackStatsOpacity = 72;
 	// Rollback profile: Standard for a missing or invalid value.
 	if (iRollbackProfile < 0 || iRollbackProfile > 2)
 		iRollbackProfile = 0;
@@ -1953,7 +2003,7 @@ bool Config::SaveGameConfig(const std::string &gameId, std::string_view titleFor
 		ConfigBlock *configBlock = meta.configBlock;
 		for (size_t j = 0; j < meta.settingsCount; j++) {
 			if (meta.settings[j].PerGame()) {
-				meta.settings[j].WriteToIniSection(configBlock, section);
+				WriteSettingKeepingPlayerValue(*this, meta.settings[j], configBlock, section);
 			}
 		}
 	}

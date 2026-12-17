@@ -622,6 +622,7 @@ EXEC_AND_LIB_FILES := \
   $(SRC)/Core/Tekken6RollbackSession.cpp \
   $(SRC)/Core/RollbackUpdater.cpp \
   $(SRC)/Core/Tekken6Mods.cpp \
+  $(SRC)/Core/RollbackReport.cpp \
   $(SRC)/Core/Capture/CaptureManager.cpp \
   $(SRC)/Core/Capture/CaptureEncoderWin.cpp \
   $(SRC)/Core/Capture/CaptureEncoderAndroid.cpp \
@@ -967,6 +968,7 @@ LOCAL_SRC_FILES := \
   $(SRC)/UI/ChatScreen.cpp \
   $(SRC)/UI/RollbackUpdateScreen.cpp \
   $(SRC)/UI/RollbackAboutScreen.cpp \
+  $(SRC)/UI/RollbackReportScreen.cpp \
   $(SRC)/UI/CaptureSettingsScreen.cpp \
   $(SRC)/UI/DebugOverlay.cpp \
   $(SRC)/UI/DevScreens.cpp \

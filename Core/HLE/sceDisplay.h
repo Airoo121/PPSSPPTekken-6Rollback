@@ -55,6 +55,9 @@ void __DisplayNoteRollbackWait();
 double __DisplayRollbackCapabilityFps();
 u64 __DisplayRollbackSkippedWaitFrames();
 
+// Wall time (time_now_d) when this frame's emulation started. Diagnosis only (input send timing).
+double __DisplayRollbackFrameStart();
+
 void Register_sceDisplay_driver();
 void __DisplayWaitForVblanks(const char* reason, int vblanks, bool callbacks = false);
 

@@ -1445,7 +1445,7 @@ void EmuScreen::update() {
 		if (Tekken6Mods::TakeBootNotice(&installed, &reason)) {
 			if (installed)
 				g_OSD.Show(OSDType::MESSAGE_SUCCESS, "Features imported successfully",
-					reason.empty() ? "Lobby system, rank overlay and all stages are ready." : reason, 8.0f);
+					reason.empty() ? "" : reason, 3.0f);
 			else if (reason == Tekken6Mods::KEPT_AS_IS)
 				g_OSD.Show(OSDType::MESSAGE_INFO, "Your modded Tekken 6 was kept as is", reason, 10.0f);
 			else

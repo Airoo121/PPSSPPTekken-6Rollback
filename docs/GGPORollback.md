@@ -1451,7 +1451,7 @@ harness did not finish successfully: the owned processes were stopped before
 it wrote the aggregate result. Treat the individual reports as bounded correction
 evidence only, not a complete stress-harness pass or continued-play verification.
 The intermittent long-pause failure remains unresolved. Overlay work is deferred
-on request; Android and public-network recovery remain untested.
+at the user's request; Android and public-network recovery remain untested.
 
 The v76 one-second alternating-pause run reproduced the query mismatch at effect
 929 (frame 283 on slot 2), after six completed literal-reference comparisons.
@@ -3948,7 +3948,7 @@ Android snapshot measurements remain separate evidence.
 
 APK 1200477 completed the reported match and rematch without the earlier
 7–13 FPS collapse or stop. The confirmed-input wait pacing change remains.
-The performance target was not met: testing showed 40–50 FPS, and distinct
+The performance target was not met: the user reported 40–50 FPS, and distinct
 native-report frame/timestamp pairs measured about 46 updates per second.
 Phone snapshot capture still averaged about 10.5 ms, with ten retained raw
 buffers consuming 400 MiB of capacity. Automatic sessions therefore return
@@ -3982,7 +3982,7 @@ work/activation-crash-20261027/owned-flat-build-verification.json.
 ### Physical APK 1200478 relay qualification
 
 The same physical PC–Samsung A52s relay pair completed a match and rematch
-without restarting. Testing showed near 60 FPS on Android and PC during
+without restarting. The user reported near 60 FPS on Android and PC during
 movement and attacks, and confirmed that both could return to Room 20 and
 still see each other. Four native round retire/rearm records contain no
 error or stop: PC passed four correction/reference comparisons and Android

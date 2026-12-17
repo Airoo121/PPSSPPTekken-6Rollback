@@ -83,16 +83,25 @@ void DrawRollbackStats(UIContext *ctx, const Bounds &gameBounds, int position) {
 		barX = gameBounds.x2() - margin - barW;
 	const float barY = bottom ? gameBounds.y2() - margin - barH : gameBounds.y + margin;
 	const float line = std::max(1.0f, 0.5f * gameScale);
-	// Dark navy, semi-transparent, with a faint light edge (colors are ABGR).
-	ctx->FillRect(UI::Drawable(0xC8401C0C), Bounds(barX, barY, barW, barH));
-	ctx->FillRect(UI::Drawable(0x50FFE0C8), Bounds(barX, barY, barW, line));
-	ctx->FillRect(UI::Drawable(0x50FFE0C8), Bounds(barX, barY + barH - line, barW, line));
+	// Dark navy with a faint light edge (colors are ABGR); alpha follows the opacity setting.
+	const int opacityPct = std::max(0, std::min(100, g_Config.iRollbackStatsOpacity));
+	if (opacityPct <= 0) {
+		ctx->Draw()->SetFontScale(1.0f, 1.0f);
+		return;
+	}
+	auto withAlpha = [opacityPct](uint32_t abgr) {
+		const uint32_t a = ((abgr >> 24) * (uint32_t)opacityPct + 50) / 100;
+		return (a << 24) | (abgr & 0x00FFFFFFu);
+	};
+	ctx->FillRect(UI::Drawable(withAlpha(0xC8401C0C)), Bounds(barX, barY, barW, barH));
+	ctx->FillRect(UI::Drawable(withAlpha(0x50FFE0C8)), Bounds(barX, barY, barW, line));
+	ctx->FillRect(UI::Drawable(withAlpha(0x50FFE0C8)), Bounds(barX, barY + barH - line, barW, line));
 	ctx->Flush();
 	ctx->BindFontTexture();
 	const float textX = barX + barW * 0.5f, textY = barY + padY;
 	const float shadow = std::max(1.0f, 0.6f * gameScale);
-	ctx->Draw()->DrawText(font, text, textX + shadow, textY + shadow, 0x90000000, ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
-	ctx->Draw()->DrawText(font, text, textX, textY, 0xFFF2EEEA, ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
+	ctx->Draw()->DrawText(font, text, textX + shadow, textY + shadow, withAlpha(0x90000000), ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
+	ctx->Draw()->DrawText(font, text, textX, textY, withAlpha(0xFFF2EEEA), ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
 	ctx->Draw()->SetFontScale(1.0f, 1.0f);
 	ctx->Flush();
 	ctx->RebindTexture();
