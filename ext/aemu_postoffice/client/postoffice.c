@@ -1027,6 +1027,48 @@ static int pdp_recv_or_peek(void *pdp_handle, char *pdp_mac, int *pdp_port, char
 	return result;
 }
 
+// Look at the index-th complete received-but-unread datagram, taking nothing.
+int aemu_post_office_pdp_peek_at(void *pdp_handle, int index, char *pdp_mac, int *pdp_port, char *buf, int *len){
+	if (pdp_handle == NULL || index < 0 || pdp_mac == NULL || pdp_port == NULL || buf == NULL || len == NULL){
+		return AEMU_POSTOFFICE_CLIENT_UNKNOWN;
+	}
+	struct pdp_session *session = (struct pdp_session *)pdp_handle;
+	if (session->dead || session->abort){
+		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	}
+	lock_drain_mutex();
+	const int ring_size = (int)sizeof(session->recv_ring_buf);
+	int complete = session->recv_ring_buf_used;
+	if (session->bytes_till_next_header > 0){
+		complete = complete - ((int)sizeof(aemu_postoffice_pdp) + session->last_block_size - session->bytes_till_next_header);
+	}
+	int result = AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
+	int offset = 0;
+	while (offset + (int)sizeof(aemu_postoffice_pdp) <= complete){
+		aemu_postoffice_pdp header;
+		peek_ring_buf((uint8_t *)&header, sizeof(header), (uint8_t *)session->recv_ring_buf, ring_size,
+			(session->recv_ring_buf_start + offset) % ring_size, session->recv_ring_buf_used - offset);
+		const int block = (int)sizeof(header) + (int)header.size;
+		if (header.size > AEMU_POSTOFFICE_PDP_BLOCK_MAX || offset + block > complete){
+			break;
+		}
+		if (index-- == 0){
+			memcpy(pdp_mac, header.addr, 6);
+			*pdp_port = header.port;
+			result = (int)header.size > *len ? AEMU_POSTOFFICE_CLIENT_SESSION_DATA_TRUNC : AEMU_POSTOFFICE_CLIENT_OK;
+			if (result == AEMU_POSTOFFICE_CLIENT_OK){
+				peek_ring_buf((uint8_t *)buf, header.size, (uint8_t *)session->recv_ring_buf, ring_size,
+					(session->recv_ring_buf_start + offset + (int)sizeof(header)) % ring_size, session->recv_ring_buf_used - offset - (int)sizeof(header));
+			}
+			*len = (int)header.size;
+			break;
+		}
+		offset = offset + block;
+	}
+	unlock_drain_mutex();
+	return result;
+}
+
 // Take the first complete datagram whose payload starts with `magic` (4 bytes)
 // from anywhere in the received-but-unread data, keeping every other datagram
 // in its original order. Host control datagrams use this to get past native

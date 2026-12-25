@@ -15374,6 +15374,31 @@ bool TestRollbackAudioSplice() {
 		resampler.Mix(out.data(), 2400, false, 44100);
 		return maxStep(out);
 	};
+	{
+		// 2026-12-25: a real wave, game-sized blocks and a running device. The replay of a
+		// rollback that changed nothing must not touch the queued sound.
+		StereoResampler wave;
+		std::vector<s32> history, block(64 * 2);
+		std::vector<s16> device(480 * 2);
+		int made = 0, touched = 0, tried = 0;
+		wave.SetRollbackState(true, false);
+		for (int frame = 0; frame < 600; ++frame) {
+			for (int b = 0; b < 11 + (frame & 1); ++b) {
+				for (int i = 0; i < 64; ++i, ++made)
+					block[i * 2] = block[i * 2 + 1] = (int)(9000.0 * sin(made * 0.05) + 3000.0 * sin(made * 0.31));
+				wave.PushSamples(block.data(), 64, 1.0f);
+				history.insert(history.end(), block.begin(), block.end());
+			}
+			wave.Mix(device.data(), 480, false, 44100);
+			wave.Mix(device.data(), (frame & 1) ? 288 : 224, false, 44100);
+			if (frame > 60 && frame % 7 == 0) {
+				++tried;
+				touched += wave.ReplaceRecentSamples(history.data() + history.size() - 256 * 2, 256, 1.0f) ? 1 : 0;
+			}
+		}
+		printf("identical replays that changed the sound: %d of %d\n", touched, tried);
+		EXPECT_EQ_INT(touched, 0);
+	}
 	bool changed = false;
 	const int plain = run(false, &changed);
 	const int replaced = run(true, &changed);
@@ -15404,6 +15429,36 @@ bool TestRollbackAudioSplice() {
 // the Vivo must not. Inside the 1-frame dead zone or with a stale peer, nobody slows.
 // 2026-12-22 playability pass: inputs that never change after they were sent,
 // two games pulled back together, no false slow device, even round starts.
+// 2026-12-25: packets recorded between two rounds of Tekken 6.
+bool TestRollbackRoundSync() {
+	using Tekken6Rollback::RoundSyncPacket;
+	const auto bytes = [](const char *hex) {
+		std::vector<uint8_t> out;
+		for (; hex[0] && hex[1]; hex += 2) out.push_back((uint8_t)strtoul(std::string(hex, 2).c_str(), nullptr, 16));
+		return out;
+	};
+	const auto numbers = [](const std::vector<uint8_t> &p) { return RoundSyncPacket::ReadyNumbers(p.data(), p.size()); };
+	const auto one = bytes("260000000001000000000100180095362f0000000100edfeadde000000000d000000afbeadde");
+	EXPECT_TRUE(numbers(one) == std::vector<uint16_t>{0x3695});
+	// A keep-alive and a "ready" in one packet.
+	const auto two = bytes("360000000001000000000200100000000f00000010000000" "0000afbe" "180093362f0000000100edfeadde000000000d000000afbeadde");
+	EXPECT_TRUE(numbers(two) == std::vector<uint16_t>{0x3693});
+	// A keep-alive and an answer need nothing back.
+	EXPECT_TRUE(numbers(bytes("1e0000000001000000000100100000000f000000100000000000afbeadde")).empty());
+	const auto answer = bytes("1c00000000010000000001000e0000000100000002009336afbeadde");
+	EXPECT_TRUE(numbers(answer).empty());
+	const auto made = RoundSyncPacket::AnswerTo(0x3693);
+	EXPECT_TRUE(std::vector<uint8_t>(made.begin(), made.end()) == answer);
+	// Cut, damaged or foreign packets are left alone.
+	for (size_t size = 0; size < two.size(); ++size)
+		EXPECT_TRUE(RoundSyncPacket::ReadyNumbers(two.data(), size).empty());
+	for (size_t at : { size_t(0), size_t(5), size_t(10), size_t(12), size_t(16), one.size() - 3, one.size() - 1 }) {
+		auto bad = one; bad[at] ^= 0x40;
+		EXPECT_TRUE(numbers(bad).empty());
+	}
+	return true;
+}
+
 bool TestRollbackPhaseAndInputs() {
 	using namespace Tekken6Rollback;
 	const double step = 1.001 / 60.0;
@@ -16101,6 +16156,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(RollbackAudioStops),
 	TEST_ITEM(RollbackAdvantageSync),
 	TEST_ITEM(RollbackPhaseAndInputs),
+	TEST_ITEM(RollbackRoundSync),
 	TEST_ITEM(RollbackAdvantageHold),
 	TEST_ITEM(RelayCrowdedLobby),
 	TEST_ITEM(RelayNetSim),

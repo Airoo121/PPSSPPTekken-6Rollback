@@ -95,6 +95,9 @@ int aemu_post_office_pdp_server_silent_ms(void *pdp_handle);
 // Take the first complete buffered datagram whose payload starts with the 4
 // bytes at `magic`, wherever it is queued; other datagrams keep their order.
 int aemu_post_office_pdp_take_marked(void *pdp_handle, const char *magic, char *pdp_mac, int *pdp_port, char *buf, int *len);
+// Look at the index-th complete buffered datagram (0 = oldest) and leave everything
+// queued. WOULD_BLOCK past the last one, DATA_TRUNC when it is larger than *len.
+int aemu_post_office_pdp_peek_at(void *pdp_handle, int index, char *pdp_mac, int *pdp_port, char *buf, int *len);
 
 // Crowded lobbies (RollbackPSPTekken v1.0.4). The relay closes a session once
 // ~500 KB waits for it, and in a full Battle Lobby every player sends to every

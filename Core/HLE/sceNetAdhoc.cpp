@@ -54,6 +54,7 @@
 #include "Core/Config.h"
 #include "Core/CoreTiming.h"
 #include "Core/Core.h"
+#include "Core/Tekken6RollbackGame.h"
 #include "Core/Tekken6RollbackSession.h"
 #include "Core/HLE/sceDisplay.h"
 #include "Core/RollbackUdpP2P.h"
@@ -2603,6 +2604,40 @@ TekkenRollbackControlSend __NetAdhocSendTekkenRollbackControl(uint64_t token, co
 	if (inband == TekkenRollbackControlSend::Sent || dedicated == TekkenRollbackControlSend::Sent) return TekkenRollbackControlSend::Sent;
 	if (inband == TekkenRollbackControlSend::WouldBlock || dedicated == TekkenRollbackControlSend::WouldBlock) return TekkenRollbackControlSend::WouldBlock;
 	return TekkenRollbackControlSend::Unavailable;
+}
+void __NetAdhocAnswerTekkenRoundSync(uint64_t token, u32 *answered) {
+	Tekken6Rollback::OnlineInbox::Route route;
+	if (!answered || !tekkenInputInbox.RouteForSend(token, pdpCheckpointEpoch.load(), &route)) return;
+	void *receiver = TekkenInbandSession(route);
+	if (!receiver) return;
+	const auto peer = TekkenControlPeer(route);
+	const int receivePort = static_cast<const pdp_session *>(receiver)->pdp_port;
+	u32 seen = 0;
+	for (int index = 0; index < 256; ++index) {
+		std::array<u8, 256> bytes;
+		Tekken6Rollback::OnlineInbox::MAC from{};
+		int port = 0, length = (int)bytes.size();
+		const int status = aemu_post_office_pdp_peek_at(receiver, index, reinterpret_cast<char *>(from.data()), &port, reinterpret_cast<char *>(bytes.data()), &length);
+		if (status == AEMU_POSTOFFICE_CLIENT_SESSION_DATA_TRUNC) continue;
+		if (status != AEMU_POSTOFFICE_CLIENT_OK) return;
+		if (from != peer) continue;
+		for (u16 number : Tekken6Rollback::RoundSyncPacket::ReadyNumbers(bytes.data(), (size_t)length)) {
+			if (++seen <= *answered) continue;
+			// Both games send from the same port, so answer from ours. The message stays
+			// queued: the game still reads it, and answers again, when it goes on.
+			for (const AdhocSocket *socket : adhocSockets) {
+				if (!socket || socket->type != SOCK_PDP || !socket->postofficeHandle) continue;
+				const auto *sender = static_cast<const pdp_session *>(socket->postofficeHandle);
+				if (sender->pdp_port != port || sender->dead || sender->abort || sender->sending) continue;
+				const auto answer = Tekken6Rollback::RoundSyncPacket::AnswerTo(number);
+				if (pdp_send_ex(socket->postofficeHandle, reinterpret_cast<const char *>(peer.data()), receivePort,
+						reinterpret_cast<const char *>(answer.data()), (int)answer.size(), true, true) != AEMU_POSTOFFICE_CLIENT_OK) return;
+				*answered = seen;
+				break;
+			}
+			if (*answered != seen) return;  // Could not be sent now: try the same one again.
+		}
+	}
 }
 bool __NetAdhocPopTekkenRollbackControl(uint64_t token, Tekken6Rollback::OnlineInbox::ControlPacket *out) {
 	if (!out) return false;

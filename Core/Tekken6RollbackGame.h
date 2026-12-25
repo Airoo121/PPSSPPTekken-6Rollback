@@ -2033,6 +2033,36 @@ private:
 // Host control message (36 bytes, distinct from 20, 24, 28, 32, 40, 80, 96, 116, 144)
 // carrying each device's ~0.5 s pre-round performance assessment so both sides can
 // display accurate local/peer slow-device indicators. Older builds ignore it cleanly.
+// Tekken 6's own messages between two rounds ("syncing"): a packet holds numbered
+// parts, and the sender repeats a numbered part once a second until it is answered,
+// giving up after 6 s. Layout (little endian), checked on 3448 recorded packets:
+//   packet: u16 size, 00 00 00 01 00 00 00 00, u16 parts, parts..., AD DE
+//   part:   u16 size, u16 number (0 = needs no answer), u16 type, 00 00, u16 words, ..., AF BE
+struct RoundSyncPacket {
+	static constexpr size_t ANSWER_BYTES = 28;
+	static constexpr uint16_t READY_TYPE = 0x2F;  // "ready for the next round", 24 bytes
+	using Answer = std::array<uint8_t, ANSWER_BYTES>;
+	// The numbers of the "ready" parts in a packet; none when it is anything else.
+	static std::vector<uint16_t> ReadyNumbers(const uint8_t *p, size_t size) {
+		std::vector<uint16_t> numbers;
+		const auto u16 = [p](size_t at) { return uint16_t(p[at] | (p[at + 1] << 8)); };
+		if (!p || size < 14 || u16(0) != size || u16(2) != 0 || u16(4) != 0x0100 || u16(6) != 0 || u16(8) != 0 || u16(size - 2) != 0xDEAD)
+			return {};
+		size_t at = 12;
+		for (uint16_t left = u16(10); left; --left) {
+			if (at + 12 > size - 2) return {};
+			const size_t part = u16(at);
+			if (part < 12 || at + part > size - 2 || u16(at + part - 2) != 0xBEAF) return {};
+			if (part == 24 && u16(at + 4) == READY_TYPE && u16(at + 6) == 0 && u16(at + 2) != 0) numbers.push_back(u16(at + 2));
+			at += part;
+		}
+		return at == size - 2 ? numbers : std::vector<uint16_t>{};
+	}
+	// What the game sends back for one numbered part.
+	static Answer AnswerTo(uint16_t number) {
+		return {28, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 14, 0, 0, 0, 1, 0, 0, 0, 2, 0, uint8_t(number), uint8_t(number >> 8), 0xAF, 0xBE, 0xAD, 0xDE};
+	}
+};
 struct DevicePerfMessage {
 	static constexpr size_t BYTES = 36;
 	using Packet = std::array<uint8_t, BYTES>;

@@ -172,6 +172,9 @@ Tekken6Rollback::NativeInputWireTrace __NetAdhocTekkenNativeWireTrace();
 bool __NetAdhocTekkenControlScope(uint64_t token, Tekken6Rollback::OnlineInbox::PrivateSession *room, u32 *epoch);
 bool __NetAdhocPopTekkenInput(uint64_t token, Tekken6Rollback::OnlineInbox::Packet *out);
 bool __NetAdhocPopTekkenRollbackControl(uint64_t token, Tekken6Rollback::OnlineInbox::ControlPacket *out);
+// While the game is held between two rounds: answer the opponent's waiting "ready for the
+// next round" messages for it. answered counts the copies answered so far, oldest first.
+void __NetAdhocAnswerTekkenRoundSync(uint64_t token, u32 *answered);
 enum class TekkenRollbackControlSend { Sent, WouldBlock, Unavailable };
 TekkenRollbackControlSend __NetAdhocSendTekkenRollbackControl(uint64_t token, const uint8_t *bytes, size_t size);
 // Early inputs: match session only, and never held back by a lost packet on UDP.

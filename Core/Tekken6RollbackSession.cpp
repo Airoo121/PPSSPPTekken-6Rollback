@@ -2839,6 +2839,13 @@ private:
 			CoreTiming::GetTicks(currentMIPS) != roundNextTicks_ || !PumpRelayStartup()) {
 			StopResetFence("Owned next-round agreement lost its unchanged reset cut"); return;
 		}
+		// The game is held here, so it cannot answer the opponent's last "ready for the next
+		// round". Unanswered, the opponent sat on "syncing" for 6 s and this side stood still
+		// (3 of 29 rounds, 2026-12-25; message 5 ms after the hold in the reproduction).
+		if (time_now_d() >= roundSyncAnswerAt_) {
+			__NetAdhocAnswerTekkenRoundSync(inboxToken_, &roundSyncAnswers_);
+			roundSyncAnswerAt_ = time_now_d() + 0.01;
+		}
 		if (time_now_d() >= roundNextSend_) {
 			auto message = roundNextPlan_; message.kind = roundNextAgreement_->NextKind();
 			GGPORollback::RelayHandshakeMessage::Packet packet;
@@ -4936,6 +4943,7 @@ private:
 		j.writeUint("warmupReadyBypasses", warmupReadyBypasses_);
 		j.writeUint("roundTerminalPhase", roundTerminalPhase_);
 		j.writeUint("roundNextEpoch", roundNextPlan_.roundEpoch);
+		j.writeUint("roundSyncAnswers", roundSyncAnswers_);  // "syncing" messages answered while held
 		j.writeUint("roundNextSends", roundNextSends_); j.writeUint("roundNextReceives", roundNextReceives_);
 		j.pushArray("roundWireStats"); for (u64 value : __NetAdhocTekkenRoundWireStats()) j.writeFloat((double)value); j.pop();
 		j.writeString("relayPdpSocketColumns", "socket,roundReceiver,ownedSender,hostFD,wirePort,dead,abort,sending,receiving,ringStart,ringUsed,bufferedPayload,payloadRemaining,lastBlockBytes,osReadableBytes,frontPayloadBytes");
@@ -5305,7 +5313,8 @@ private:
 	InputResetCut roundNextReset_;
 	u64 roundNextTicks_ = 0;
 	SceUID roundNextThread_ = 0;
-	double roundNextSend_ = 0, roundNextDeadline_ = 0;
+	double roundNextSend_ = 0, roundNextDeadline_ = 0, roundSyncAnswerAt_ = 0;
+	u32 roundSyncAnswers_ = 0;  // opponent messages answered while the game was held
 	u32 roundNextSends_ = 0, roundNextReceives_ = 0;
 	bool roundReturnHook_ = false, roundModeAuthorized_ = false, roundDirectAuthorized_ = false, roundResetReturned_ = false;
 	ConsumedSceneTicket warmupScene_;

@@ -239,7 +239,8 @@ void StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_f
 			// int missing = numSamples * 2 - currentSample;
 			// ILOG("Resampler underrun: %d (numSamples: %d, currentSample: %d)", missing, numSamples, currentSample / 2);
 			if (!refilling_) underrunCount_++;
-			if (rollbackActive_) refilling_ = true;
+			// Fast-forward caps the queue below the refill level: waiting for it would never end.
+			if (rollbackActive_ && !PSP_CoreParameter().fastForward) refilling_ = true;
 			break;
 		}
 		u32 indexR2 = indexR + 2; //next sample
