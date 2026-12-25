@@ -145,6 +145,9 @@ namespace SaveState {
 		std::string timelineFailureReason;
 		size_t roundRecycledBytes = 0;
 		size_t prefaultedBuffers = 0;
+		// The next recorded controller sample a replay will deliver.
+		u64 nextReplayedSampleTicks = 0;
+		bool nextReplayedSampleValid = false;
 	};
 	struct PdpRollbackMemoryCopyStats {
 		size_t bytes = 0;
@@ -170,15 +173,28 @@ namespace SaveState {
 	// its check against the measured page changes (misses must stay 0).
 	struct PdpRollbackWriteTrackerStats {
 		bool attached = false;
-		u64 attachFailures = 0, intervals = 0, faults = 0, prepares = 0, untrackedWrites = 0;
+		u64 attachFailures = 0, intervals = 0, faults = 0, prepares = 0, markerOpens = 0;
 		u64 verified = 0, trackedPages = 0, actualPages = 0, missedPages = 0, pageSize = 0;
 		// Phase 2: checkpoints that copied only written pages, pages they copied,
 		// self-check repairs (must stay 0), restores limited to written blocks.
 		u64 partialCaptures = 0, fullCaptures = 0, copiedPages = 0, captureRepairs = 0, partialRestores = 0, skippedRestorePages = 0;
+		// v1.0.7 diagnostics (every 8th partial capture): of the tracking blocks it
+		// copied, how many 4/16/32 KiB pieces really differed from the reused
+		// buffer, and how many 4 KiB VRAM pages differed (of 512). Report only.
+		u64 diagSamples = 0, diagCopiedBlocks = 0, diagDiff4K = 0, diagDiff16K = 0, diagDiff32K = 0, diagVramDiff4K = 0;
+		// v1.0.7 VRAM write tracking: captures/restores limited to written blocks,
+		// 4 KiB pages they copied, write faults, self-check repairs (must stay 0).
+		u64 pins = 0, pinnedBlocks = 0;  // v1.0.7 hot RAM blocks left writable (always copied)
+		bool vramAttached = false;
+		u64 vramFaults = 0, vramPartialCaptures = 0, vramCapturePages = 0, vramPartialRestores = 0, vramRestorePages = 0, vramRepairs = 0;
 	};
 	PdpRollbackWriteTrackerStats GetPdpRollbackWriteTrackerStats();
 	// CPU-owner storage only; clear on game shutdown/rollback experiment reset.
 	void ClearPdpRollbackBufferCache();
+	// One step (up to ~40 ms on a phone) of the memory work of a match's first
+	// rollback checkpoint. Call it until it returns true, before both sides agree on
+	// a start: done after that, the slower device began up to 8 frames late.
+	bool PreparePdpRollbackMemoryStep();
 	size_t GetPdpRollbackCachedBufferBytes();
 	struct PdpRollbackCaptureTiming {
 		const char *name = nullptr;
@@ -198,7 +214,7 @@ namespace SaveState {
 	bool FinishPdpRollbackTimelineReplay(const PdpRollbackTimelinePtr &timeline, std::string *error);
 	// Headless-only logical-cut alternative. Verifies the Tekken 6 profile and
 	// both consumed sequences; the caller must first validate corrected state.
-	bool FinishPdpRollbackTimelineAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error);
+	bool FinishPdpRollbackTimelineAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error, bool requireReference = true);
 	bool ReleasePdpRollbackTimeline(const PdpRollbackTimelinePtr &timeline, uint64_t captureID, std::string *error);
 	// The caller has confirmed every completed input; no checkpoint may remain.
 	bool RetireUnreferencedPdpRollbackTimeline(const PdpRollbackTimelinePtr &timeline, std::string *error);
@@ -212,6 +228,9 @@ namespace SaveState {
 	bool AbandonPdpRollbackTimeline(const PdpRollbackTimelinePtr &timeline, std::string *error);
 	// CPU-owner hot-path query, without assembling diagnostics or copying errors.
 	bool IsPdpRollbackTimelineReplaying(const PdpRollbackTimelinePtr &timeline);
+	bool IsRollbackStateSave();
+	bool IsRollbackStateLoad();
+	bool RollbackCompactLayout();
 	PdpRollbackTimelineStats GetPdpRollbackTimelineStats(const PdpRollbackTimelinePtr &timeline);
 	// Host-only diagnostics, copied only when exporting a research report.
 	std::vector<PdpRollbackCaptureTiming> GetPdpRollbackCaptureTimings(const PdpRollbackTimelinePtr &timeline);

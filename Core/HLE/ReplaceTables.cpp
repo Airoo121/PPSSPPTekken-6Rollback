@@ -18,6 +18,7 @@
 #include "ppsspp_config.h"
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <unordered_map>
 
@@ -1901,6 +1902,23 @@ void RestoreSavedReplacements(const std::map<u32, u32> &saved) {
 			Memory::WriteMarkerUnchecked_U32(instr, addr);
 		} else {
 			ERROR_LOG(Log::HLE, "RestoreSavedReplacements: Invalid address %08x", addr);
+		}
+	}
+}
+
+void StripReplacedInstructionsInBuffer(u8 *ram, size_t ramBytes) {
+	constexpr u32 RAM_BASE = 0x08000000;
+	if (!ram || !ramBytes) return;
+	for (const auto &[addr, instr] : replacedInstructions) {
+		if (addr & 3) continue;
+		const u32 phys = addr & 0x1FFFFFFF;
+		if (phys < RAM_BASE) continue;
+		const size_t offset = phys - RAM_BASE;
+		if (offset + 4 > ramBytes) continue;
+		u32 curInstr = 0;
+		memcpy(&curInstr, ram + offset, 4);
+		if (MIPS_IS_REPLACEMENT(curInstr)) {
+			memcpy(ram + offset, &instr, 4);
 		}
 	}
 }

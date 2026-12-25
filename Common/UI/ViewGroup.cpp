@@ -712,6 +712,22 @@ void LinearLayout::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec v
 }
 
 // weight != 0 = fill remaining space.
+void LinearLayout::SetRoundCorners(RoundCorners outerCorners) {
+	const bool horizontal = orientation_ == ORIENT_HORIZONTAL;
+	const int outer = (int)outerCorners;
+	for (size_t i = 0; i < views_.size(); i++) {
+		int corners = outer;
+		if (spacing_ <= 0.0f) {
+			corners = 0;
+			if (i == 0)
+				corners |= outer & (int)(horizontal ? RoundCorners::Left : RoundCorners::Top);
+			if (i + 1 == views_.size())
+				corners |= outer & (int)(horizontal ? RoundCorners::Right : RoundCorners::Bottom);
+		}
+		views_[i]->SetRoundCorners((RoundCorners)corners);
+	}
+}
+
 void LinearLayout::Layout() {
 	const Bounds &bounds = bounds_;
 
@@ -816,6 +832,12 @@ void AnchorLayout::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec v
 
 void AnchorLayout::MeasureViews(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert) {
 	for (size_t i = 0; i < views_.size(); i++) {
+		// V_GONE does not participate in layout, as in the other layouts. v1.0.7
+		// (2026-12-19 Vivo profile): the in-game screen's hidden chat menu (a
+		// ScrollView of chat lines) was measured every frame, ~3% of the
+		// emulation thread in a fight.
+		if (views_[i]->GetVisibility() == V_GONE)
+			continue;
 		Size width = WRAP_CONTENT;
 		Size height = WRAP_CONTENT;
 
@@ -911,6 +933,8 @@ static void ApplyAnchorLayoutParams(float measuredWidth, float measuredHeight, c
 
 void AnchorLayout::Layout() {
 	for (size_t i = 0; i < views_.size(); i++) {
+		if (views_[i]->GetVisibility() == V_GONE)
+			continue;
 		const AnchorLayoutParams *params = views_[i]->GetLayoutParams()->As<AnchorLayoutParams>();
 		Bounds vBounds;
 		ApplyAnchorLayoutParams(views_[i]->GetMeasuredWidth(), views_[i]->GetMeasuredHeight(), bounds_, params, &vBounds);

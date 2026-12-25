@@ -92,7 +92,12 @@ struct CtrlRollbackStats {
 	bool lastReplayedSampleValid = false;
 	bool tailMatched = true;
 	std::string failureReason;
+	// The next recorded sample a replay will deliver (its scheduled guest ticks).
+	u64 nextReplaySampleTicks = 0;
+	bool nextReplaySampleValid = false;
 };
+// How far past the captured head a replay may defer one future controller sample.
+constexpr int CTRL_ROLLBACK_FUTURE_SAMPLE_US = 12000;
 bool __CtrlStartRollbackHistory(CtrlRollbackHistoryPtr *out, std::string *error);
 bool __CtrlMarkRollbackHistory(const CtrlRollbackHistoryPtr &history, CtrlRollbackMarkPtr *out, std::string *error);
 bool __CtrlRollbackMarkPosition(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &mark, u64 *out);
@@ -101,7 +106,7 @@ bool __CtrlReplayRollbackHistory(const CtrlRollbackHistoryPtr &history, const Ct
 // Only after the caller verifies its completed logical simulation head.
 bool __CtrlArmRollbackFutureSample(const CtrlRollbackHistoryPtr &history, std::string *error);
 bool __CtrlCanFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
-bool __CtrlFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
+bool __CtrlFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error, bool requireReference = true);
 bool __CtrlRetireRollbackHistory(const CtrlRollbackHistoryPtr &history, const CtrlRollbackMarkPtr &oldest, std::string *error);
 bool __CtrlEndRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error);
 // Only after the complete original machine head has been restored.

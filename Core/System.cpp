@@ -76,6 +76,7 @@
 #include "Core/PSPLoaders.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/SaveState.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "Core/Util/RecentFiles.h"
 #include "Common/ExceptionHandlerSetup.h"
 #include "GPU/GPUCommon.h"
@@ -607,6 +608,10 @@ static bool CPU_Init(FileLoader *fileLoader, IdentifiedFileType type, std::strin
 	}
 
 	// Update things that depend on game-specific config here.
+
+	// Rollback determinism: settings that change GE timing or guest VRAM are held
+	// off before the GPU core is chosen (also re-applied every flip).
+	Tekken6Rollback::EnforceDeterminismSettings();
 
 	// Compat settings can override the software renderer, take care of that here.
 	if (g_Config.bSoftwareRendering || g_CoreParameter.compat.flags().ForceSoftwareRenderer) {

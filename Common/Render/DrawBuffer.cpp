@@ -429,6 +429,58 @@ void DrawBuffer::DrawImage4Grid(ImageID atlas_image, float x1, float y1, float x
 	DrawTexRect(xb, yb, x2, y2, um, vm, u2, v2, color);
 }
 
+void DrawBuffer::DrawRoundRect(const Bounds &bounds, float radius, Color color, RoundCorners corners) {
+	const AtlasImage *image = atlas ? atlas->getImage(ImageID("I_ROUND_RECT")) : nullptr;
+	if (!image) {
+		return;
+	}
+	// Snap the edges to physical pixels, the way the rasterizer places a plain rect's edges.
+	// Otherwise there'd be a seam where a plain rect butts up against it.
+	const float pxX = g_display.pixel_in_dps_x;
+	const float pxY = g_display.pixel_in_dps_y;
+	const float x1 = ceilf(bounds.x * pxX - 0.5f) / pxX;
+	const float x2 = ceilf(bounds.x2() * pxX - 0.5f) / pxX;
+	const float y1 = ceilf(bounds.y * pxY - 0.5f) / pxY;
+	const float y2 = ceilf(bounds.y2() * pxY - 0.5f) / pxY;
+	if (x2 <= x1 || y2 <= y1) {
+		return;
+	}
+
+	const float dpiScale = atlas->dpiScale;
+	const float r = ROUND_RECT_RADIUS * dpiScale;
+	const int center = RoundRectCornerCenter(r);
+	// The corner quad runs from the center of texel 0 to the center of the last texel. Shrink it to fit small rects.
+	const float scale = std::min(std::max(radius, 0.0f) / ROUND_RECT_RADIUS, std::min(x2 - x1, y2 - y1) * dpiScale / (2.0f * (r + 0.5f)));
+	if (scale <= 0.0f) {
+		DrawImageCenterTexel(ImageID("I_SOLIDWHITE"), x1, y1, x2, y2, color);
+		return;
+	}
+	const float texel = scale / dpiScale;
+	const float outside = (center - r - 0.5f) * texel;  // From the rect edge out to texel 0's center.
+	const float inside = (r + 0.5f) * texel;  // From the rect edge in to the last texel's center.
+
+	const float xs[4] = { x1 - outside, x1 + inside, x2 - inside, x2 + outside };
+	const float ys[4] = { y1 - outside, y1 + inside, y2 - inside, y2 + outside };
+	const float solidXs[4] = { x1, xs[1], xs[2], x2 };
+	const float solidYs[4] = { y1, ys[1], ys[2], y2 };
+	const float us[4] = { image->u1, image->u2, image->u2, image->u1 };
+	const float vs[4] = { image->v1, image->v2, image->v2, image->v1 };
+
+	for (int y = 0; y < 3; y++) {
+		for (int x = 0; x < 3; x++) {
+			if (xs[x + 1] <= xs[x] || ys[y + 1] <= ys[y]) {
+				continue;
+			}
+			const int corner = (y == 0 ? 1 : 4) << (x == 0 ? 0 : 1);
+			if (x != 1 && y != 1 && ((int)corners & corner)) {
+				DrawTexRect(xs[x], ys[y], xs[x + 1], ys[y + 1], us[x], vs[y], us[x + 1], vs[y + 1], color);
+			} else {
+				DrawTexRect(solidXs[x], solidYs[y], solidXs[x + 1], solidYs[y + 1], image->u2, image->v2, image->u2, image->v2, color);
+			}
+		}
+	}
+}
+
 void DrawBuffer::DrawImage2GridH(ImageID atlas_image, float x1, float y1, float x2, Color color, float corner_scale) {
 	const AtlasImage *image = atlas->getImage(atlas_image);
 	float um = (image->u1 + image->u2) * 0.5f;

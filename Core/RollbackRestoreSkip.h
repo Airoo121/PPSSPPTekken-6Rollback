@@ -12,6 +12,12 @@
 // re-proof, no new tag and no new hash: it is exactly as valid as it was before
 // the correction. Blocks touching a rewritten block (mark 1) are re-proven in
 // full, as before. Set only for that one load (owner thread), then cleared.
+//
+// v1.0.7 (2026-12-19): code pages are tracked like other RAM, so a block the
+// write tracker says is unchanged is skipped without a compare (mark 0) even
+// when live RAM holds JIT tags there that the checkpoint stores stripped. Such
+// a block was not written since the checkpoint, so its tags are the ones the
+// checkpoint was captured with, over the same instructions.
 
 #include <atomic>
 #include <cstddef>
@@ -51,7 +57,11 @@ struct Info {
 				memcpy(&c, clean + w, 4);
 				memcpy(&r, ram + w, 4);
 				if (c == r) continue;
-				if (!IsEmuhackWord(r) || marks[(base + w) / BLOCK_BYTES] != 2) return false;
+				// v1.0.7: an untouched block (mark 0) may hold tags too. Code pages
+				// are no longer always compared (RollbackWriteTracker), and one not
+				// written since the checkpoint held these very tags when it was
+				// captured; the checkpoint stores them stripped to the hidden word.
+				if (!IsEmuhackWord(r) || marks[(base + w) / BLOCK_BYTES] == 1) return false;
 				uint32_t original;
 				memcpy(&original, root + base + w, 4);
 				if (original != c) return false;

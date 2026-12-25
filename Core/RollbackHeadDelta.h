@@ -95,7 +95,7 @@ inline size_t RestoreBlocks(uint8_t *guest, const uint8_t *root, uint8_t *head, 
 			saved[block] = KEPT_EMUHACK_ONLY;
 			continue;
 		}
-		memcpy(head + offset, guest + offset, count);
+		if (head) memcpy(head + offset, guest + offset, count);
 		memcpy(guest + offset, root + offset, count);
 		saved[block] = 1;
 		++rewritten;

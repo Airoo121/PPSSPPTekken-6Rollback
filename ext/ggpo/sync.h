@@ -29,7 +29,7 @@ public:
       int                     num_prediction_frames;
       int                     num_players;
       int                     input_size;
-      void (*prediction_filter)(char *, int);
+      InputPredictor          predictor;
    };
    struct Event {
       enum {
@@ -75,6 +75,8 @@ public:
    // IncrementFrame(), then finish at the captured original head.
    bool BeginDeferredRollback(int *end_frame);
    bool HasPendingDeferredRollback();
+   // Diagnostics: the first frame simulated with a wrong guess, if any (read only).
+   bool FirstWrongFrame(int *frame) { return !CheckSimulationConsistency(frame); }
    void EndDeferredRollback(int end_frame);
    void IncrementFrame(void);
 

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <array>
+
 #include <cstdint>
 #include <map>
 #include <unordered_map>
@@ -188,6 +190,12 @@ public:
 
 	static int GetBlockExitSize();
 
+	void StripEmuHackOpsInBuffer(u8 *ram, size_t ramBytes) const;
+	// v1.0.7: the same, only for blocks starting in the RAM byte ranges
+	// [first, second), sorted. A partial checkpoint strips only what it copied;
+	// the rest of its buffer was stripped when copied and has not changed since.
+	void StripEmuHackOpsInBuffer(u8 *ram, size_t ramBytes, const std::vector<std::pair<size_t, size_t>> &ranges) const;
+
 	JitBlockDebugInfo GetBlockDebugInfo(int blockNum) const override;
 
 	enum {
@@ -212,6 +220,9 @@ private:
 		u32 readLo = 0xFFFFFFFF, readHi = 0;
 	};
 	std::vector<RollbackSource> rollbackSources_;
+	// R3: O(2048 B) summary of which 16 KiB RAM blocks hold compiled JIT code + 4-bit bitmask of compiled policies.
+	std::array<uint8_t, 2048> codeBlockMarks_{};
+	u8 codeBlockPolicyMask_ = 0;
 	int lastRollbackRetained_ = 0, lastRollbackCandidates_ = 0;
 	int lastRollbackRawMatches_ = 0, lastRollbackRawCandidates_ = 0;
 	int num_blocks_ = 0;
@@ -219,6 +230,7 @@ private:
 	JitBlock *blocks_ = nullptr;
 	std::unordered_multimap<u32, int> links_to_;
 	std::map<std::pair<u32,u32>, u32> block_map_; // (end_addr, start_addr) -> number
+	u32 maxBlockBytes_ = 0;  // longest block added to block_map_ since the last Clear (range strip margin)
 
 	enum {
 		JITBLOCK_RANGE_SCRATCH = 0,

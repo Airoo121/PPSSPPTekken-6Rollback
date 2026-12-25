@@ -839,8 +839,7 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_audioInit(JNIEnv *, jclass) {
 		framesPerBuffer = 512;
 	}
 
-	// Some devices have totally bonkers buffer sizes like 8192. They will have terrible latency anyway, so to avoid having to
-	// create extra smart buffering code, we'll just let their regular mixer deal with it, missing the fast path (as if they had one...)
+	// Restore safe 44.1 kHz fallback for huge hardware buffer sizes so OpenSL ES never starves during rollbacks.
 	if (framesPerBuffer > 512) {
 		framesPerBuffer = 512;
 		sampleRate = 44100;
@@ -1270,7 +1269,14 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_joystickAxis(
 	if (!renderer_inited)
 		return;
 
-	AxisInput *axis = new AxisInput[count];
+	// R32: Avoid per-motion-event heap allocation on Android input thread.
+	AxisInput stackAxis[32];
+	std::vector<AxisInput> heapAxis;
+	AxisInput *axis = stackAxis;
+	if (count > 32) {
+		heapAxis.resize(count);
+		axis = heapAxis.data();
+	}
 	_dbg_assert_(count <= env->GetArrayLength(axisIds));
 	_dbg_assert_(count <= env->GetArrayLength(values));
 	jint *axisIdBuffer = env->GetIntArrayElements(axisIds, nullptr);
@@ -1283,7 +1289,6 @@ extern "C" void Java_org_ppsspp_ppsspp_NativeApp_joystickAxis(
 		axis[i].value = valueBuffer[i];
 	}
 	NativeAxis(axis, count);
-	delete[] axis;
 	env->ReleaseIntArrayElements(axisIds, axisIdBuffer, JNI_ABORT);  // ABORT just means we don't want changes copied back!
 	env->ReleaseFloatArrayElements(values, valueBuffer, JNI_ABORT);  // ABORT just means we don't want changes copied back!
 }

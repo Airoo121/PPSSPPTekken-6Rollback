@@ -48,6 +48,9 @@ bool RelayControlChannel::Open(uint32_t serverAddress, uint16_t serverPort, cons
 		if (handle) pdp_delete(handle);
 		return false;
 	}
+	// 2026-12-22: Saya's relay closes this extra session every few seconds. The
+	// library's revive then connected on the emulation thread, ~35 ms lost each time.
+	aemu_post_office_pdp_disable_revive(handle);
 	impl_->handle.reset(handle); impl_->server = server; impl_->local = local; impl_->localPort = localPort;
 	impl_->peer = peer; impl_->port = peerPort; impl_->room = room; impl_->epoch = epoch;
 	return true;
@@ -64,7 +67,7 @@ bool RelayControlChannel::MaintainConnection() {
 	if (s.reconnect.valid()) {
 		if (s.reconnect.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return true;
 		s.handle = s.reconnect.get();
-		if (s.handle) { s.recoveryDeadline = {}; s.nextRetry = {}; return true; }
+		if (s.handle) { s.recoveryDeadline = {}; s.nextRetry = now + std::chrono::seconds(1); return true; }
 		s.nextRetry = now + std::chrono::milliseconds(500);
 	}
 	if (now >= s.nextRetry) {
@@ -76,6 +79,7 @@ bool RelayControlChannel::MaintainConnection() {
 				auto address = server;
 				Impl::Handle handle(pdp_create_v4(&address, reinterpret_cast<const char *>(local.data()), port, &status));
 				if (status != AEMU_POSTOFFICE_CLIENT_OK) handle.reset();
+				else aemu_post_office_pdp_disable_revive(handle.get());
 				return handle;
 			});
 		} catch (const std::exception &) {
@@ -209,6 +213,32 @@ bool RoundTailInputMessage::Decode(const uint8_t *bytes, size_t size, RoundTailI
 	*out = message; return true;
 }
 
+bool EarlyInputMessage::Encode(Packet *out) const {
+	if (!out || session == decltype(session){} || !roundEpoch || (slot != 1 && slot != 2) ||
+		!batch.count || batch.count > MAX_INPUTS || batch.reserved) return false;
+	Packet bytes{};
+	memcpy(bytes.data(), "T6EI", 4); bytes[4] = 1; bytes[5] = uint8_t(slot);
+	memcpy(bytes.data() + 8, session.data(), session.size());
+	Tekken6Rollback::WriteWord(bytes.data() + 24, roundEpoch);
+	Tekken6Rollback::WriteWord(bytes.data() + 28, firstSequence);
+	size_t written = 0;
+	if (!batch.Encode(bytes.data() + 32, bytes.size() - 32, &written)) return false;
+	*out = bytes; return true;
+}
+bool EarlyInputMessage::Decode(const uint8_t *bytes, size_t size, EarlyInputMessage *out) {
+	if (!bytes || !out || size != BYTES || memcmp(bytes, "T6EI", 4) || bytes[4] != 1 || bytes[6] || bytes[7]) return false;
+	EarlyInputMessage message;
+	message.slot = bytes[5]; memcpy(message.session.data(), bytes + 8, message.session.size());
+	message.roundEpoch = Tekken6Rollback::ReadWord(bytes + 24);
+	message.firstSequence = Tekken6Rollback::ReadWord(bytes + 28);
+	const size_t count = bytes[33];
+	if (!count || count > MAX_INPUTS || !Tekken6Rollback::Batch::Decode(bytes + 32, 8 + count * 24, &message.batch) ||
+		message.batch.unusedFlags) return false;
+	Packet check;
+	if (!message.Encode(&check) || memcmp(check.data(), bytes, BYTES)) return false;  // Also the zero padding.
+	*out = message; return true;
+}
+
 bool DelayCompletionMessage::Encode(Packet *out) const {
 	if (!out || session == decltype(session){} || !roundEpoch || (slot != 1 && slot != 2)) return false;
 	Packet bytes{};
@@ -328,7 +358,7 @@ bool RelayStartOffer::Encode(Packet *out) const {
 		!epoch || (slot != 1 && slot != 2) || startLeadFrames < 60 || startLeadFrames > 180 ||
 		delayFrames < 1 || delayFrames > MAX_RELAY_DELAY_FRAMES) return false;
 	Packet packet{};
-	memcpy(packet.data(), "T6SO", 4); packet[4] = 2; packet[5] = slot; packet[6] = delayFrames; packet[7] = startLeadFrames;
+	memcpy(packet.data(), "T6SO", 4); packet[4] = 2; packet[5] = slot; packet[6] = uint8_t(delayFrames | (mobile ? 0x80 : 0)); packet[7] = startLeadFrames;
 	memcpy(packet.data() + 8, room.data(), room.size());
 	Tekken6Rollback::WriteWord(packet.data() + 24, epoch); Tekken6Rollback::WriteWord(packet.data() + 28, sequence);
 	memcpy(packet.data() + 32, profile.data(), profile.size()); memcpy(packet.data() + 64, nonce.data(), nonce.size());
@@ -336,9 +366,9 @@ bool RelayStartOffer::Encode(Packet *out) const {
 }
 bool RelayStartOffer::Decode(const uint8_t *bytes, size_t size, RelayStartOffer *out) {
 	if (!bytes || !out || size != BYTES || memcmp(bytes, "T6SO", 4) || bytes[4] != 2 ||
-		bytes[6] < 1 || bytes[6] > MAX_RELAY_DELAY_FRAMES) return false;
+		(bytes[6] & 0x7F) < 1 || (bytes[6] & 0x7F) > MAX_RELAY_DELAY_FRAMES) return false;
 	RelayStartOffer offer;
-	offer.slot = bytes[5]; offer.startLeadFrames = bytes[7]; offer.delayFrames = bytes[6];
+	offer.slot = bytes[5]; offer.startLeadFrames = bytes[7]; offer.delayFrames = bytes[6] & 0x7F; offer.mobile = (bytes[6] & 0x80) != 0;
 	offer.epoch = Tekken6Rollback::ReadWord(bytes + 24); offer.sequence = Tekken6Rollback::ReadWord(bytes + 28);
 	memcpy(offer.room.data(), bytes + 8, offer.room.size()); memcpy(offer.profile.data(), bytes + 32, offer.profile.size());
 	memcpy(offer.nonce.data(), bytes + 64, offer.nonce.size());
@@ -397,7 +427,11 @@ bool RelayStartup::Alive(uint64_t nowMs) {
 	if (!valid_ || nowMs < lastMs_ || (!started_ && nowMs >= deadlineMs_)) { valid_ = false; return false; }
 	lastMs_ = nowMs; return true;
 }
-bool RelayStartup::LocalOffer(RelayStartOffer::Packet *out) const { return valid_ && local_.Encode(out); }
+bool RelayStartup::LocalOffer(RelayStartOffer::Packet *out) const {
+	// R13: Stop resending T6SO offers once offers matched and peer has advanced to handshake or match started.
+	if (!valid_ || (offersMatched_ && (started_ || peerReadySeen_))) return false;
+	return local_.Encode(out);
+}
 bool RelayStartup::ReceiveOffer(const uint8_t *bytes, size_t size, uint64_t nowMs) {
 	if (!Alive(nowMs)) return false;
 	RelayStartOffer peer;
@@ -462,7 +496,16 @@ bool RelayStartup::Matches(const RelayHandshakeMessage &peer) const {
 		peer.delayFrames == plan_.delayFrames;
 }
 bool RelayStartup::LocalReady(RelayHandshakeMessage::Packet *out, uint64_t nowMs) {
-	return Alive(nowMs) && held_ && agreement_ && Message(agreement_->NextKind()).Encode(out);
+	if (!Alive(nowMs) || !held_ || !agreement_) return false;
+	// R13: Once started, stop T6RH as soon as live remote input arrives or after 2.0 s cutoff,
+	// and throttle post-start retransmit to 200 ms so a slower peer is never stranded.
+	if (started_) {
+		if (liveInputSeen_) return false;
+		if (startedAtMs_ && nowMs >= startedAtMs_ + 2000) return false;
+		if (readyBackoffUntilMs_ && nowMs < readyBackoffUntilMs_) return false;
+		readyBackoffUntilMs_ = nowMs + 200;
+	}
+	return Message(agreement_->NextKind()).Encode(out);
 }
 bool RelayStartup::ReadySent(const RelayHandshakeMessage::Packet &packet, uint64_t nowMs) {
 	RelayHandshakeMessage message;
@@ -470,7 +513,7 @@ bool RelayStartup::ReadySent(const RelayHandshakeMessage::Packet &packet, uint64
 		message.slot != local_.slot || message.kind != agreement_->NextKind()) return false;
 	RelayHandshakeMessage::Packet expected;
 	if (!Message(message.kind).Encode(&expected) || expected != packet) return false;
-	agreement_->Sent(message.kind);
+	agreement_->Sent(message.kind, nowMs / 1000.0);
 	acceptedSent_ |= message.kind == RelayHandshakeMessage::ACCEPT;
 	return true;
 }
@@ -482,12 +525,13 @@ bool RelayStartup::ReceiveReady(const uint8_t *bytes, size_t size, uint64_t nowM
 	// delivers it again once this peer has held and measured its own scene.
 	if (!held_ || !agreement_) return false;
 	if (peer.checkpointDigest != plan_.checkpointDigest) { valid_ = false; return true; }
+	peerReadySeen_ = true;
 	return agreement_->Receive(bytes, size);
 }
 bool RelayStartup::ConfigAtHold(uint32_t sequence, uint64_t nowMs, Config *out) {
 	if (!out || !Alive(nowMs) || !held_ || !agreement_ || !agreement_->Ready() || sequence != plan_.firstSequence) return false;
 	// Delay plus prediction stays within the 8-update native remote lag budget.
-	*out = Config{"ULUS10466", plan_.firstSequence, local_.slot, std::min(6, 8 - plan_.delayFrames), plan_.delayFrames}; return true;
+	*out = Config{"ULUS10466", plan_.firstSequence, local_.slot, std::max(1, std::min(6, 8 - plan_.delayFrames)), plan_.delayFrames}; return true;
 }
 bool RelayStartup::CancelPacket(RelayHandshakeMessage::Packet *out) const {
 	return offersMatched_ && Message(RelayHandshakeMessage::CANCEL).Encode(out);
@@ -711,7 +755,7 @@ struct Session::Impl {
 	uint64_t nextFrameID = 0;
 	PreparedFrame pending;
 	int correctionEnd = -1;
-	int correctionDepth = 0;
+	int correctionDepth = 0, correctionLateFrames = 0;
 	int nextRemote = 0;
 	std::map<int, Record> remote;
 	PpssppGGPO::UdpMsg::connect_status connected[2]{};
@@ -723,7 +767,8 @@ struct Session::Impl {
 		// treating Tekken 6's records as interchangeable with DR's.
 		if (c.discID != "ULUS10466" || c.localSlot < 1 || c.localSlot > 2 ||
 			c.predictionFrames < 0 || c.predictionFrames > 8 ||
-			c.localDelayFrames < 0 || c.localDelayFrames > 8 ||
+			c.localDelayFrames < 0 || c.localDelayFrames > (c.nativeSampleLead ? MAX_RELAY_DELAY_FRAMES : 8) ||
+			c.nativeSampleLead < 0 || c.nativeSampleLead > 8 || (c.nativeSampleLead && c.localDelayFrames < 1) ||
 			(c.checkpointInterval != 1 && c.checkpointInterval != 2 && c.checkpointInterval != 4) ||
 			!callbacks.save || !callbacks.load) {
 			Fail("Unsupported profile, invalid configuration, or missing callbacks");
@@ -738,7 +783,7 @@ struct Session::Impl {
 			// GGPO's native barrier includes the last confirmed frame. Our own
 			// barrier below counts only missing frames and permits at most eight.
 			cfg.num_prediction_frames = std::max(2, c.predictionFrames + 1);
-			cfg.prediction_filter = FilterPrediction;
+			cfg.predictor = {ObserveInput, PredictInput};
 			cfg.callbacks.save_game_state = Save;
 			cfg.callbacks.load_game_state = Load;
 			cfg.callbacks.free_buffer = Free;
@@ -765,7 +810,7 @@ struct Session::Impl {
 				Fail("GGPO replay checkpoint spacing requires fresh demand mode and 2 or 4 frames");
 				return;
 			}
-			sync->SetFrameDelay(c.localSlot - 1, c.localDelayFrames);
+			sync->SetFrameDelay(c.localSlot - 1, c.localDelayFrames - (c.nativeSampleLead ? 1 : 0));
 		} catch (const std::exception &e) {
 			Fail(e.what());
 		}
@@ -797,11 +842,16 @@ struct Session::Impl {
 		return true;
 	}
 
-	static void FilterPrediction(char *data, int size) {
+	// Held directions/buttons and auxiliary stay as they are; the repeat bits follow
+	// the game's own timers. A wrong guess is still corrected by the real input.
+	static_assert(Tekken6Rollback::HoldRepeat::STATE_BYTES == PpssppGGPO::InputPredictor::STATE_SIZE);
+	static void ObserveInput(unsigned char *state, const char *data, int size) {
 		ASSERT(size == 76);
-		// Match the existing experimental hold-last policy, rather than repeating
-		// button-edge/repeat flags. Preserve held directions/buttons and auxiliary.
-		for (int offset : {4, 8, 16, 20}) memset(data + offset, 0, 4);
+		Tekken6Rollback::HoldRepeat::Observe(state, reinterpret_cast<const uint8_t *>(data));
+	}
+	static void PredictInput(unsigned char *state, char *data, int size) {
+		ASSERT(size == 76);
+		Tekken6Rollback::HoldRepeat::Predict(state, reinterpret_cast<uint8_t *>(data));
 	}
 
 	static bool __cdecl Save(unsigned char **buffer, int *length, int *checksum, int frame) {
@@ -951,6 +1001,12 @@ ReceiveResult Session::Receive(uint32_t sequence, const Record &confirmed) {
 		s.retirementChecked = false;
 		s.remote.emplace(frame, confirmed);
 		s.FlushRemote();
+		if (s.correctionEnd < 0 && s.stats.frame > 0) {
+			const int late = s.stats.frame - frame;
+			++s.stats.arrivalLate[Stats::LateBucket(late)];
+			s.stats.arrivalLateSum += late;
+			++s.stats.arrivals;
+		}
 		return ReceiveResult::Accepted;
 	} catch (const std::exception &e) { s.Fail(e.what()); return ReceiveResult::Faulted; }
 	catch (...) { s.Fail("GGPO receive failed"); return ReceiveResult::Faulted; }
@@ -960,7 +1016,7 @@ bool Session::SeedNativeDelay() {
 	auto &s = *impl_;
 	if (!s.Enter() || s.nativeDelaySeeded || s.mode != Impl::Mode::None || !s.remote.empty() || s.stats.frame != 0)
 		return false;
-	for (int frame = 0; frame < s.config.localDelayFrames; ++frame) {
+	for (int frame = 0; frame < s.config.localDelayFrames - (s.config.nativeSampleLead ? 1 : 0); ++frame) {
 		if (Receive(s.config.firstSequence + frame, Record{}) != ReceiveResult::Accepted) return false;
 	}
 	s.nativeDelaySeeded = true;
@@ -975,7 +1031,9 @@ ReceiveResult Session::ReceiveNativeSample(uint32_t sequence, const Record &conf
 	// last pre-origin sample could alias the agreed neutral startup frame.
 	const uint32_t relative = sequence - s.config.firstSequence;
 	if (relative > uint32_t(INT_MAX - 128 - s.config.localDelayFrames)) return ReceiveResult::OutOfWindow;
-	return Receive(sequence + s.config.localDelayFrames, confirmed);
+	// With a sample lead, records sampled before the origin are applied by neither side.
+	if (s.config.nativeSampleLead && relative < uint32_t(s.config.nativeSampleLead - 1)) return ReceiveResult::OutOfWindow;
+	return Receive(sequence + s.config.localDelayFrames - s.config.nativeSampleLead, confirmed);
 }
 
 PacketReceiveResult Session::ReceiveNativePacket(const uint8_t *packet, size_t bytes, uint8_t expectedTag,
@@ -1081,9 +1139,17 @@ PrepareResult Session::PrepareFrame(const Record *local, PreparedFrame *out) {
 		}
 		if (s.correctionEnd < 0) {
 			s.FlushRemote();
+			int firstWrong = -1;
+			const bool wrongGuess = s.sync->FirstWrongFrame(&firstWrong);
 			if (s.sync->BeginDeferredRollback(&s.correctionEnd)) {
 				s.stats.frame = s.sync->GetFrameCount();
 				s.correctionDepth = s.correctionEnd - s.stats.frame;
+				s.correctionLateFrames = s.correctionDepth;
+				if (wrongGuess && firstWrong >= s.stats.frame) {
+					s.correctionLateFrames = s.correctionEnd - firstWrong;
+					++s.stats.correctionLate[Stats::LateBucket(s.correctionEnd - firstWrong)];
+					++s.stats.correctionRootGap[Stats::LateBucket(firstWrong - s.stats.frame)];
+				}
 			} else {
 				s.ConfirmInputs();
 				if (s.stats.faulted) return PrepareResult::Faulted;
@@ -1140,6 +1206,7 @@ bool Session::CommitFrame(uint64_t id) {
 				s.sync->EndDeferredRollback(s.correctionEnd);
 				s.correctionEnd = -1;
 				s.stats.lastCorrectionFrames = s.correctionDepth;
+				s.stats.lastCorrectionLate = s.correctionLateFrames;
 				++s.stats.corrections;
 			}
 		}

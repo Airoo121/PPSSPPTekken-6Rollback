@@ -100,11 +100,14 @@ void JitBlockCache::Clear() {
 	// All blocks are retired together. Clear both indexes before walking them
 	// so DestroyBlock skips individual map removal and incoming-link updates.
 	block_map_.clear();
+	maxBlockBytes_ = 0;
 	links_to_.clear();
 	for (int i = 0; i < num_blocks_; i++) {
 		DestroyBlock(i, DestroyType::CLEAR);
 	}
 	rollbackSources_.clear();
+	codeBlockMarks_.fill(0);
+	codeBlockPolicyMask_ = 0;
 	num_blocks_ = 0;
 
 	blockMemRanges_[JITBLOCK_RANGE_SCRATCH] = std::make_pair(0xFFFFFFFF, 0x00000000);
@@ -144,6 +147,7 @@ void JitBlockCache::AddBlockMap(int block_num) {
 	// Convert the logical address to a physical address for the block map
 	u32 pAddr = b.originalAddress & 0x1FFFFFFF;
 	block_map_[std::make_pair(pAddr + 4 * b.originalSize, pAddr)] = block_num;
+	maxBlockBytes_ = std::max(maxBlockBytes_, 4u * (u32)b.originalSize);
 }
 
 void JitBlockCache::RemoveBlockMap(int block_num) {
@@ -187,6 +191,30 @@ void JitBlockCache::SetRollbackSource(int block_num, std::vector<Memory::Instruc
 		source.readLo = std::min(source.readLo, read.address);
 		source.readHi = std::max(source.readHi, read.address);
 	}
+	// R3: Track which 16 KiB RAM blocks contain compiled JIT source instructions & bitmask of compiled policies.
+	{
+		using namespace RollbackRestoreSkip;
+		if (policy <= 3) {
+			codeBlockPolicyMask_ |= (u8)(1U << policy);
+		} else {
+			codeBlockPolicyMask_ |= 0x80;  // unknown/non-standard policy disables fast-path
+		}
+		auto markRange = [&](u32 addr, u32 bytes) {
+			const u32 phys = addr & 0x1FFFFFFF;
+			if (phys < RAM_BASE || bytes == 0) return;
+			const size_t first = (phys - RAM_BASE) / BLOCK_BYTES;
+			const size_t last = (phys - RAM_BASE + bytes - 1) / BLOCK_BYTES;
+			for (size_t b = first; b <= last && b < codeBlockMarks_.size(); ++b) {
+				codeBlockMarks_[b] = 1;
+			}
+		};
+		if (source.readHi >= source.readLo) {
+			markRange(source.readLo, source.readHi - source.readLo + 4);
+		}
+		if (block_num >= 0 && block_num < num_blocks_) {
+			markRange(blocks_[block_num].originalAddress, 4u * blocks_[block_num].originalSize);
+		}
+	}
 	// A contiguous ordinary source can use one exact byte comparison. Keep
 	// every original read for gaps, changed words and semantic tag resolution.
 	if (source.reads.size() < 4 || source.reads.size() > MAX_BLOCK_INSTRUCTIONS) return;
@@ -222,6 +250,16 @@ bool JitBlockCache::VerifyKeptRollbackTags(const uint8_t *root, const uint8_t *g
 	return tags == emuhackDiffs;
 }
 
+// Rollback policy bits: bit 0 = prefix/state, bit 1 = rounding.
+// A block compiled with a superset of guarantees is valid under a less strict current policy.
+static bool RollbackPolicyCompatible(u32 compiled, u32 current) {
+	if (compiled == current) return true;
+	if ((compiled | current) & ~3u) return false;
+	const bool prefixOk = !(compiled & 1) || (current & 1);
+	const bool roundingOk = (compiled & 2) || !(current & 2);
+	return prefixOk && roundingOk;
+}
+
 int JitBlockCache::RestoreRollbackSources(u32 policy) {
 	int retained = 0;
 	lastRollbackCandidates_ = 0;
@@ -230,6 +268,39 @@ int JitBlockCache::RestoreRollbackSources(u32 policy) {
 	// v1.0.6 kept-code restore: blocks whose every read and own range lie in
 	// RAM the restore left untouched are exactly as before the correction.
 	auto &skip = RollbackRestoreSkip::Current();
+	// R3: O(2048 B) fast-path — if no 16 KiB block containing compiled JIT code was
+	// overwritten by the restore and every compiled policy bit in codeBlockPolicyMask_
+	// is compatible with `policy`, skip all 3 linear passes over ~35,000 JitBlocks!
+	auto allPoliciesCompatible = [&]() -> bool {
+		if (!codeBlockPolicyMask_ || (codeBlockPolicyMask_ & 0x80)) return false;
+		for (u32 bit = 0; bit < 4; ++bit) {
+			if ((codeBlockPolicyMask_ & (1U << bit)) && !RollbackPolicyCompatible(bit, policy))
+				return false;
+		}
+		return true;
+	};
+	if (skip.active && skip.marks && allPoliciesCompatible() &&
+		num_blocks_ > 0 && (size_t)num_blocks_ <= rollbackSources_.size()) {
+		const size_t numSkipBlocks = std::min(codeBlockMarks_.size(), (skip.bytes + RollbackRestoreSkip::BLOCK_BYTES - 1) / RollbackRestoreSkip::BLOCK_BYTES);
+		bool anyCodeBlockChanged = false;
+		for (size_t b = 0; b < numSkipBlocks; ++b) {
+			if (codeBlockMarks_[b] && skip.marks[b] != 0 && skip.marks[b] != RollbackHeadDelta::KEPT_EMUHACK_ONLY) {
+				anyCodeBlockChanged = true;
+				break;
+			}
+		}
+		if (!anyCodeBlockChanged) {
+			int validCount = 0;
+			for (int i = 0; i < num_blocks_; ++i) {
+				if (!blocks_[i].invalid) ++validCount;
+			}
+			RollbackRestoreSkip::Counters().fastJitBlocks.fetch_add(validCount, std::memory_order_relaxed);
+			skip = RollbackRestoreSkip::Info{};
+			lastRollbackCandidates_ = validCount;
+			lastRollbackRetained_ = validCount;
+			return validCount;
+		}
+	}
 	std::vector<uint8_t> kept;
 	if (skip.active) kept.assign(num_blocks_, 0);
 	int fast = 0, proven = 0;
@@ -237,7 +308,7 @@ int JitBlockCache::RestoreRollbackSources(u32 policy) {
 	for (int i = 0; i < num_blocks_; ++i) {
 		if (blocks_[i].invalid) continue;
 		++lastRollbackCandidates_;
-		bool matches = (size_t)i < rollbackSources_.size() && rollbackSources_[i].policy == policy && !rollbackSources_[i].reads.empty();
+		bool matches = (size_t)i < rollbackSources_.size() && RollbackPolicyCompatible(rollbackSources_[i].policy, policy) && !rollbackSources_[i].reads.empty();
 		if (matches && skip.active) {
 			const auto &source = rollbackSources_[i];
 			const JitBlock &b = blocks_[i];
@@ -538,6 +609,60 @@ void JitBlockCache::RestoreSavedEmuHackOps(const std::vector<u32> &saved) {
 		// Only if we restored it, write it back.
 		if (Memory::ReadUnchecked_U32(b.originalAddress) == b.originalFirstOpcode.encoding)
 			Memory::Write_Opcode_JIT(b.originalAddress, MIPSOpcode(op));
+	}
+}
+
+void JitBlockCache::StripEmuHackOpsInBuffer(u8 *ram, size_t ramBytes) const {
+	constexpr u32 RAM_BASE = 0x08000000;
+	if (!ram || !ramBytes) return;
+	for (int block_num = 0; block_num < num_blocks_; ++block_num) {
+		const JitBlock &b = blocks_[block_num];
+		if (b.invalid) continue;
+		const u32 phys = b.originalAddress & 0x1FFFFFFF;
+		if (phys < RAM_BASE) continue;
+		const size_t offset = phys - RAM_BASE;
+		if (offset + 4 > ramBytes) continue;
+		u32 word = 0;
+		memcpy(&word, ram + offset, 4);
+		if (word == GetEmuHackOpForBlock(block_num).encoding) {
+			const u32 orig = b.originalFirstOpcode.encoding;
+			memcpy(ram + offset, &orig, 4);
+		}
+	}
+}
+
+// v1.0.7 (2026-12-19): the full pass above walks every block (~16,000, 0.23 ms
+// on the PC and 0.73 ms on the Vivo per checkpoint) although a partial
+// checkpoint copies few code pages. Every valid block is in block_map_ (added
+// when its tag is written, removed when it is destroyed), keyed (end, start).
+void JitBlockCache::StripEmuHackOpsInBuffer(u8 *ram, size_t ramBytes, const std::vector<std::pair<size_t, size_t>> &ranges) const {
+	constexpr u32 RAM_BASE = 0x08000000;
+	if (!ram || !ramBytes || block_map_.empty()) return;
+	// No block in the map is longer than this (never lowered until Clear).
+	const u32 margin = maxBlockBytes_;
+	const u32 minEnd = block_map_.begin()->first.first, maxEnd = block_map_.rbegin()->first.first;
+	for (const auto &range : ranges) {
+		const size_t endOffset = std::min(range.second, ramBytes);
+		if (range.first >= endOffset) continue;
+		const u32 lo = RAM_BASE + (u32)range.first, hi = RAM_BASE + (u32)endOffset;
+		// A block starting in [lo, hi) ends in [lo, hi + margin).
+		if (lo > maxEnd || hi + margin < minEnd) continue;
+		const auto last = block_map_.upper_bound(std::make_pair(hi + margin, 0xFFFFFFFFu));
+		for (auto it = block_map_.lower_bound(std::make_pair(lo, 0u)); it != last; ++it) {
+			const u32 start = it->first.second;
+			if (start < lo || start >= hi) continue;
+			const int block_num = (int)it->second;
+			const JitBlock &b = blocks_[block_num];
+			if (b.invalid) continue;
+			const size_t offset = start - RAM_BASE;
+			if (offset + 4 > ramBytes) continue;
+			u32 word = 0;
+			memcpy(&word, ram + offset, 4);
+			if (word == GetEmuHackOpForBlock(block_num).encoding) {
+				const u32 orig = b.originalFirstOpcode.encoding;
+				memcpy(ram + offset, &orig, 4);
+			}
+		}
 	}
 }
 

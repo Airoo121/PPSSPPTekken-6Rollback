@@ -47,28 +47,47 @@ void DrawRollbackStats(UIContext *ctx, const Bounds &gameBounds, int position) {
 	if (!drawn) {
 		return;
 	}
-	// Rebuild the text only when a value changes (no per-frame allocation).
+	// R31: Cache formatted text AND MeasureText bounds/scale to avoid per-frame text layout work.
 	static RollbackMetrics::Snapshot shown;
 	static std::string text;
+	static float cachedW = 0.0f, cachedH = 0.0f, cachedScale = 0.0f, cachedBoundsW = -1.0f, cachedBoundsH = -1.0f;
+	static int cachedSize = -1;
+	bool textChanged = false;
 	if (text.empty() || shown.pingMs != snapshot.pingMs || shown.delayFrames != snapshot.delayFrames ||
-		shown.rollbackFrames != snapshot.rollbackFrames || shown.jitterMs != snapshot.jitterMs) {
+		shown.rollbackFrames != snapshot.rollbackFrames || shown.jitterMs != snapshot.jitterMs ||
+		shown.transport != snapshot.transport ||
+		shown.perfStatus != snapshot.perfStatus) {
 		shown = snapshot;
 		text = RollbackMetrics::Format(snapshot);
+		textChanged = true;
 	}
 	const FontID font("UBUNTU24");
 	const float gameScale = std::min(gameBounds.w / 480.0f, gameBounds.h / 272.0f);
-	float scale = std::max(0.3f, std::min(0.8f, gameScale * 0.28f));
-	float width, height;
+	const int sizePct = std::max(50, std::min(200, g_Config.iRollbackStatsSize));
+	const float size = (float)sizePct / 100.0f;
+	const float padX = 8.0f * gameScale * size, padY = 2.5f * gameScale * size;
+	float scale = cachedScale;
+	float width = cachedW, height = cachedH;
 	ctx->Flush();
 	ctx->RebindTexture();
-	ctx->Draw()->SetFontScale(scale, scale);
-	ctx->Draw()->MeasureText(font, text, &width, &height);
-	const float padX = 8.0f * gameScale, padY = 2.5f * gameScale;
-	const float available = gameBounds.w - padX * 4.0f;
-	if (width > available && width > 0.0f) {
-		scale *= available / width;
+	if (textChanged || gameBounds.w != cachedBoundsW || gameBounds.h != cachedBoundsH || sizePct != cachedSize || cachedScale <= 0.0f) {
+		scale = std::max(0.3f, std::min(0.8f, gameScale * 0.28f)) * size;
 		ctx->Draw()->SetFontScale(scale, scale);
 		ctx->Draw()->MeasureText(font, text, &width, &height);
+		const float available = gameBounds.w - padX * 4.0f;
+		if (width > available && width > 0.0f) {
+			scale *= available / width;
+			ctx->Draw()->SetFontScale(scale, scale);
+			ctx->Draw()->MeasureText(font, text, &width, &height);
+		}
+		cachedW = width;
+		cachedH = height;
+		cachedScale = scale;
+		cachedBoundsW = gameBounds.w;
+		cachedBoundsH = gameBounds.h;
+		cachedSize = sizePct;
+	} else {
+		ctx->Draw()->SetFontScale(scale, scale);
 	}
 	// The chosen corner or edge of the game picture, with a small margin.
 	const float barW = width + padX * 2.0f, barH = height + padY * 2.0f;
@@ -83,25 +102,30 @@ void DrawRollbackStats(UIContext *ctx, const Bounds &gameBounds, int position) {
 		barX = gameBounds.x2() - margin - barW;
 	const float barY = bottom ? gameBounds.y2() - margin - barH : gameBounds.y + margin;
 	const float line = std::max(1.0f, 0.5f * gameScale);
-	// Dark navy with a faint light edge (colors are ABGR); alpha follows the opacity setting.
+	// Dark navy, semi-transparent, with a faint light edge (amber tint on slow-device warning).
+	const bool slowWarn = snapshot.perfStatus == RollbackMetrics::PerfStatus::LOCAL_SLOW ||
+		snapshot.perfStatus == RollbackMetrics::PerfStatus::PEER_SLOW ||
+		snapshot.perfStatus == RollbackMetrics::PerfStatus::BOTH_SLOW;
 	const int opacityPct = std::max(0, std::min(100, g_Config.iRollbackStatsOpacity));
 	if (opacityPct <= 0) {
 		ctx->Draw()->SetFontScale(1.0f, 1.0f);
 		return;
 	}
-	auto withAlpha = [opacityPct](uint32_t abgr) {
-		const uint32_t a = ((abgr >> 24) * (uint32_t)opacityPct + 50) / 100;
-		return (a << 24) | (abgr & 0x00FFFFFFu);
-	};
-	ctx->FillRect(UI::Drawable(withAlpha(0xC8401C0C)), Bounds(barX, barY, barW, barH));
-	ctx->FillRect(UI::Drawable(withAlpha(0x50FFE0C8)), Bounds(barX, barY, barW, line));
-	ctx->FillRect(UI::Drawable(withAlpha(0x50FFE0C8)), Bounds(barX, barY + barH - line, barW, line));
+	const uint32_t alpha = (uint32_t)((opacityPct * 255 + 50) / 100) << 24;
+	const uint32_t borderCol = alpha | (slowWarn ? 0x0040B8FFu : 0x00FFE0C8u);
+	const uint32_t textCol = alpha | (slowWarn ? 0x0080D8FFu : 0x00F2EEEAu);
+	const uint32_t bgCol = alpha | 0x00401C0Cu;
+	if (!g_Config.bRollbackStatsTransparent) {
+		ctx->FillRect(UI::Drawable(bgCol), Bounds(barX, barY, barW, barH));
+		ctx->FillRect(UI::Drawable(borderCol), Bounds(barX, barY, barW, line));
+		ctx->FillRect(UI::Drawable(borderCol), Bounds(barX, barY + barH - line, barW, line));
+	}
 	ctx->Flush();
 	ctx->BindFontTexture();
 	const float textX = barX + barW * 0.5f, textY = barY + padY;
 	const float shadow = std::max(1.0f, 0.6f * gameScale);
-	ctx->Draw()->DrawText(font, text, textX + shadow, textY + shadow, withAlpha(0x90000000), ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
-	ctx->Draw()->DrawText(font, text, textX, textY, withAlpha(0xFFF2EEEA), ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
+	ctx->Draw()->DrawText(font, text, textX + shadow, textY + shadow, alpha, ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
+	ctx->Draw()->DrawText(font, text, textX, textY, textCol, ALIGN_TOP | ALIGN_HCENTER | FLAG_DYNAMIC_ASCII);
 	ctx->Draw()->SetFontScale(1.0f, 1.0f);
 	ctx->Flush();
 	ctx->RebindTexture();

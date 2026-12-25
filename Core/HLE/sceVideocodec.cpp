@@ -46,6 +46,7 @@
 #include "Core/HLE/scePower.h"
 #include "Core/HW/AvcDecoder.h"
 #include "Core/MemMap.h"
+#include "Core/SaveState.h"
 #include "Core/MIPS/MIPS.h"
 
 // The context the caller hands us is 96 bytes. The offsets below are what mpeg.prx actually
@@ -116,10 +117,34 @@ static const u32 ME_ALLOC_BASE = ME_MEM_SIZE / 2;
 static std::vector<u8> g_meRam;
 static BlockAllocator g_meAlloc(64);
 
+// Update 58 (lighter rollback saves, both devices): once a video has played the
+// 2 MiB of ME RAM rode in every rollback checkpoint and restore (~0.38 ms per
+// save and ~0.34 ms per restore on the A52s, ~0.14 ms on the PC) though no video
+// runs in a fight. Every change goes through MEEnsureRam, a clear, a pointer
+// from MEGetPointerRange or a load, so a generation number tells when it really
+// changed. Rollback images store the bytes only for a generation not kept yet,
+// and otherwise just the generation; a restore of an unchanged generation keeps
+// the live bytes. Generations are never reused (g_meNextGeneration).
+static uint64_t g_meNextGeneration = 1;
+static uint64_t g_meGeneration = 1;
+static void MEChanged() { g_meGeneration = ++g_meNextGeneration; }
+struct MERollbackCopy { uint64_t generation = 0; std::vector<u8> bytes; };
+static std::vector<MERollbackCopy> g_meRollbackCopies;  // newest last, at most 4
+static constexpr size_t ME_ROLLBACK_COPIES = 4;
+// A generation is kept only once two rollback images in a row wrote it in full,
+// so ME RAM that changes every frame costs no extra copy.
+static uint64_t g_meLastFullGeneration = 0;
+static const MERollbackCopy *FindMERollbackCopy(uint64_t generation) {
+	for (const auto &copy : g_meRollbackCopies)
+		if (copy.generation == generation) return &copy;
+	return nullptr;
+}
+
 // Only committed once something asks for a piece of it, so a game that never plays a video pays
 // nothing for this and its savestates don't carry it.
 static void MEEnsureRam() {
 	if (g_meRam.size() != ME_MEM_SIZE) {
+		MEChanged();
 		g_meRam.assign(ME_MEM_SIZE, 0);
 		g_meAlloc.Init(ME_ALLOC_BASE, ME_MEM_SIZE - ME_ALLOC_BASE, false);
 	}
@@ -141,7 +166,9 @@ bool MEIsValidRange(u32 addr, u32 size) {
 }
 
 u8 *MEGetPointerRange(u32 addr, u32 size) {
-	return MEIsValidRange(addr, size) ? g_meRam.data() + addr : nullptr;
+	if (!MEIsValidRange(addr, size)) return nullptr;
+	MEChanged();  // the caller may write through it
+	return g_meRam.data() + addr;
 }
 
 static void FreeContext(VideocodecCtx &ctx) {
@@ -180,6 +207,8 @@ void __VideocodecInit() {
 	g_meRam.clear();
 	g_meRam.shrink_to_fit();
 	g_meAlloc.Shutdown();
+	MEChanged();
+	g_meRollbackCopies.clear();
 }
 
 void __VideocodecShutdown() {
@@ -201,6 +230,7 @@ void __VideocodecDoState(PointerWrap &p) {
 			g_meRam.clear();
 			g_meRam.shrink_to_fit();
 			g_meAlloc.Shutdown();
+			MEChanged();
 		}
 		return;
 	}
@@ -245,7 +275,53 @@ void __VideocodecDoState(PointerWrap &p) {
 
 	// The Media Engine's memory and who holds what of it. Empty until a video plays, and then it
 	// is the one copy - the contexts above only carry addresses into it.
-	Do(p, g_meRam);
+	const bool rollbackImage = SaveState::RollbackCompactLayout() &&
+		(p.mode == PointerWrap::MODE_READ ? SaveState::IsRollbackStateLoad() : SaveState::IsRollbackStateSave());
+	if (!rollbackImage) {
+		Do(p, g_meRam);
+		if (p.mode == PointerWrap::MODE_READ) MEChanged();
+	} else if (p.mode != PointerWrap::MODE_READ) {
+		// Rollback layout: u8 kind (0 bytes follow, 1 kept copy), u64 generation.
+		const MERollbackCopy *kept = FindMERollbackCopy(g_meGeneration);
+		u8 kind = kept && kept->bytes.size() == g_meRam.size() ? 1 : 0;
+		u64 generation = g_meGeneration;
+		Do(p, kind);
+		Do(p, generation);
+		if (kind == 0) {
+			Do(p, g_meRam);
+			if (p.mode == PointerWrap::MODE_WRITE) {
+				if (generation == g_meLastFullGeneration) {
+					if (g_meRollbackCopies.size() >= ME_ROLLBACK_COPIES) g_meRollbackCopies.erase(g_meRollbackCopies.begin());
+					g_meRollbackCopies.push_back({generation, g_meRam});
+				}
+				g_meLastFullGeneration = generation;
+			}
+		}
+	} else {
+		u8 kind = 0;
+		u64 generation = 0;
+		Do(p, kind);
+		Do(p, generation);
+		if (kind == 0) {
+			Do(p, g_meRam);
+			g_meGeneration = generation;
+		} else if (kind == 1) {
+			if (generation != g_meGeneration) {
+				const MERollbackCopy *kept = FindMERollbackCopy(generation);
+				if (!kept) {
+					ERROR_LOG(Log::ME, "Rollback restore: ME RAM generation %llu no longer kept", (unsigned long long)generation);
+					p.SetError(PointerWrap::ERROR_FAILURE);
+					return;
+				}
+				g_meRam = kept->bytes;
+				g_meGeneration = generation;
+			}
+			// else: unchanged since that checkpoint; the live bytes are the saved ones.
+		} else {
+			p.SetError(PointerWrap::ERROR_FAILURE);
+			return;
+		}
+	}
 	g_meAlloc.DoState(p);
 }
 

@@ -32,22 +32,49 @@
 #include "Core/System.h"
 #include "Core/Config.h"
 #include "Core/HW/Display.h"
+#include "Core/HLE/sceDisplay.h"
 #include "Core/HLE/sceNet.h"
 #include "Core/FrameTiming.h"
+#include "Core/RollbackFastCores.h"
 #include "Core/RollbackBuildInfo.h"
 #include "Core/Tekken6RollbackSession.h"
 #include "Common/Data/Format/JSONWriter.h"
 #include "Common/File/FileUtil.h"
+#include "Common/Thread/ThreadUtil.h"
 
 FrameTiming g_frameTiming;
+bool FrameTiming::testLiveRollback = false;
+
+static bool IsLiveRollback() {
+	return FrameTiming::testLiveRollback || (Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive &&
+		!Tekken6Rollback::CoreExperimentReplaying());
+}
 
 constexpr double g_MaxSleepTime = 0.5;  // 500ms.
 
 // Note: To avoid hang bugs, this has a maximum of 0.5 second wait time.
+static inline void YieldCore() {
+#if defined(__aarch64__) || defined(__arm__)
+	__asm__ volatile("yield");
+#endif
+}
+
 void WaitUntil(double now, double timestamp, const char *reason) {
 #if 1
 	// Use precise timing.
-	sleep_precise(std::min(timestamp - now, g_MaxSleepTime), reason);
+	const double seconds = std::min(timestamp - now, g_MaxSleepTime);
+	if (seconds > 0.0 && RollbackFastCores::Awake()) {
+		// A rollback match on a phone: stay awake for the end of the wait, so the
+		// system keeps this core at full speed (see RollbackFastCores.h).
+		const double until = now + seconds;
+		sleep_precise(seconds - RollbackFastCores::AWAKE_SECONDS, reason);
+		const double from = time_now_d();
+		double at = from;
+		while (at < until) { YieldCore(); at = time_now_d(); }
+		RollbackFastCores::NoteAwake(at - from);
+		return;
+	}
+	sleep_precise(seconds, reason);
 #else
 
 #if PPSSPP_PLATFORM(WINDOWS)
@@ -95,23 +122,35 @@ void FrameTiming::PostSubmit(bool deferToAfterPresent) {
 	waitedBeforePresentMs_ = 0.0;
 	cushionMs_ = 0.0;
 	frameDeadline_ = waitUntil_;
-	if (waitUntil_ == 0.0)
+	const bool liveRollback = IsLiveRollback();
+	if (waitUntil_ == 0.0) {
+		// Smooth catch-up after a rollback, on every device (RollbackCatchUp).
+		const double target = liveRollback ? catchUp_.LateTarget(lateSeconds_) : 0.0;
+		lateSeconds_ = 0.0;
+		if (target > submitTime_) {
+			WaitUntil(submitTime_, target, "rollback-catch-up");
+			waitedBeforePresentMs_ = (time_now_d() - submitTime_) * 1000.0;
+		}
 		return;
+	}
 	if (deferToAfterPresent) {
 		waitDeferredPastPresent_ = true;
 		// v1.0.6 steady present (PresentCushion): a fast frame waits until its
 		// start + the recent 90th percentile of work, never past its deadline.
 		if (g_Config.bUltraLowLatencySteadyPresent && frameStart_ > 0.0) {
-			cushionMs_ = cushion_.Ms();
-			const double target = std::min(frameStart_ + cushionMs_ / 1000.0, waitUntil_ - 0.001);
-			if (cushionMs_ > 0.0 && target > submitTime_) {
+			// U3: in a live fight the hold also covers rollback-checkpoint frames
+			// (98th percentile instead of 90th; still capped at 12 ms).
+			cushionMs_ = liveRollback ? cushion_.Ms(0.98) : cushion_.Ms();
+			double target = std::min(frameStart_ + cushionMs_ / 1000.0, waitUntil_ - 0.001);
+			if (liveRollback) target = catchUp_.OnTimeTarget(target, waitUntil_);
+			if (target > submitTime_) {
 				WaitUntil(submitTime_, target, "ull-steady-present");
 				waitedBeforePresentMs_ = (time_now_d() - submitTime_) * 1000.0;
 			}
 		}
 		return;
 	}
-	WaitUntil(submitTime_, waitUntil_, "post-submit");
+	WaitUntil(submitTime_, liveRollback ? catchUp_.OnTimeTarget(waitUntil_, waitUntil_) : waitUntil_, "post-submit");
 	waitedBeforePresentMs_ = (time_now_d() - submitTime_) * 1000.0;
 	if (curTimePtr_) {
 		*curTimePtr_ = waitUntil_;
@@ -122,6 +161,7 @@ void FrameTiming::PostSubmit(bool deferToAfterPresent) {
 
 void FrameTiming::PostPresent() {
 	const double presented = time_now_d();
+	catchUp_.OnPresent(presented, IsLiveRollback());
 	const bool lowLatency = waitDeferredPastPresent_;
 	double waitedAfterMs = 0.0;
 	if (waitDeferredPastPresent_ && waitUntil_ != 0.0) {
@@ -143,14 +183,24 @@ void FrameTiming::PostPresent() {
 	e.presentMinusDeadlineMs = frameDeadline_ > 0.0 ? (float)((presented - frameDeadline_) * 1000.0) : 0.0f;
 	e.sampleToPresentMs = sampled > 0.0 ? (float)((presented - sampled) * 1000.0) : -1.0f;
 	e.cushionMs = lowLatency ? (float)waitedBeforePresentMs_ : 0.0f;
+	const int events = frameEvents_.exchange(0, std::memory_order_relaxed);
+	const bool replaying = Tekken6Rollback::CoreExperimentReplaying();
+	const bool polluted = replaying || ((events & (FRAME_CORRECTION | FRAME_CAPTURE | FRAME_WAIT | FRAME_THINNED)) != 0);
+	lastWorkPolluted_.store(polluted, std::memory_order_relaxed);
 	// Learn from paced frames only (fast-forward and catch-up frames have no deadline).
-	if (frameDeadline_ > 0.0 && e.workMs >= 0.0f)
+	// Correction, wait, and thinned frames are left out: they never fit a normal frame
+	// and would push the steady-present hold to its cap for every frame.
+	if (frameDeadline_ > 0.0 && e.workMs >= 0.0f && !(events & (FRAME_CORRECTION | FRAME_WAIT | FRAME_THINNED)))
 		cushion_.Add(e.workMs);
 	lastCushionMs_.store(lowLatency ? cushionMs_ : 0.0);
+	// R11: Only record clean non-rollback-overhead work time for DevicePerfMonitor
+	// so fast peers absorbing rollbacks from slow opponents are never demoted.
+	if (!polluted && e.workMs > 0.0f && e.workMs < 100.0f)
+		lastWorkMs_.store((double)e.workMs, std::memory_order_relaxed);
 	e.flags = (frameDeadline_ > 0.0 ? 1 : 0) | (lowLatency ? 2 : 0) | (sampled > 0.0 ? 4 : 0) |
 		(Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive ? 8 : 0) |
-		(Tekken6Rollback::CoreExperimentReplaying() ? 16 : 0) |
-		frameEvents_.exchange(0, std::memory_order_relaxed);
+		(replaying ? 16 : 0) |
+		events;
 	if (frameDeadline_ > 0.0)
 		lastTraceDeadline_ = frameDeadline_;
 	trace_.push_back(e);
@@ -167,6 +217,16 @@ void FrameTiming::PostPresent() {
 	waitedBeforePresentMs_ = 0.0;
 	frameStart_ = time_now_d();
 	RecordPresent(presented, e.waitBeforeMs + waitedAfterMs, lowLatency ? e.cushionMs : 0.0);
+}
+
+void FrameTiming::NoteSkippedFrame() {
+	// A non-presented frame (adaptive draw thinning or rollback replay) does not reach
+	// PostPresent(). Reset frameStart_ right after DoFrameTiming() so the next presented
+	// frame's workMs measures only that single frame instead of spanning 2-3 frames.
+	frameEvents_.store(0, std::memory_order_relaxed);
+	lastWorkPolluted_.store(true, std::memory_order_relaxed);
+	firstSampleTime_.store(0.0);
+	frameStart_ = time_now_d();
 }
 
 void FrameTiming::NoteInputSample(double now) {
@@ -245,6 +305,66 @@ void FrameTiming::FinishWindow() {
 		summary.sampleToPresentAvgMs, summary.sampleToPresentP95Ms, summary.sampleToPresentMaxMs,
 		summary.presentIntervalAvgMs, summary.presentIntervalP95Ms, summary.presentIntervalMaxMs, summary.waitAvgMs, summary.cushionAvgMs);
 
+	// Defer file writes while an active rollback fight is running, and use a single
+	// persistent LatencyWriter thread so pre-round DevicePerfMonitor is never polluted
+	// by thread join/spawn stalls.
+	if (Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive) return;
+	if (latencyWriterBusy_.load(std::memory_order_relaxed)) return;
+	std::deque<FrameTraceEntry> trace = trace_;
+	std::deque<FrameTraceEntry> rollbackTrace;
+	const bool writeRollback = rollbackTraceDirty_;
+	if (writeRollback) {
+		rollbackTraceDirty_ = false;
+		rollbackTrace = rollbackTrace_;
+	}
+	{
+		std::lock_guard<std::mutex> lock(latencyWriterMutex_);
+		if (!latencyWriter_.joinable() && !latencyWriterStop_) {
+			try {
+				latencyWriter_ = std::thread([this]() {
+					SetCurrentThreadName("LatencyWriter");
+					try {
+						AndroidJNIThreadContext jni;
+						for (;;) {
+							LatencyWriteJob job;
+							{
+								std::unique_lock<std::mutex> wlock(latencyWriterMutex_);
+								latencyWriterCv_.wait(wlock, [this]() { return latencyWriterStop_ || latencyJobPending_; });
+								if (latencyWriterStop_ && !latencyJobPending_) break;
+								job = std::move(latencyPendingJob_);
+								latencyJobPending_ = false;
+							}
+							latencyWriterBusy_.store(true, std::memory_order_relaxed);
+							try {
+								WriteLatencyFiles(job.history, job.trace, job.rollbackTrace, job.writeRollback);
+							} catch (...) {}
+							latencyWriterBusy_.store(false, std::memory_order_relaxed);
+						}
+					} catch (...) {
+						latencyWriterBusy_.store(false, std::memory_order_relaxed);
+					}
+				});
+			} catch (...) {
+				return;
+			}
+		}
+		latencyPendingJob_ = {std::move(history), std::move(trace), std::move(rollbackTrace), writeRollback};
+		latencyJobPending_ = true;
+	}
+	latencyWriterCv_.notify_one();
+}
+
+FrameTiming::~FrameTiming() {
+	{
+		std::lock_guard<std::mutex> lock(latencyWriterMutex_);
+		latencyWriterStop_ = true;
+	}
+	latencyWriterCv_.notify_one();
+	if (latencyWriter_.joinable()) latencyWriter_.join();
+}
+
+void FrameTiming::WriteLatencyFiles(const std::deque<LatencySummary> &history, const std::deque<FrameTraceEntry> &trace,
+	const std::deque<FrameTraceEntry> &rollbackTrace, bool writeRollback) {
 	// Kept on the memory stick so on/off sessions can be compared later.
 	json::JsonWriter j;
 	j.begin();
@@ -298,20 +418,19 @@ void FrameTiming::FinishWindow() {
 		w.pop();
 	};
 	t.writeString("columns", columns);
-	writeFrames(t, trace_);
+	writeFrames(t, trace);
 	t.end();
 	File::WriteStringToFile(true, t.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-trace.json");
 
 	// The last fight, kept until the next one (only rewritten when it grows).
-	if (rollbackTraceDirty_) {
-		rollbackTraceDirty_ = false;
+	if (writeRollback) {
 		json::JsonWriter r;
 		r.begin();
 		r.writeString("app", ROLLBACK_APP_NAME " " ROLLBACK_APP_VERSION);
 		r.writeString("note", "Only host frames during a rollback match (the last 1800). Flags 32/64/128/256 are noted by the "
 			"emulation thread and can land on the next presented frame.");
 		r.writeString("columns", columns);
-		writeFrames(r, rollbackTrace_);
+		writeFrames(r, rollbackTrace);
 		r.end();
 		File::WriteStringToFile(true, r.str(), GetSysDirectory(DIRECTORY_SYSTEM) / "latency-trace-rollback.json");
 	}

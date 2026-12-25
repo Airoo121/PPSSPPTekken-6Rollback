@@ -33,14 +33,17 @@ public:
 
 	// Called from audio threads
 	void Mix(s16 *samples, unsigned int numSamples, bool consider_framelimit, int sampleRate);
+	// Online rollback, before each Mix: a match is running / it is stopped, waiting for the opponent.
+	void SetRollbackState(bool active, bool waiting) { rollbackActive_ = active; opponentWait_ = waiting; }
 
 	// Called from main thread
 	// This clamps the samples to 16-bit before starting to work on them.
 	// Volume is a multiplier from 0.0f to 1.0f.
 	void PushSamples(const s32* samples, unsigned int num_samples, float volume);
-	// After a rollback: crossfade the last queued (not yet played) samples into
-	// the start of these, instead of jumping. Plain push when too little is queued.
-	void PushSplicedSamples(const s32* samples, unsigned int num_samples, float volume);
+	// After a rollback: blend the newest queued (not yet played) samples into
+	// the corrected audio for the same moment. Adds no samples. Returns true when
+	// anything changed.
+	bool ReplaceRecentSamples(const s32* samples, unsigned int num_samples, float volume);
 
 	void Clear();
 
@@ -79,6 +82,10 @@ private:
 	// thread): last sample written and whether a block was dropped before it.
 	int16_t lastOut_[2] = {};
 	bool rampIn_ = false;
+	bool rollbackActive_ = false;
+	bool opponentWait_ = false;
+	// Ran dry in a rollback match: stay quiet until there is a full buffer again.
+	bool refilling_ = false;
 	int16_t lastWritten_[2] = {};
 	bool rampWrite_ = false;
 

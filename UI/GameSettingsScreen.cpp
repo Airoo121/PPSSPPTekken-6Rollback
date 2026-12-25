@@ -76,6 +76,7 @@
 #include "Core/KeyMap.h"
 #include "Core/TiltEventProcessor.h"
 #include "Core/Instance.h"
+#include "Core/ELF/ParamSFO.h"
 #include "Core/System.h"
 #include "Core/Reporting.h"
 #include "Core/HLE/sceUsbCam.h"
@@ -970,6 +971,10 @@ MacAddressChooser::MacAddressChooser(RequesterToken token, Path gamePath, std::s
 	});
 }
 
+static bool Tekken6Running() {
+	return PSP_IsInited() && g_paramSFO.GetDiscID() == "ULUS10466";
+}
+
 void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSettings) {
 	using namespace UI;
 
@@ -1025,19 +1030,26 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	PopupMultiChoice *relayModePopup = networkingSettings->Add(new PopupMultiChoice(&g_Config.iAdhocServerRelayMode, n->T("Try to use server-provided packet relay"), relayModes, 0, ARRAY_SIZE(relayModes), I18NCat::DIALOG, screenManager()));
 	relayModePopup->SetEnabled(!PSP_IsInited());
 	networkingSettings->Add(new SettingHint(n->T("PacketRelayHint", "Available on servers that provide 'aemu_postoffice' packet relay, like socom.cc. Disable this for LAN or VPN play. Can be more reliable, but sometimes slower."), relayModePopup));
-	networkingSettings->Add(new CheckBox(&g_Config.bEnableAdhocServer, n->T("Enable built-in ad hoc server")));
-	PopupTextInputChoice *nickname = networkingSettings->Add(new PopupTextInputChoice(GetRequesterToken(), &g_Config.sNickName, sy->T("Nickname"), "", 32, screenManager()));
-	if (g_Config.sNickName == "PPSSPP") {
-		nickname->SetIconRight(ImageID("I_WARNING"));
-	}
-	nickname->OnChange.Add([this](UI::EventParams &e) {
-		RecreateViews();
-	});
-	networkingSettings->Add(new SettingHint(n->T("Try to pick a unique nickname for ad hoc play"), nullptr));
+
+	// PPSSPP v2.0 settings (v1.0.7 port, 2026-12-21).
+	CheckBox *builtInServer = networkingSettings->Add(new CheckBox(&g_Config.bEnableAdhocServer, n->T("Enable built-in ad hoc server")));
+	builtInServer->SetEnabled(!PSP_IsInited());
+	CheckBox *useUdp = networkingSettings->Add(new CheckBox(&g_Config.bAdhocUseUdp, n->T("Connect to adhoc server using UDP (ENet) instead of TCP")));
+	useUdp->SetEnabled(!PSP_IsInited());
+	networkingSettings->Add(new SettingHint(n->T("AdhocUseUdpHint", "Try switching between TCP/UDP if you suffer frequent adhoc server disconnects. Some network environments favor TCP and some UDP."), useUdp));
+	CheckBox *reliableUdp = networkingSettings->Add(new CheckBox(&g_Config.bAdhocRelayModeEnetPdpReliable, n->T("Reliable datagram packet delivery on packet relay in UDP mode")));
+	reliableUdp->SetEnabledFunc([] { return g_Config.bAdhocUseUdp && !PSP_IsInited(); });
+	networkingSettings->Add(new SettingHint(n->T("AdhocRelayReliableHint", "When disabled, packet loss on datagram adhoc sockets will be exposed to the game's netcode. Keep this enabled if you don't know what that means."), reliableUdp));
+
+
+
 	networkingSettings->Add(new ItemHeader(n->T("Rollback Netcode")));
+	// While Tekken 6 runs, only the network statistics can be changed here.
+	if (Tekken6Running())
+		networkingSettings->Add(new NoticeView(NoticeLevel::INFO, n->T("RollbackLockedInGame", "Close Tekken 6 to change these settings. Only the network statistics can be changed while it is running."), ""))->SetWrapText(true);
 	CheckBox *rollback = networkingSettings->Add(new CheckBox(&g_Config.bEnableTekken6Rollback, n->T("Enable Rollback Netcode")));
-	rollback->SetEnabled(!PSP_IsInited());
-	networkingSettings->Add(new SettingHint(n->T("EnableRollbackNetcodeHint", "Currently available for Tekken 6 (USA) only. Both players need compatible rollback builds enabled before starting the game. Input delay is chosen automatically each round (1-4F) from the connection."), rollback));
+	rollback->SetEnabledFunc([] { return !Tekken6Running(); });
+	networkingSettings->Add(new SettingHint(n->T("EnableRollbackNetcodeHint", "Currently available for Tekken 6 (USA) only. Both players need compatible rollback builds enabled before starting the game. Input delay is chosen automatically each round from the connection."), rollback));
 	// v1.0.6.2: one item; pressing it opens a pop-up with the main switch and each feature.
 	auto *tekkenMods = networkingSettings->Add(new ChoiceWithCallbackValueDisplay(n->T("Tekken 6 Enhanced Features"), [] {
 		const Tekken6FeatureSwitches s = Tekken6FeatureSwitches::FromConfig();
@@ -1045,6 +1057,7 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 		const int on = (int)s.lobby + (int)s.selector + (int)s.stages + (int)s.rank;
 		return on == 4 ? std::string("On") : StringFromFormat("On (%d of 4)", on);
 	}));
+	tekkenMods->SetEnabledFunc([] { return !Tekken6Running(); });
 	tekkenMods->OnClick.Add([this](UI::EventParams &e) {
 		auto n = GetI18NCategory(I18NCat::NETWORKING);
 		auto *popup = new Tekken6FeaturesScreen(n->T("Tekken 6 Enhanced Features"), [this](const Tekken6FeatureSwitches &chosen) {
@@ -1064,20 +1077,34 @@ void GameSettingsScreen::CreateNetworkingSettings(UI::ViewGroup *networkingSetti
 	networkingSettings->Add(new SettingHint(n->T("EnableTekken6ModsHint", "Tekken 6 (USA) only: automatic lobby, lobby selector, all multiplayer stages (maps), rank progress and lobby chat bridge. Press to switch each one on or off. Both players need the same All multiplayer stages and Rank progress for rollback. Turn it off for normal/vanilla Tekken 6 or delay-based play. Requires restarting the app."), tekkenMods));
 	static const char *rollbackProfiles[] = { "Standard", "Prioritize Response", "Prioritize Fluidity" };
 	PopupMultiChoice *rollbackProfile = networkingSettings->Add(new PopupMultiChoice(&g_Config.iRollbackProfile, n->T("Rollback Profile"), rollbackProfiles, 0, ARRAY_SIZE(rollbackProfiles), I18NCat::NETWORKING, screenManager()));
-	// Grayed out (and kept) while rollback is off; a change applies from the next round.
-	rollbackProfile->SetEnabledFunc([] { return g_Config.bEnableTekken6Rollback; });
-	networkingSettings->Add(new SettingHint(n->T("RollbackProfileHint", "Response: lowest input delay, more visible corrections. Standard: balanced. Fluidity: more delay, fewer corrections. Both players use the higher delay of the two."), rollbackProfile));
+	// Grayed out (and kept) while rollback is off.
+	rollbackProfile->SetEnabledFunc([] { return g_Config.bEnableTekken6Rollback && !Tekken6Running(); });
+	networkingSettings->Add(new SettingHint(n->T("RollbackProfileHint", "Response: lowest input delay, more visible corrections. Standard: balanced. Fluidity: more delay, fewer corrections; above about 300 ms ping, if both players use it, even more delay to keep full speed. Both players use the higher delay of the two."), rollbackProfile));
+	// A checkbox (2026-12-21): ticked = 0 (Auto: direct UDP + relay fallback),
+	// unticked = 1 (normal connection, the same as v1.0.6.2). The ini keeps 0/1.
+	static bool rollbackTransportAuto;
+	rollbackTransportAuto = g_Config.iRollbackTransport == 0;
+	CheckBox *rollbackTransport = networkingSettings->Add(new CheckBox(&rollbackTransportAuto, n->T("Rollback Transport (direct UDP)")));
+	rollbackTransport->OnClick.Add([](UI::EventParams &) { g_Config.iRollbackTransport = rollbackTransportAuto ? 0 : 1; });
+	rollbackTransport->SetEnabledFunc([] { return g_Config.bEnableTekken6Rollback && !Tekken6Running(); });
+	networkingSettings->Add(new SettingHint(n->T("RollbackTransportCheckHint", "Checked: tries a direct UDP connection (with 3-frame redundancy) for lower ping and falls back to the normal connection automatically. Unchecked: always uses the normal connection, like v1.0.6.2."), rollbackTransport));
 	// v1.0.5: the statistics overlay sits with the other rollback options.
 	static const char *rollbackStatsPositions[] = { "Off", "Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Center", "Bottom Right" };
 	auto *rollbackStats = networkingSettings->Add(new PopupMultiChoice(&g_Config.iRollbackStatsPosition, n->T("Show rollback network statistics"), rollbackStatsPositions, 0, ARRAY_SIZE(rollbackStatsPositions), I18NCat::DIALOG, screenManager()));
 	networkingSettings->Add(new SettingHint(n->T("RollbackStatsHint", "Ping, applied input delay, and latest correction during an active rollback match."), rollbackStats));
-	PopupSliderChoice *rollbackStatsOpacity = networkingSettings->Add(new PopupSliderChoice(&g_Config.iRollbackStatsOpacity, 0, 100, 72, n->T("RollbackStatsOpacity", "Rollback network statistics opacity"), 1, screenManager(), "%"));
-	rollbackStatsOpacity->SetEnabledFunc([] { return g_Config.iRollbackStatsPosition != (int)RollbackStatsPosition::OFF; });
-	rollbackStatsOpacity->SetFormat("%i%%");
+	// Opacity and size share one pop-up.
+	auto *rollbackStatsLook = networkingSettings->Add(new ChoiceWithCallbackValueDisplay(n->T("RollbackStatsLook", "Network statistics opacity and size"), [] {
+		return StringFromFormat(g_Config.bRollbackStatsTransparent ? "%d%% / %d%% / Transparent" : "%d%% / %d%%", g_Config.iRollbackStatsOpacity, g_Config.iRollbackStatsSize);
+	}));
+	rollbackStatsLook->SetEnabledFunc([] { return g_Config.iRollbackStatsPosition != (int)RollbackStatsPosition::OFF; });
+	rollbackStatsLook->OnClick.Add([this](UI::EventParams &e) {
+		auto n = GetI18NCategory(I18NCat::NETWORKING);
+		auto *popup = new RollbackStatsLookScreen(n->T("RollbackStatsLook", "Network statistics opacity and size"));
+		if (e.v) popup->SetPopupOrigin(e.v);
+		screenManager()->push(popup);
+	});
 	// "Verify rollback corrections (slow)" is a diagnostics-only mode; it is no
 	// longer in the menu (ppsspp.ini Tekken6RollbackVerifyCorrections still works).
-
-
 
 	networkingSettings->Add(new ItemHeader(n->T("Infrastructure")));
 	if (g_Config.sInfrastructureUsername.empty()) {
@@ -1954,6 +1981,58 @@ void Tekken6FeatureSwitches::ToConfig() const {
 	g_Config.bTekken6ModLobbySelector = selector;
 	g_Config.bTekken6ModStages = stages;
 	g_Config.bTekken6ModRank = rank;
+}
+
+// One "slider, - and +, number, Reset" block per value, like the single slider pop-up.
+void RollbackStatsLookScreen::AddRow(UI::ViewGroup *parent, Row &row, std::string_view label) {
+	using namespace UI;
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	Row *r = &row;
+	auto showNumber = [r] {
+		r->updating = true;
+		r->edit->SetText(StringFromFormat("%d", r->value));
+		r->updating = false;
+	};
+	auto set = [r, showNumber](int value) {
+		r->value = std::clamp(value, r->minValue, r->maxValue);
+		showNumber();
+	};
+	parent->Add(new TextView(label, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(20, 8, 10, 0))));
+	Slider *slider = parent->Add(new Slider(&r->value, r->minValue, r->maxValue, 1, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(20, 2))));
+	slider->OnChange.Add([showNumber](EventParams &) { showNumber(); });
+	LinearLayout *line = parent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(20, 2))));
+	line->Add(new Button("", ImageID("I_MINUS"), new LayoutParams(60.0f, 60.0f)))->OnClick.Add([r, set](EventParams &) { set(r->value - r->step); });
+	line->Add(new Button("", ImageID("I_PLUS"), new LayoutParams(60.0f, 60.0f)))->OnClick.Add([r, set](EventParams &) { set(r->value + r->step); });
+	r->edit = line->Add(new TextEdit("", label, "", new LinearLayoutParams(1.0f)));
+	r->edit->SetMaxLen(3);
+	// Typing leaves the text alone; the number is brought into range when it is used.
+	r->edit->OnTextChange.Add([r](EventParams &) {
+		if (!r->updating)
+			r->value = std::clamp(atoi(r->edit->GetText().c_str()), r->minValue, r->maxValue);
+	});
+	showNumber();
+	line->Add(new TextView("%"));
+	line->Add(new Button(di->T("Reset"), new LayoutParams(WRAP_CONTENT, 60.0f)))->OnClick.Add([r, set](EventParams &) { set(r->defaultValue); });
+}
+
+void RollbackStatsLookScreen::CreatePopupContents(UI::ViewGroup *parent) {
+	using namespace UI;
+	auto n = GetI18NCategory(I18NCat::NETWORKING);
+	// Scrolls on short screens so OK and Cancel stay visible.
+	ScrollView *scroll = parent->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f)));
+	LinearLayout *rows = scroll->Add(new LinearLayoutList(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	rows->SetSpacing(0.0f);
+	AddRow(rows, opacity_, n->T("Opacity"));
+	AddRow(rows, size_, n->T("Size"));
+	rows->Add(new CheckBox(&transparent_, n->T("Transparent background"), "", new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(8, 6))));
+}
+
+void RollbackStatsLookScreen::OnCompleted(DialogResult result) {
+	if (result != DialogResult::DR_OK)
+		return;
+	g_Config.iRollbackStatsOpacity = opacity_.value;
+	g_Config.iRollbackStatsSize = size_.value;
+	g_Config.bRollbackStatsTransparent = transparent_;
 }
 
 Tekken6FeaturesScreen::Tekken6FeaturesScreen(std::string_view title, std::function<void(const Tekken6FeatureSwitches &)> onOK)

@@ -418,6 +418,7 @@ public:
 	void UnlockQueue() { if (presentation_) presentation_->UnlockQueue(); }
 	void PrepareSubmit(VkSubmitInfo &submitInfo) { if (presentation_) presentation_->PrepareSubmit(submitInfo); }
 	bool HasRealSwapchain() const { return swapChainExtent_.width > 0; }
+	bool PresentSuboptimalExpected() const { return presentSuboptimalExpected_; }
 
 	int GetBackbufferWidth() { return (int)(presentation_ ? presentation_->GetExtent().width : swapChainExtent_.width); }
 	int GetBackbufferHeight() { return (int)(presentation_ ? presentation_->GetExtent().height : swapChainExtent_.height); }
@@ -586,6 +587,7 @@ private:
 
 	uint32_t queue_count = 0;
 	bool swapchainInited_ = false;
+	bool presentSuboptimalExpected_ = false;
 
 	PhysicalDeviceFeatures deviceFeatures_;
 

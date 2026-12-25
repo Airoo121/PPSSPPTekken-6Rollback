@@ -216,6 +216,8 @@ public:
 	void SetSpacing(float spacing) {
 		spacing_ = spacing;
 	}
+	// Rounds the children: each one if they are spaced, else only the ends of the row or column. Call after adding them.
+	void SetRoundCorners(RoundCorners outerCorners = RoundCorners::All) override;
 	std::string DescribeLog() const override { return (orientation_ == ORIENT_HORIZONTAL ? "LinearLayoutHoriz: " : "LinearLayoutVert: ") + View::DescribeLog(); }
 	Margins padding;
 

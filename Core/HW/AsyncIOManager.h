@@ -173,9 +173,11 @@ public:
 			}
 
 			for (AsyncIOEvent ev = GetNextEvent(); AsyncIOEventType(ev) != IO_EVENT_INVALID; ev = GetNextEvent()) {
+				eventInFlight_ = true;
 				guard.unlock();
 				ProcessEventIfApplicable(ev, globalticks);
 				guard.lock();
+				eventInFlight_ = false;
 			}
 		} while (CoreTiming::GetTicks(currentMIPS) < globalticks);
 
@@ -216,6 +218,10 @@ public:
 		}
 
 		std::unique_lock<std::recursive_mutex> guard(eventsLock_);
+		// R6: Fast-path when completely idle to avoid 4 OS thread wake-ups per rollback cycle.
+		if (events_.empty() && !eventInFlight_) {
+			return;
+		}
 		// While processing the last event, HasEvents() will be false even while not done.
 		// So we schedule a nothing event and wait for that to finish.
 		ScheduleEvent(IO_EVENT_SYNC);
@@ -266,6 +272,7 @@ private:
 	bool threadEnabled_ = false;
 	bool eventsRunning_ = false;
 	bool eventsHaveRun_ = false;
+	bool eventInFlight_ = false;
 	std::deque<AsyncIOEvent> events_;
 	std::recursive_mutex eventsLock_;  // TODO: Should really make this non-recursive - condition_variable_any is dangerous
 	std::condition_variable_any eventsWait_;

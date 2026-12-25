@@ -49,11 +49,19 @@
 #include "Common/Data/Text/I18n.h"
 #include "Core/Util/DarwinFileSystemServices.h" // For the browser
 
+// The list view, like PPSSPP v2.0: icon with padding around it, title, and an info button on the right.
+constexpr float LIST_ICON_W = 144.0f;
+constexpr float LIST_ICON_H = 80.0f;
+constexpr float LIST_PAD = 9.0f;
+constexpr float LIST_TEXT_X = LIST_PAD + LIST_ICON_W + 20.0f;
+constexpr float LIST_INFO_SIZE = 64.0f;
+constexpr float LIST_TEXT_RIGHT_MARGIN = LIST_INFO_SIZE + LIST_PAD * 2.0f;
+
 static void DrawIconWithText(UIContext &dc, ImageID image, std::string_view text, const Bounds &bounds, bool gridStyle, const UI::Style &style) {
 	float tw, th;
 	dc.MeasureText(dc.GetFontStyle(), gridStyle ? g_Config.fGameGridScale : 1.0, gridStyle ? g_Config.fGameGridScale : 1.0, text, &tw, &th, 0);
 
-	const bool compact = bounds.w < 180 * (gridStyle ? g_Config.fGameGridScale : 1.0);
+	const bool compact = gridStyle && bounds.w < 180 * g_Config.fGameGridScale;
 	if (compact) {
 		dc.PushScissor(bounds);
 		const FontStyle *fontStyle = GetTextStyle(dc, UI::TextSize::Small);
@@ -82,15 +90,15 @@ static void DrawIconWithText(UIContext &dc, ImageID image, std::string_view text
 		dc.SetFontStyle(dc.GetTheme().uiFont);
 		dc.PopScissor();
 	} else {
-		dc.Draw()->DrawImage(image, bounds.x + 72, bounds.centerY(), 0.88f * (gridStyle ? g_Config.fGameGridScale : 1.0), style.fgColor, ALIGN_CENTER);
+		dc.Draw()->DrawImage(image, bounds.x + LIST_PAD + LIST_ICON_W * 0.5f, bounds.centerY(), 0.88f * (gridStyle ? g_Config.fGameGridScale : 1.0), style.fgColor, ALIGN_CENTER);
 
-		float tx = 150;
-		int availableWidth = bounds.w - 150;
+		float tx = LIST_TEXT_X;
+		int availableWidth = bounds.w - LIST_TEXT_X - LIST_TEXT_RIGHT_MARGIN;
 		float sineWidth = std::max(0.0f, (tw - availableWidth)) / 2.0f;
 		if (availableWidth < tw) {
 			tx -= (1.0f + sin(time_now_d() * 1.5f)) * sineWidth;
 			Bounds tb = bounds;
-			tb.x = bounds.x + 150;
+			tb.x = bounds.x + LIST_TEXT_X;
 			tb.w = availableWidth;
 			dc.PushScissor(tb);
 		}
@@ -124,7 +132,7 @@ public:
 			h = 80 * g_Config.fGameGridScale;
 		} else {
 			w = 500;
-			h = 50;
+			h = LIST_ICON_H + LIST_PAD * 2.0f;
 		}
 	}
 
@@ -134,8 +142,10 @@ public:
 		holdEnabled_ = hold;
 	}
 	bool Touch(const TouchInput &input) override {
-		const bool retval = UI::Clickable::Touch(input);
 		hovering_ = bounds_.Contains(input.x, input.y);
+		if (HasInfoButton() && TouchInfoButton(input))
+			return true;
+		const bool retval = UI::Clickable::Touch(input);
 		if (hovering_ && (input.flags & TouchInputFlags::DOWN)) {
 			holdStart_ = time_now_d();
 		}
@@ -208,6 +218,31 @@ private:
 		OnHighlight.Trigger(e);
 	}
 
+	// The list has room for an info button on each line, doing the same as a long press.
+	bool HasInfoButton() const {
+		return !gridStyle_ && holdEnabled_;
+	}
+	Bounds InfoButtonBounds() const {
+		// Leaves room for the scroll bar.
+		return Bounds(bounds_.x2() - LIST_INFO_SIZE - LIST_PAD * 2.5f, bounds_.centerY() - LIST_INFO_SIZE * 0.5f, LIST_INFO_SIZE, LIST_INFO_SIZE);
+	}
+	// Returns true if the info button took the input.
+	bool TouchInfoButton(const TouchInput &input) {
+		if ((input.flags & TouchInputFlags::MOUSE) && (input.buttons & 1) == 0)
+			return false;
+		const bool inside = InfoButtonBounds().Contains(input.x, input.y);
+		if (input.flags & TouchInputFlags::DOWN)
+			infoButtonDown_ = inside;
+		if (!infoButtonDown_)
+			return false;
+		if (input.flags & TouchInputFlags::UP) {
+			infoButtonDown_ = false;
+			if (inside && !(input.flags & TouchInputFlags::CANCEL))
+				TriggerOnHoldClick();
+		}
+		return true;
+	}
+
 	bool gridStyle_;
 	Path gamePath_;
 	std::string title_;
@@ -216,6 +251,7 @@ private:
 	bool holdEnabled_ = true;
 	bool showInfoPressed_ = false;
 	bool infoKeyPressed_ = false;
+	bool infoButtonDown_ = false;
 	bool hovering_ = false;
 };
 
@@ -289,10 +325,10 @@ void GameButton::Draw(UIContext &dc) {
 		}
 	}
 
-	int x = bounds_.x;
-	int y = bounds_.y;
-	int w = gridStyle_ ? bounds_.w : 144;
-	int h = bounds_.h;
+	int x = gridStyle_ ? bounds_.x : bounds_.x + LIST_PAD;
+	int y = gridStyle_ ? bounds_.y : bounds_.y + LIST_PAD;
+	int w = gridStyle_ ? bounds_.w : LIST_ICON_W;
+	int h = gridStyle_ ? bounds_.h : LIST_ICON_H;
 
 	if (!gridStyle_ || !texture) {
 		if (HasFocus())
@@ -302,7 +338,7 @@ void GameButton::Draw(UIContext &dc) {
 
 		dc.Draw()->Flush();
 		dc.RebindTexture();
-		dc.FillRect(bg, bounds_);
+		dc.FillRoundRect(bg, bounds_, dc.GetTheme().choiceRoundRadius);
 		dc.Draw()->Flush();
 	}
 
@@ -325,9 +361,6 @@ void GameButton::Draw(UIContext &dc) {
 	// Render button
 	int dropsize = 10;
 	if (texture) {
-		if (!gridStyle_) {
-			x += 4;
-		}
 		if (txOffset) {
 			dropsize = 3;
 			y += txOffset * 2;
@@ -374,7 +407,7 @@ void GameButton::Draw(UIContext &dc) {
 		DrawIconWithText(dc, imageIcon, ginfo->GetTitle(), bounds_, gridStyle_, style);
 
 		if (overlayColor) {
-			dc.FillRect(Drawable(overlayColor), overlayBounds);
+			dc.FillRoundRect(Drawable(overlayColor), overlayBounds, dc.GetTheme().choiceRoundRadius);
 		}
 	} else {
 		char discNumInfo[8];
@@ -397,22 +430,22 @@ void GameButton::Draw(UIContext &dc) {
 
 			dc.MeasureText(dc.GetFontStyle(), 1.0f, 1.0f, title_, &tw, &th, 0);
 
-			int availableWidth = bounds_.w - 150;
+			int availableWidth = bounds_.w - LIST_TEXT_X - LIST_TEXT_RIGHT_MARGIN;
 			if (g_Config.bShowIDOnGameIcon) {
 				float vw, vh;
 				dc.MeasureText(dc.GetFontStyle(), 0.7f, 0.7f, ginfo->id_version, &vw, &vh, 0);
 				availableWidth -= vw + 20;
 				dc.SetFontScale(0.7f, 0.7f);
-				dc.DrawText(ginfo->id_version, bounds_.x + availableWidth + 160, bounds_.centerY(), style.fgColor, ALIGN_VCENTER);
+				dc.DrawText(ginfo->id_version, bounds_.x + availableWidth + LIST_TEXT_X + 10, bounds_.centerY(), style.fgColor, ALIGN_VCENTER);
 				dc.SetFontScale(1.0f, 1.0f);
 			}
 			float sineWidth = std::max(0.0f, (tw - availableWidth)) / 2.0f;
 
-			float tx = 150;
+			float tx = LIST_TEXT_X;
 			if (availableWidth < tw) {
 				tx -= (1.0f + sin(time_now_d() * 1.5f)) * sineWidth;
 				Bounds tb = bounds_;
-				tb.x = bounds_.x + 150;
+				tb.x = bounds_.x + LIST_TEXT_X;
 				tb.w = availableWidth;
 				dc.PushScissor(tb);
 			}
@@ -439,7 +472,7 @@ void GameButton::Draw(UIContext &dc) {
 			if (gridStyle_) {
 				dc.Draw()->DrawImage(ImageID("I_GEAR_SMALL"), bounds_.x, y + h - gearImage->h * g_Config.fGameGridScale, g_Config.fGameGridScale);
 			} else {
-				dc.Draw()->DrawImage(ImageID("I_GEAR_SMALL"), bounds_.x + 4, y, 1.0f);
+				dc.Draw()->DrawImage(ImageID("I_GEAR_SMALL"), bounds_.x + LIST_PAD, y + h - gearImage->h, 1.0f);
 			}
 		}
 	}
@@ -460,13 +493,20 @@ void GameButton::Draw(UIContext &dc) {
 				dc.Draw()->DrawImage(regionIcons[regionIndex], bounds_.x + bounds_.w - (image->w + 5) * g_Config.fGameGridScale,
 					y + h - (image->h + 5) * g_Config.fGameGridScale, g_Config.fGameGridScale);
 			} else {
-				dc.Draw()->DrawImage(regionIcons[regionIndex], bounds_.x + 4, y + h - image->h - 5, 1.0f);
+				dc.Draw()->DrawImage(regionIcons[regionIndex], bounds_.x + LIST_PAD + LIST_ICON_W - image->w - 5, y + h - image->h - 5, 1.0f);
 			}
 		}
 	}
 
+	if (HasInfoButton()) {
+		const Bounds infoBounds = InfoButtonBounds();
+		if (infoButtonDown_)
+			dc.FillRoundRect(dc.GetTheme().itemDownStyle.background, infoBounds, dc.GetTheme().choiceRoundRadius);
+		dc.Draw()->DrawImage(ImageID("I_INFO"), infoBounds.centerX(), infoBounds.centerY(), 1.0f, style.fgColor, ALIGN_CENTER);
+	}
+
 	if (overlayColor) {
-		dc.FillRect(Drawable(overlayColor), overlayBounds);
+		dc.FillRoundRect(Drawable(overlayColor), overlayBounds, dc.GetTheme().choiceRoundRadius);
 	}
 
 	dc.RebindTexture();
@@ -529,7 +569,7 @@ void DirButton::Draw(UIContext &dc) {
 	if (down_) style = dc.GetTheme().itemDownStyle;
 	if (!IsEnabled()) style = dc.GetTheme().itemDisabledStyle;
 
-	dc.FillRect(style.background, bounds_);
+	dc.FillRoundRect(style.background, bounds_, dc.GetTheme().choiceRoundRadius);
 	DrawIconWithText(dc, image, text, bounds_, gridStyle_, style);
 }
 
@@ -651,10 +691,6 @@ void GameBrowser::PinToggleClick(UI::EventParams &e) {
 	refreshPending_ = true;
 }
 
-bool GameBrowser::DisplayTopBar() {
-	return path_.GetPath().ToString() != "!RECENT";
-}
-
 bool GameBrowser::HasSpecialFiles(std::vector<Path> &filenames) {
 	if (path_.GetPath().ToString() == "!RECENT") {
 		filenames.clear();
@@ -753,106 +789,84 @@ void GameBrowser::Refresh() {
 	Clear();
 	search_.searchStates.clear();
 
-	Add(new Spacer(1.0f));
 	auto mm = GetI18NCategory(I18NCat::MAINMENU);
 
-	// No topbar on recent screen
 	gameList_ = nullptr;
 
-	if (DisplayTopBar()) {
-		LinearLayout *topBar = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(8, 0, 8, 0)));
-		Add(topBar);
+	// Recent isn't a real folder, so it gets no path or refresh, only the view buttons.
+	const bool isRecent = path_.GetPath().ToString() == "!RECENT";
 
-		const bool pathOnSeparateLine = g_display.dp_xres < 1050 || portrait_;
+	LinearLayout *topBar = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(0, 12, 8, 0)));
+	Add(topBar);
+	auto addButton = [topBar](Choice *choice) {
+		choice->SetRoundCorners(RoundCorners::All);
+		return topBar->Add(choice);
+	};
 
-		std::string pathStr = GetFriendlyPath(path_.GetPath(), aliasMatch_, aliasDisplay_);
-
-		if (pathOnSeparateLine) {
-			Add(new TextView(pathStr, ALIGN_VCENTER | FLAG_WRAP_TEXT, true, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(8, 0, 8, 0))));
+	if (browseFlags_ & BrowseFlags::NAVIGATE) {
+		addButton(new Choice(ImageID("I_HOME"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::OnHomeClick);
+		if (System_GetPropertyBool(SYSPROP_HAS_ADDITIONAL_STORAGE)) {
+			addButton(new Choice(ImageID("I_SDCARD"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::StorageClick);
 		}
-		if (browseFlags_ & BrowseFlags::NAVIGATE) {
-			if (!pathOnSeparateLine) {
-				topBar->Add(new Spacer(2.0f));
-				topBar->Add(new TextView(pathStr, ALIGN_VCENTER | FLAG_WRAP_TEXT, true, new LinearLayoutParams(FILL_PARENT, 64.0f, 1.0f)));
-			}
-			topBar->Add(new Choice(ImageID("I_HOME"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::OnHomeClick);
-			if (System_GetPropertyBool(SYSPROP_HAS_ADDITIONAL_STORAGE)) {
-				topBar->Add(new Choice(ImageID("I_SDCARD"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::StorageClick);
-			}
 #if PPSSPP_PLATFORM(IOS_APP_STORE)
-			// Don't show a browse button, not meaningful to browse outside the documents folder it seems,
-			// as we can't list things like document folders of another app, as far as I can tell.
-			// However, we do show a Load.. button for picking individual files, that seems to work.
+		// Don't show a browse button, not meaningful to browse outside the documents folder it seems,
+		// as we can't list things like document folders of another app, as far as I can tell.
+		// However, we do show a Load.. button for picking individual files, that seems to work.
 #elif PPSSPP_PLATFORM(IOS) || PPSSPP_PLATFORM(MAC)
-			// on Darwin, we don't show the 'Browse' text alongside the image
-			// we show just the image, because we don't need to emphasize the button on Darwin
-			topBar->Add(new Choice(ImageID("I_FOLDER_OPEN"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::BrowseClick);
+		// on Darwin, we don't show the 'Browse' text alongside the image
+		// we show just the image, because we don't need to emphasize the button on Darwin
+		addButton(new Choice(ImageID("I_FOLDER_OPEN"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::BrowseClick);
 #else
-			if ((browseFlags_ & BrowseFlags::BROWSE) && System_GetPropertyBool(SYSPROP_HAS_FOLDER_BROWSER)) {
-				// Collapse the button title on very small screens (Retroid Pocket) or portrait mode.
-				std::string_view browseTitle = (g_display.dp_xres <= 550 || portrait_) ? "" : mm->T("Browse");
-				topBar->Add(new Choice(browseTitle, ImageID("I_FOLDER_OPEN"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::BrowseClick);
-			}
-			if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_TV) {
-				topBar->Add(new Choice(mm->T("Enter Path"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Add([=](UI::EventParams &) {
-					auto mm = GetI18NCategory(I18NCat::MAINMENU);
-					System_InputBoxGetString(token_, mm->T("Enter Path"), path_.GetPath().ToString(), false, [=](std::string_view responseString, int responseValue) {
-						this->SetPath(Path(responseString));
-						});
-					});
-			}
-#endif
-		} else if (!pathOnSeparateLine) {
-			topBar->Add(new Spacer(new LinearLayoutParams(FILL_PARENT, 64.0f, 1.0f)));
+		if ((browseFlags_ & BrowseFlags::BROWSE) && System_GetPropertyBool(SYSPROP_HAS_FOLDER_BROWSER)) {
+			// Collapse the button title on very small screens (Retroid Pocket) or portrait mode.
+			std::string_view browseTitle = (g_display.dp_xres <= 550 || portrait_) ? "" : mm->T("Browse");
+			addButton(new Choice(browseTitle, ImageID("I_FOLDER_OPEN"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::BrowseClick);
 		}
-
-		if (browseFlags_ & BrowseFlags::HOMEBREW_STORE) {
-			topBar->Add(new Choice(mm->T("Homebrew store"), ImageID("I_HOMEBREW_STORE"), new UI::LinearLayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::OnHomebrewStore);
-		}
-
-		if (browseFlags_ & BrowseFlags::UPLOAD_BUTTON) {
-			topBar->Add(new Choice(ImageID("I_FOLDER_UPLOAD"), new UI::LinearLayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Add([this](UI::EventParams &e) {
-				screenManager_->push(new UploadScreen(path_.GetPath()));
+		if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_TV) {
+			addButton(new Choice(mm->T("Enter Path"), new LayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Add([=](UI::EventParams &) {
+				auto mm = GetI18NCategory(I18NCat::MAINMENU);
+				System_InputBoxGetString(token_, mm->T("Enter Path"), path_.GetPath().ToString(), false, [=](std::string_view responseString, int responseValue) {
+					this->SetPath(Path(responseString));
+				});
 			});
 		}
+#endif
+	}
 
-		ChoiceStrip *layoutChoice = topBar->Add(new ChoiceStrip(ORIENT_HORIZONTAL));
-		layoutChoice->AddChoice(ImageID("I_GRID"));
-		layoutChoice->AddChoice(ImageID("I_LINES"));
-		layoutChoice->SetSelection(*gridStyle_ ? 0 : 1, false);
-		layoutChoice->OnChoice.Handle(this, &GameBrowser::LayoutChange);
-		topBar->Add(new Choice(ImageID("I_ROTATE_LEFT"), new LayoutParams(64.0f, 64.0f)))->OnClick.Add([=](UI::EventParams &e) {
+	if (!isRecent) {
+		Add(new TextView(GetFriendlyPath(path_.GetPath(), aliasMatch_, aliasDisplay_), ALIGN_VCENTER | FLAG_WRAP_TEXT, true, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(8, 0, 8, 0))));
+	}
+
+	if (browseFlags_ & BrowseFlags::HOMEBREW_STORE) {
+		addButton(new Choice(mm->T("Homebrew store"), ImageID("I_HOMEBREW_STORE"), new UI::LinearLayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Handle(this, &GameBrowser::OnHomebrewStore);
+	}
+
+	if (browseFlags_ & BrowseFlags::UPLOAD_BUTTON) {
+		addButton(new Choice(ImageID("I_FOLDER_UPLOAD"), new UI::LinearLayoutParams(WRAP_CONTENT, 64.0f)))->OnClick.Add([this](UI::EventParams &e) {
+			screenManager_->push(new UploadScreen(path_.GetPath()));
+		});
+	}
+
+	ChoiceStrip *layoutChoice = topBar->Add(new ChoiceStrip(ORIENT_HORIZONTAL));
+	layoutChoice->AddChoice(ImageID("I_GRID"));
+	layoutChoice->AddChoice(ImageID("I_LARGE_LIST"));
+	layoutChoice->SetSelection(*gridStyle_ ? 0 : 1, false);
+	layoutChoice->SetRoundCorners();
+	layoutChoice->OnChoice.Handle(this, &GameBrowser::LayoutChange);
+	if (!isRecent) {
+		addButton(new Choice(ImageID("I_ROTATE_LEFT"), new LayoutParams(64.0f, 64.0f)))->OnClick.Add([=](UI::EventParams &e) {
 			path_.Refresh();
 			refreshPending_ = true;
 		});
-		topBar->Add(new Choice(ImageID("I_GEAR"), new LayoutParams(64.0f, 64.0f)))->OnClick.Handle(this, &GameBrowser::GridSettingsClick);
+	}
+	addButton(new Choice(ImageID("I_GEAR"), new LayoutParams(64.0f, 64.0f)))->OnClick.Handle(this, &GameBrowser::GridSettingsClick);
 
-		if (*gridStyle_) {
-			gameList_ = new UI::GridLayoutList(UI::GridLayoutSettings(150 * g_Config.fGameGridScale, 85 * g_Config.fGameGridScale), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(10, 0, 6, 0)));
-		} else {
-			UI::LinearLayout *gl = new UI::LinearLayoutList(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
-			gl->SetSpacing(4.0f);
-			gameList_ = gl;
-		}
+	if (*gridStyle_) {
+		gameList_ = new UI::GridLayoutList(UI::GridLayoutSettings(150 * g_Config.fGameGridScale, 85 * g_Config.fGameGridScale), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(0, 0, 6, 0)));
 	} else {
-		if (*gridStyle_) {
-			gameList_ = new UI::GridLayoutList(UI::GridLayoutSettings(150 * g_Config.fGameGridScale, 85 * g_Config.fGameGridScale), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(10, 0, 6, 0)));
-		} else {
-			UI::LinearLayout *gl = new UI::LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
-			gl->SetSpacing(4.0f);
-			gameList_ = gl;
-		}
-		// Until we can come up with a better space to put it (next to the tabs?) let's get rid of the icon config
-		// button on the Recent tab, it's ugly. You can use the button from the other tabs.
-
-		// LinearLayout *gridOptionColumn = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(64.0, 64.0f));
-		// gridOptionColumn->Add(new Spacer(12.0));
-		// gridOptionColumn->Add(new Choice(ImageID("I_GEAR"), new LayoutParams(64.0f, 64.0f)))->OnClick.Handle(this, &GameBrowser::GridSettingsClick);
-		// LinearLayout *grid = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
-		// gameList_->ReplaceLayoutParams(new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 0.75));
-		// grid->Add(gameList_);
-		// grid->Add(gridOptionColumn);
-		// Add(grid);
+		UI::LinearLayout *gl = new UI::LinearLayoutList(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
+		gl->SetSpacing(6.0f);
+		gameList_ = gl;
 	}
 	Add(gameList_);
 
@@ -952,6 +966,7 @@ void GameBrowser::Refresh() {
 		}
 		UI::Button *pinButton = gameList_->Add(new Button(caption, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::FILL_PARENT)));
 		pinButton->OnClick.Handle(this, &GameBrowser::PinToggleClick);
+		pinButton->SetRoundCorners();
 		pinButton->SetImageID(ImageID(IsCurrentPathPinned() ? "I_UNPIN" : "I_PIN"));
 	}
 
@@ -961,7 +976,9 @@ void GameBrowser::Refresh() {
 
 	if (!lastText_.empty()) {
 		Add(new Spacer());
-		Add(new Choice(lastText_, ImageID("I_LINK_OUT"), new UI::LinearLayoutParams(UI::WRAP_CONTENT, UI::WRAP_CONTENT, Margins(10, 0, 0, 10))))->OnClick.Handle(this, &GameBrowser::LastClick);
+		Choice *lastChoice = Add(new Choice(lastText_, ImageID("I_LINK_OUT"), new UI::LinearLayoutParams(UI::WRAP_CONTENT, UI::WRAP_CONTENT, Margins(0, 0, 0, 12))));
+		lastChoice->SetRoundCorners();
+		lastChoice->OnClick.Handle(this, &GameBrowser::LastClick);
 	}
 }
 

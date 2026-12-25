@@ -81,6 +81,7 @@ void TabHolder::AddTabContents(std::string_view title, ImageID imageId, ViewGrou
 	} else {
 		tabStrip_->AddChoice(title);
 	}
+	tabStrip_->SetRoundCorners(tabOrientation_ == ORIENT_HORIZONTAL ? RoundCorners::Top : RoundCorners::Left);
 	contents_->Add(tabContents);
 	if (tabs_.size() > 1)
 		tabContents->SetVisibility(V_GONE);
@@ -101,6 +102,7 @@ void TabHolder::AddTabDeferred(std::string_view title, ImageID imageId, std::fun
 	} else {
 		tabStrip_->AddChoice(title);
 	}
+	tabStrip_->SetRoundCorners(tabOrientation_ == ORIENT_HORIZONTAL ? RoundCorners::Top : RoundCorners::Left);
 	tabTweens_.push_back(nullptr);
 	createFuncs_.push_back(createCb);
 }

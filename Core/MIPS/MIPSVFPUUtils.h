@@ -65,6 +65,11 @@ inline float vfpu_clamp(float v, float min, float max) {
 float vfpu_dot(const float a[4], const float b[4]);
 // The portable version vfpu_dot is checked against.
 float vfpu_dot_reference(const float a[4], const float b[4]);
+// R4 (upstream PPSSPP v2.0): Bit-exact 4-lane simultaneous dot products for VMMUL.
+void vfpu_multi_dot(float out[4], const float block[16], const float v[4], int terms, bool transposed);
+// ARM64 NEON multi-dot self-check result: 0 not run yet, 1 verified bit-exact,
+// -1 mismatch found (scalar path used), 2 no NEON path in this build.
+int vfpu_multi_dot_neon_status();
 float vfpu_sqrt(float a);
 float vfpu_rsqrt(float a);
 

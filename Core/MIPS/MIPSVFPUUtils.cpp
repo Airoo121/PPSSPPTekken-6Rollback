@@ -15,6 +15,7 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -974,6 +975,210 @@ float vfpu_dot(const float a[4], const float b[4]) {
 #else
 	return vfpu_dot_reference(a, b);
 #endif
+}
+
+#if PPSSPP_ARCH(ARM64_NEON)
+static inline uint32x4_t vfpu_dot_significand8(uint32x4_t x) {
+	return vorrq_u32(vshlq_n_u32(x, 8), vdupq_n_u32(0x80000000));
+}
+
+static inline uint32x4_t vfpu_dot_significand3(uint32x4_t y) {
+	return vshrq_n_u32(vfpu_dot_significand8(y), 5);
+}
+
+static inline uint32x4_t vfpu_dot_products(uint32x4_t mx, uint32x4_t my) {
+	const uint32x4_t plo = vreinterpretq_u32_u64(vmull_u32(vget_low_u32(mx), vget_low_u32(my)));
+	const uint32x4_t phi = vreinterpretq_u32_u64(vmull_high_u32(mx, my));
+	const uint32x4_t kept = vuzp2q_u32(plo, phi);
+	const uint32x4_t dropped = vuzp1q_u32(plo, phi);
+	return vorrq_u32(kept, vminq_u32(dropped, vdupq_n_u32(1)));
+}
+
+static inline uint32x4_t vfpu_dup_lane(uint32x4_t v, int i) {
+	switch (i) {
+	case 0: return vdupq_laneq_u32(v, 0);
+	case 1: return vdupq_laneq_u32(v, 1);
+	case 2: return vdupq_laneq_u32(v, 2);
+	default: return vdupq_laneq_u32(v, 3);
+	}
+}
+
+static inline uint32x4_t vfpu_dot_finish_neon(int32x4_t sum, uint32x4_t ehi) {
+	const uint32x4_t signBit = vandq_u32(vreinterpretq_u32_s32(sum), vdupq_n_u32(0x80000000));
+	const uint32x4_t m = vshrq_n_u32(vreinterpretq_u32_s32(vabsq_s32(sum)), 2);
+	const int32x4_t lz = vreinterpretq_s32_u32(vclzq_u32(vorrq_u32(m, vdupq_n_u32(1))));
+	const uint32x4_t top = vshlq_u32(m, lz);
+	uint32x4_t q = vshrq_n_u32(top, 8);
+	const uint32x4_t round = vaddq_u32(vaddq_u32(vandq_u32(top, vdupq_n_u32(0xFF)), vandq_u32(q, vdupq_n_u32(1))), vdupq_n_u32(0x7F));
+	q = vsraq_n_u32(q, round, 8);
+	const int32x4_t exp = vsubq_s32(vsubq_s32(vreinterpretq_s32_u32(ehi), lz), vdupq_n_s32(120));
+	const int32x4_t bits = vaddq_s32(vshlq_n_s32(vmaxq_s32(vminq_s32(exp, vdupq_n_s32(253)), vdupq_n_s32(-2)), 23), vreinterpretq_s32_u32(q));
+	const uint32x4_t inf = vorrq_u32(vcgtq_s32(exp, vdupq_n_s32(253)), vcgeq_s32(bits, vdupq_n_s32(0x7F800000)));
+	const uint32x4_t zero = vorrq_u32(vcltq_s32(bits, vdupq_n_s32(0x00800000)), vceqzq_u32(m));
+	const uint32x4_t result = vbslq_u32(inf, vdupq_n_u32(0x7F800000), vreinterpretq_u32_s32(bits));
+	return vorrq_u32(vbicq_u32(result, zero), signBit);
+}
+
+template <int TERMS>
+static bool vfpu_multi_dot_neon(float out[4], const float block[16], const float v[4], bool transposed) {
+	uint32x4_t rows[4];
+	if (transposed) {
+		const uint32x4x4_t t = vld4q_u32((const uint32_t *)block);
+		rows[0] = t.val[0];
+		rows[1] = t.val[1];
+		rows[2] = t.val[2];
+		rows[3] = t.val[3];
+	} else {
+		for (int i = 0; i < TERMS; i++)
+			rows[i] = vld1q_u32((const uint32_t *)block + 4 * i);
+	}
+
+	const uint32x4_t expBits = vdupq_n_u32(0x7F800000);
+	const uint32x4_t y = vld1q_u32((const uint32_t *)v);
+	const uint32x4_t ye = vandq_u32(y, expBits);
+	const uint32x4_t my = vfpu_dot_significand3(y);
+
+	uint32x4_t e[4], p[4], sign[4];
+	uint32x4_t emax = vdupq_n_u32(0);
+	for (int i = 0; i < TERMS; i++) {
+		const uint32x4_t x = rows[i];
+		const uint32x4_t yei = vfpu_dup_lane(ye, i);
+		const uint32x4_t xe = vandq_u32(x, expBits);
+		const uint32x4_t normal = vtstq_u32(vminq_u32(xe, yei), vminq_u32(xe, yei));
+		const uint32x4_t special = vceqq_u32(vmaxq_u32(xe, yei), expBits);
+		e[i] = vsraq_n_u32(vandq_u32(vshrq_n_u32(vaddq_u32(xe, yei), 23), normal), special, 21);
+		emax = vmaxq_u32(emax, e[i]);
+		p[i] = vandq_u32(vfpu_dot_products(vfpu_dot_significand8(x), vfpu_dup_lane(my, i)), normal);
+		sign[i] = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(veorq_u32(x, vfpu_dup_lane(y, i))), 31));
+	}
+	if (vmaxvq_u32(emax) >= 0x7FF)
+		return false;
+
+	int32x4_t sum = vdupq_n_s32(0);
+	for (int i = 0; i < TERMS; i++) {
+		const int32x4_t shift = vmaxq_s32(vreinterpretq_s32_u32(vsubq_u32(e[i], emax)), vdupq_n_s32(-28));
+		const int32x4_t t = vreinterpretq_s32_u32(vshlq_u32(p[i], shift));
+		const int32x4_t s = vreinterpretq_s32_u32(sign[i]);
+		sum = vaddq_s32(sum, vsubq_s32(veorq_s32(t, s), s));
+	}
+
+	vst1q_u32((uint32_t *)out, vfpu_dot_finish_neon(sum, emax));
+	return true;
+}
+#endif
+
+static void vfpu_multi_dot_scalar(float out[4], const float block[16], const float v[4], int terms, bool transposed);
+
+#if PPSSPP_ARCH(ARM64_NEON)
+static bool vfpu_multi_dot_neon_any(float out[4], const float block[16], const float v[4], int terms, bool transposed) {
+	switch (terms) {
+	case 1: return vfpu_multi_dot_neon<1>(out, block, v, transposed);
+	case 2: return vfpu_multi_dot_neon<2>(out, block, v, transposed);
+	case 3: return vfpu_multi_dot_neon<3>(out, block, v, transposed);
+	case 4: return vfpu_multi_dot_neon<4>(out, block, v, transposed);
+	}
+	return false;
+}
+
+// Rollback determinism: ARM phones and x86 PCs must produce the same bits, and
+// x86 always uses the scalar vfpu_dot. Before the NEON path is trusted it is
+// compared bit for bit against vfpu_dot_reference over edge values (zeros,
+// denormals, min/max normals, signs) and fixed pseudo-random inputs; any
+// mismatch disables it for the rest of the run. Deterministic seed, ~1-3 ms once.
+static std::atomic<int> g_multiDotNeonStatus{0};  // 0 not yet used, 1 verified, -1 disabled
+
+static bool VerifyMultiDotNeon() {
+	static const uint32_t edges[] = {
+		0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x00000001, 0x807FFFFF,
+		0x00800000, 0x80800000, 0x7F7FFFFF, 0xFF7FFFFF, 0x3EAAAAAB, 0x4B000000,
+		0x34000000, 0xB3800001, 0x5F000000, 0x1F000000,
+	};
+	uint32_t state = 0x6B8B4567u;
+	auto next = [&state]() {
+		state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+		return state;
+	};
+	auto pick = [&]() -> float {
+		const uint32_t r = next();
+		uint32_t bits;
+		if ((r & 3) == 0) {
+			bits = edges[(r >> 2) % (sizeof(edges) / sizeof(edges[0]))];
+		} else if ((r & 3) == 1) {
+			bits = next();  // any pattern, including exponents near the limits
+		} else {
+			// Moderate exponents so terms overlap and cancel inside the sum.
+			bits = (next() & 0x807FFFFF) | ((uint32_t)(112 + (next() % 32)) << 23);
+		}
+		float f;
+		memcpy(&f, &bits, 4);
+		return f;
+	};
+	for (int c = 0; c < 1500; ++c) {
+		float block[16], v[4];
+		for (float &f : block) f = pick();
+		for (float &f : v) f = pick();
+		for (int terms = 1; terms <= 4; ++terms) {
+			for (int t = 0; t < 2; ++t) {
+				float fast[4], slow[4];
+				if (!vfpu_multi_dot_neon_any(fast, block, v, terms, t != 0))
+					continue;  // NEON declined (inf/NaN); scalar is used for these anyway
+				// Expected: the portable reference, which both the x86 and ARM vfpu_dot match.
+				for (int k = 0; k < 4; ++k) {
+					float a[4]{}, b[4]{};
+					for (int i = 0; i < terms; ++i) {
+						a[i] = t ? block[4 * k + i] : block[4 * i + k];
+						b[i] = v[i];
+					}
+					slow[k] = vfpu_dot_reference(a, b);
+				}
+				if (memcmp(fast, slow, sizeof(fast)) != 0) {
+					uint32_t fb[4], sb[4];
+					memcpy(fb, fast, sizeof(fb));
+					memcpy(sb, slow, sizeof(sb));
+					ERROR_LOG(Log::CPU, "vfpu_multi_dot NEON mismatch (case %d, terms %d, transposed %d): %08x %08x %08x %08x vs %08x %08x %08x %08x; NEON path disabled",
+						c, terms, t, fb[0], fb[1], fb[2], fb[3], sb[0], sb[1], sb[2], sb[3]);
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+#endif
+
+int vfpu_multi_dot_neon_status() {
+#if PPSSPP_ARCH(ARM64_NEON)
+	return g_multiDotNeonStatus.load(std::memory_order_relaxed);
+#else
+	return 2;  // no NEON path on this build
+#endif
+}
+
+void vfpu_multi_dot(float out[4], const float block[16], const float v[4], int terms, bool transposed) {
+#if PPSSPP_ARCH(ARM64_NEON)
+	static const bool neonVerified = [] {
+		const bool ok = VerifyMultiDotNeon();
+		g_multiDotNeonStatus.store(ok ? 1 : -1, std::memory_order_relaxed);
+		if (ok) INFO_LOG(Log::CPU, "vfpu_multi_dot NEON path verified bit-exact against scalar");
+		return ok;
+	}();
+	if (neonVerified && vfpu_multi_dot_neon_any(out, block, v, terms, transposed))
+		return;
+#endif
+	vfpu_multi_dot_scalar(out, block, v, terms, transposed);
+}
+
+static void vfpu_multi_dot_scalar(float out[4], const float block[16], const float v[4], int terms, bool transposed) {
+	float result[4];
+	for (int k = 0; k < 4; k++) {
+		float a[4]{}, b[4]{};
+		for (int i = 0; i < terms; i++) {
+			a[i] = transposed ? block[4 * k + i] : block[4 * i + k];
+			b[i] = v[i];
+		}
+		result[k] = vfpu_dot(a, b);
+	}
+	memcpy(out, result, sizeof(result));
 }
 
 //==============================================================================

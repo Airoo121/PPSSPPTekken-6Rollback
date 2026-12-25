@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "Common/GPU/thin3d.h"
@@ -50,12 +52,12 @@ public:
 		next_ = (next_ + 1) % WINDOW;
 		if (count_ < WINDOW) ++count_;
 	}
-	// 0 until enough frames were seen.
-	double Ms() const {
+	// 0 until enough frames were seen. percentile: 0.9 normally, 0.98 in live fights (U3).
+	double Ms(double percentile = 0.9) const {
 		if (count_ < MIN_SAMPLES) return 0.0;
 		float sorted[WINDOW];
 		std::copy(samples_, samples_ + count_, sorted);
-		const size_t index = std::min(count_ - 1, (size_t)((double)count_ * 0.9));
+		const size_t index = std::min(count_ - 1, (size_t)((double)count_ * percentile));
 		std::nth_element(sorted, sorted + index, sorted + count_);
 		return std::min(MAX_MS, (double)sorted[index] + MARGIN_MS);
 	}
@@ -66,8 +68,45 @@ private:
 	size_t count_ = 0, next_ = 0;
 };
 
+// Spacing of pictures while a live rollback fight catches up. A rollback takes
+// one long frame (25-75 ms on a slow phone) and the ones after it came as fast as
+// the device could draw them: "stop, then fast forward". Each frame now takes back
+// 60% of the delay, 1.5 to 5 ms, and a fight close to the two-frame limit, where
+// time is lost for good, is not held at all. Tuned on five recorded fights: the
+// gentler first version (18%, 2026-12-23) removed the bursts too but cost a Vivo
+// about three times more game time, so its opponent saw it jump.
+class RollbackCatchUp {
+public:
+	static constexpr double Frame = 1.001 / 60.0, NoHoldSeconds = 0.028;
+	static double Interval(double lateSeconds) {
+		return Frame - std::min(0.005, std::max(0.0015, lateSeconds * 0.6));
+	}
+	// Every presented frame, also one without an input sample: rollback frames
+	// have none, and forgetting them left the next frame unheld.
+	void OnPresent(double now, bool live) { last_ = live ? now : 0.0; }
+	// Earliest time for a frame that ended `lateSeconds` after its deadline.
+	double LateTarget(double lateSeconds) const {
+		return last_ > 0.0 && lateSeconds > 0.0 && lateSeconds <= NoHoldSeconds ? last_ + Interval(lateSeconds) : 0.0;
+	}
+	// A frame that is on time but would follow the last picture too closely moves
+	// later: up to its deadline first, and past it only while the last picture
+	// itself was late (that delay is then taken back like any other).
+	double OnTimeTarget(double preferred, double deadline) const {
+		if (last_ <= 0.0) return preferred;
+		const double lag = last_ + Frame - preferred, late = last_ + Frame - deadline;
+		if (lag > 0.0) preferred = std::max(preferred, std::min(deadline, last_ + Interval(lag)));
+		if (late > 0.0) preferred = std::max(preferred, last_ + Interval(late));
+		return preferred;
+	}
+private:
+	double last_ = 0.0;
+};
+
 class FrameTiming {
 public:
+	// DoFrameTiming: this frame ended after its deadline by this much.
+	void NoteLateFrame(double lateSeconds) { lateSeconds_ = lateSeconds; }
+	~FrameTiming();
 	void DeferWaitUntil(double until, double *curTimePtr);
 	// Waits for the deferred frame deadline before Present (standard PPSSPP),
 	// or, with deferToAfterPresent (Ultra Low-Latency Mode), leaves it for
@@ -89,8 +128,13 @@ public:
 		FRAME_CAPTURE = 64,     // a live checkpoint was captured
 		FRAME_WAIT = 128,       // the frame waited for the opponent's input
 		FRAME_PACED = 256,      // soft pacing / time sync lengthened the frame
+		FRAME_THINNED = 512,    // frame presentation was skipped (adaptive thinning / replay)
 	};
 	void NoteFrameEvent(int events) { frameEvents_.fetch_or(events, std::memory_order_relaxed); }
+	// Called when an emulated frame finishes without calling Core_NextFrame/PostPresent
+	// (adaptive draw thinning or rollback replay). Resets frameStart_ so the next
+	// presented frame's workMs measures only that single frame.
+	void NoteSkippedFrame();
 	// The emulated PSP took a live (not rollback-replayed) controller sample.
 	void NoteInputSample(double now);
 	void ComputePresentMode(Draw::DrawContext *draw, bool fastForward);
@@ -108,6 +152,19 @@ public:
 	double CurrentSampleToPresentMs() const { return lastSampleToPresentMs_.load(); }
 	// Steady-present cushion used by the last frame (0 = none).
 	double CurrentCushionMs() const { return lastCushionMs_.load(); }
+private:
+	double lateSeconds_ = 0.0;
+	RollbackCatchUp catchUp_;
+public:
+	// Unit tests only: treat every frame as part of a live rollback fight.
+	static bool testLiveRollback;
+	// Actual non-wait CPU/GPU frame work time of the last clean presented frame in ms (0 = unknown).
+	double CurrentWorkMs() const { return lastWorkMs_.load(std::memory_order_relaxed); }
+	// True if the current (in-flight) or last presented frame included rollback capture/correction/wait/thinned overhead.
+	bool LastWorkWasPolluted() const {
+		return lastWorkPolluted_.load(std::memory_order_relaxed) ||
+			((frameEvents_.load(std::memory_order_relaxed) & (FRAME_CORRECTION | FRAME_CAPTURE | FRAME_WAIT | FRAME_THINNED)) != 0);
+	}
 
 	static constexpr uint32_t LATENCY_WINDOW_FRAMES = 600;
 
@@ -141,6 +198,8 @@ private:
 	PresentCushion cushion_;
 	double cushionMs_ = 0.0;
 	std::atomic<double> lastCushionMs_{0.0};
+	std::atomic<double> lastWorkMs_{0.0};
+	std::atomic<bool> lastWorkPolluted_{false};
 
 	std::atomic<double> firstSampleTime_{0.0};
 	std::atomic<double> lastSampleToPresentMs_{0.0};
@@ -150,6 +209,21 @@ private:
 	mutable std::mutex summaryMutex_;
 	LatencySummary lastSummary_;
 	std::deque<LatencySummary> history_;
+	static void WriteLatencyFiles(const std::deque<LatencySummary> &history, const std::deque<FrameTraceEntry> &trace,
+		const std::deque<FrameTraceEntry> &rollbackTrace, bool writeRollback);
+	struct LatencyWriteJob {
+		std::deque<LatencySummary> history;
+		std::deque<FrameTraceEntry> trace;
+		std::deque<FrameTraceEntry> rollbackTrace;
+		bool writeRollback = false;
+	};
+	std::thread latencyWriter_;
+	std::mutex latencyWriterMutex_;
+	std::condition_variable latencyWriterCv_;
+	LatencyWriteJob latencyPendingJob_;
+	bool latencyJobPending_ = false;
+	bool latencyWriterStop_ = false;
+	std::atomic<bool> latencyWriterBusy_{false};
 };
 
 extern FrameTiming g_frameTiming;

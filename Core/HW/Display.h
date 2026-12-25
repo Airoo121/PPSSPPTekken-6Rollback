@@ -49,6 +49,7 @@ void DisplayFireVblankStart();
 void DisplayFireVblankEnd(int cyclesLate = 0);
 void DisplayFireFlip();
 void DisplayFireActualFlip();
+void DisplayCountGuestFlip();
 
 void DisplayHWInit();
 void DisplayHWShutdown();

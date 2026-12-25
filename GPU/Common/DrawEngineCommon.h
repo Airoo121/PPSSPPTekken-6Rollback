@@ -131,6 +131,10 @@ public:
 
 	void FlushSkin() {
 		if (dec_ && dec_->skinInDecode) {
+			// R2 Part A: Skip 8-bone CPU vertex skinning on discarded rollback replay/thinned frames.
+			if (DiscardRollbackReplayFlush()) {
+				return;
+			}
 			FlushPartialDecode();
 		}
 	}

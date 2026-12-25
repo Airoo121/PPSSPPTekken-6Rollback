@@ -34,7 +34,6 @@
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- RollbackPSPTekken: open the system installer for a verified update APK. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <!-- RollbackPSPTekken: low-latency Wi-Fi lock while a rollback match runs. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- AndroidX minimum SDK workaround. We don't care if it's broken on older versions. -->

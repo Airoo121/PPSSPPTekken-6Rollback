@@ -49,6 +49,7 @@
 #include "Common/GPU/OpenGL/GLQueueRunner.h"
 #endif
 #include "Core/RollbackMetrics.h"
+#include "Core/RollbackFastCores.h"
 #include "Core/Tekken6Chat.h"
 #include "Common/Data/Encoding/Compression.h"
 #include "Core/Tekken6Mods.h"
@@ -61,6 +62,7 @@
 #include "Core/Capture/CaptureMp4.h"
 #include "Core/RollbackRestoreCopy.h"
 #include "Core/HW/StereoResampler.h"
+#include "Core/HW/GranularMixer.h"
 #include "Core/Capture/CaptureTypes.h"
 #include "Core/HW/SimpleAudioDec.h"
 #include "Core/HLE/AtracCtx.h"
@@ -87,6 +89,11 @@
 #include "Common/File/FileUtil.h"
 #include "ext/aemu_postoffice/client/postoffice_client.h"
 #include "ext/aemu_postoffice/client/postoffice_mem.h"
+#include "ext/aemu_postoffice/aemu_postoffice_packets.h"
+#include "ext/aemu_postoffice/ext/enet/enet.h"
+// From ext/aemu_postoffice/client/enet.h (plain C header).
+extern "C" bool enet_should_give_up(double failing_since, double now, int error);
+extern "C" void enet_test_fail_service(int calls, int error);
 
 #include <typeinfo>
 #include <thread>
@@ -98,6 +105,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <memory>
+#include <deque>
 #include <vector>
 #include <string>
 #include <sstream>
@@ -219,7 +227,7 @@ void System_RunOnMainThread(std::function<void()>) {}
 void System_AudioGetDebugStats(char *buf, size_t bufSize) { if (buf) buf[0] = '\0'; }
 void System_AudioClear() {}
 void System_AudioPushSamples(const s32 *audio, int numSamples, float volume) {}
-void System_AudioPushSplicedSamples(const s32 *audio, int numSamples, float volume) {}
+bool System_AudioReplaceRecentSamples(const s32 *audio, int numSamples, float volume) { return false; }
 std::vector<std::string> System_GetCameraDeviceList() { return std::vector<std::string>(); }
 
 // Temporary hacks around annoying linking errors.  Copied from Headless.
@@ -1567,6 +1575,178 @@ bool TestRollbackCPUState() {
 		CoreTiming::Shutdown(); environment.timing = false;
 		mipsr4k.Shutdown();
 	}
+	return true;
+}
+
+// v1.0.7 (2026-12-19): a partial checkpoint strips JIT tags only in the RAM it
+// copied. Over the copied ranges the result must equal the full pass; outside
+// them the buffer must be left alone.
+bool TestRollbackStripRanges() {
+	EXPECT_FALSE(Memory::IsActive());
+	Core_ProcessCPUQueue();
+	struct Environment {
+		MIPSState *mips = currentMIPS;
+		CPUCore cpu = PSP_CoreParameter().cpuCore;
+		CoreState state = coreState;
+		u32 memorySize = Memory::g_MemorySize;
+		bool memory = false, timing = false;
+		~Environment() {
+			if (timing) CoreTiming::Shutdown();
+			if (memory) { mipsr4k.Shutdown(); Memory::Shutdown(); }
+			currentMIPS = mips;
+			PSP_CoreParameter().cpuCore = cpu;
+			coreState = state;
+			Memory::g_MemorySize = memorySize;
+		}
+	} environment;
+#if PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86) || PPSSPP_ARCH(ARM64)
+	Memory::g_MemorySize = Memory::RAM_NORMAL_SIZE;
+	environment.memory = Memory::Init(Memory::MemMapSetupFlags::Default);
+	EXPECT_TRUE(environment.memory);
+	PSP_CoreParameter().cpuCore = CPUCore::JIT;
+	mipsr4k.Reset();
+	CoreTiming::Init(currentMIPS); environment.timing = true;
+	JitBlockCache *cache = MIPSComp::jit ? MIPSComp::jit->GetBlockCache() : nullptr;
+	EXPECT_TRUE(cache != nullptr);
+	// 4096 blocks, 256 bytes apart: 16 tracking blocks of 64 KiB, 256 JIT blocks each.
+	constexpr u32 RAM_BASE = 0x08000000, base = 0x08900000, stride = 256, count = 4096;
+	for (u32 i = 0; i < count; ++i) {
+		const u32 address = base + i * stride;
+		Memory::WriteUnchecked_U32(0x25080001 + (i & 0xFF), address);  // addiu t0,t0,n
+		Memory::WriteUnchecked_U32(0x08000000 | ((address >> 2) & 0x03FFFFFF), address + 4);  // j self
+		Memory::WriteUnchecked_U32(0, address + 8);
+	}
+	currentMIPS->ProcessPendingInvalidates();
+	for (u32 i = 0; i < count; ++i) MIPSComp::jit->Compile(base + i * stride);
+	u32 tagged = 0;
+	for (u32 i = 0; i < count; ++i) tagged += MIPS_IS_EMUHACK(Memory::ReadUnchecked_U32(base + i * stride)) ? 1 : 0;
+	EXPECT_EQ_INT((int)tagged, (int)count);
+	const size_t bytes = Memory::g_MemorySize;
+	const u8 *ram = Memory::GetPointerUnchecked(RAM_BASE);
+	const std::vector<u8> live(ram, ram + bytes);
+	std::vector<u8> full = live, ranged = live, partial = live;
+	double started = time_now_d();
+	cache->StripEmuHackOpsInBuffer(full.data(), bytes);
+	const double fullUs = (time_now_d() - started) * 1000000.0;
+	for (u32 i = 0; i < count; ++i) {
+		u32 word; memcpy(&word, &full[base + i * stride - RAM_BASE], 4);
+		if (word != 0x25080001 + (i & 0xFF)) { EXPECT_TRUE(false); break; }
+	}
+	// All of RAM as one range: the same bytes as the full pass.
+	cache->StripEmuHackOpsInBuffer(ranged.data(), bytes, {{0, bytes}});
+	EXPECT_TRUE(ranged == full);
+	// Two copied 64 KiB blocks: stripped there exactly as the full pass does, nowhere else.
+	constexpr size_t TRACK = 64 * 1024;
+	const size_t first = (base - RAM_BASE) + 3 * TRACK;
+	const std::vector<std::pair<size_t, size_t>> copied = {{first, first + TRACK}, {first + 5 * TRACK, first + 6 * TRACK}};
+	started = time_now_d();
+	cache->StripEmuHackOpsInBuffer(partial.data(), bytes, copied);
+	const double rangeUs = (time_now_d() - started) * 1000000.0;
+	u32 stripped = 0;
+	bool rangesOk = true;
+	for (u32 i = 0; i < count; ++i) {
+		const size_t offset = base + i * stride - RAM_BASE;
+		bool inside = false;
+		for (const auto &range : copied) inside = inside || (offset >= range.first && offset < range.second);
+		u32 got, want;
+		memcpy(&got, &partial[offset], 4);
+		memcpy(&want, inside ? &full[offset] : &live[offset], 4);
+		rangesOk = rangesOk && got == want;
+		stripped += inside ? 1 : 0;
+	}
+	EXPECT_TRUE(rangesOk && stripped == 2 * TRACK / stride);
+	// Everything but the block words is untouched.
+	for (u32 i = 0; i < count; ++i) memcpy(&partial[base + i * stride - RAM_BASE], &live[base + i * stride - RAM_BASE], 4);
+	EXPECT_TRUE(partial == live);
+	// The usual partial checkpoint: 65 data blocks written, no code among them.
+	std::vector<std::pair<size_t, size_t>> dataRuns;
+	for (size_t t = 300; t < 365; t += 2) dataRuns.emplace_back(t * TRACK, (t + 1) * TRACK);
+	std::vector<u8> dataOnly = live;
+	started = time_now_d();
+	cache->StripEmuHackOpsInBuffer(dataOnly.data(), bytes, dataRuns);
+	const double dataUs = (time_now_d() - started) * 1000000.0;
+	EXPECT_TRUE(dataOnly == live);
+	printf("JIT strip: %u blocks, full pass %.1f us, 2 copied code blocks %.1f us, %d data-only runs %.1f us\n",
+		count, fullUs, rangeUs, (int)dataRuns.size(), dataUs);
+	CoreTiming::Shutdown(); environment.timing = false;
+#endif
+	return true;
+}
+
+// v1.0.7 (2026-12-19) measurement on this machine: the RAM part of a partial
+// checkpoint and of a restore compare, with code blocks always counted as
+// changed (before) and tracked like other RAM (after). Layout from the
+// 2026-12-19 PC deep-side report: 55 code blocks of 64 KiB holding JIT tags,
+// 65 data blocks written since the checkpoint. One thread (the game splits the
+// restore over up to 4); real RollbackHeadDelta::RestoreBlocks, kept-code on.
+bool TestRollbackMarkerPageBench() {
+	constexpr size_t RAM = 32 * 1024 * 1024, TRACK = 64 * 1024, TRACKS = RAM / TRACK, PAGES = RAM / 4096;
+	constexpr size_t CODE_FIRST = 0x804000 / TRACK, CODE_BLOCKS = 55, DATA_FIRST = 300, DATA_BLOCKS = 65;
+	std::vector<uint8_t> root(RAM), live, guest(RAM), buffer(RAM, 0);
+	uint32_t seed = 12345;
+	for (size_t i = 0; i < RAM; i += 4) {
+		seed = seed * 1664525u + 1013904223u;
+		const uint32_t w = 0x24000000 | (seed >> 8);  // never an emuhack word
+		memcpy(&root[i], &w, 4);
+	}
+	live = root;
+	for (size_t t = CODE_FIRST; t < CODE_FIRST + CODE_BLOCKS; ++t)
+		for (size_t at = t * TRACK; at < (t + 1) * TRACK; at += 256) {
+			const uint32_t tag = 0x68000000 | (uint32_t)(at / 256 & 0xFFFFFF);
+			memcpy(&live[at], &tag, 4);
+		}
+	for (size_t t = DATA_FIRST; t < DATA_FIRST + DATA_BLOCKS; ++t)
+		for (size_t at = t * TRACK; at < (t + 1) * TRACK; at += 4096) live[at + 100] ^= 0x5A;
+	std::vector<uint8_t> before(PAGES, 0), after(PAGES, 0);
+	for (size_t t = 0; t < TRACKS; ++t) {
+		const bool code = t >= CODE_FIRST && t < CODE_FIRST + CODE_BLOCKS, data = t >= DATA_FIRST && t < DATA_FIRST + DATA_BLOCKS;
+		for (size_t p = t * (TRACK / 4096); p < (t + 1) * (TRACK / 4096); ++p) {
+			before[p] = (code || data) ? 1 : 0;
+			after[p] = data ? 1 : 0;
+		}
+	}
+	auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+	auto captureUs = [&](const std::vector<uint8_t> &mask) {
+		std::vector<double> samples;
+		for (int run = 0; run < 15; ++run) {
+			const double started = time_now_d();
+			for (size_t t = 0; t < TRACKS; ++t)
+				if (mask[t * (TRACK / 4096)]) memcpy(buffer.data() + t * TRACK, live.data() + t * TRACK, TRACK);
+			samples.push_back((time_now_d() - started) * 1000000.0);
+		}
+		return median(samples);
+	};
+	const size_t blocks = RollbackHeadDelta::BlockCount(RAM);
+	std::vector<uint8_t> savedBefore(blocks), savedAfter(blocks), guestBefore;
+	auto restoreUs = [&](const std::vector<uint8_t> &mask, std::vector<uint8_t> &saved, size_t *rewritten, size_t *emuhacks) {
+		std::vector<double> samples;
+		for (int run = 0; run < 15; ++run) {
+			memcpy(guest.data(), live.data(), RAM);
+			size_t found = 0;
+			const double started = time_now_d();
+			*rewritten = RollbackHeadDelta::RestoreBlocks(guest.data(), root.data(), nullptr, saved.data(), RAM, 0, blocks, mask.data(), true, &found);
+			samples.push_back((time_now_d() - started) * 1000000.0);
+			*emuhacks = found;
+		}
+		return median(samples);
+	};
+	const double captureBefore = captureUs(before), captureAfter = captureUs(after);
+	size_t rewrittenBefore = 0, rewrittenAfter = 0, emuhacksBefore = 0, emuhacksAfter = 0;
+	const double restoreBefore = restoreUs(before, savedBefore, &rewrittenBefore, &emuhacksBefore);
+	guestBefore = guest;
+	const double restoreAfter = restoreUs(after, savedAfter, &rewrittenAfter, &emuhacksAfter);
+	// Same RAM either way: data restored, code left as it is (with its tags).
+	EXPECT_TRUE(guest == guestBefore);
+	EXPECT_TRUE(rewrittenBefore == rewrittenAfter && rewrittenAfter == DATA_BLOCKS * (TRACK / RollbackHeadDelta::BLOCK_BYTES));
+	EXPECT_TRUE(emuhacksBefore == CODE_BLOCKS * (TRACK / 256) && emuhacksAfter == 0);
+	size_t keptBefore = 0, keptAfter = 0;
+	for (size_t b = 0; b < blocks; ++b) {
+		keptBefore += savedBefore[b] == RollbackHeadDelta::KEPT_EMUHACK_ONLY ? 1 : 0;
+		keptAfter += savedAfter[b] == RollbackHeadDelta::KEPT_EMUHACK_ONLY ? 1 : 0;
+	}
+	EXPECT_TRUE(keptBefore == CODE_BLOCKS * (TRACK / RollbackHeadDelta::BLOCK_BYTES) && keptAfter == 0);
+	printf("Marker pages (%d code + %d data blocks of 64 KiB): capture copy %.0f -> %.0f us, restore compare %.0f -> %.0f us (%d kept tags -> %d to verify)\n",
+		(int)CODE_BLOCKS, (int)DATA_BLOCKS, captureBefore, captureAfter, restoreBefore, restoreAfter, (int)emuhacksBefore, (int)emuhacksAfter);
 	return true;
 }
 
@@ -4149,8 +4329,8 @@ bool TestRollbackTimeSync() {
 	{
 		PeerPaceSync sync; double now = 1.0;
 		for (int i = 0; i < 120; ++i) { now += step; EXPECT_TRUE(sync.Update(now, 60.0, now, true) == 1.0); }
-		for (int i = 0; i < 180; ++i) { now += step; sync.Update(now, 50.0, now, true); }
-		EXPECT_TRUE(std::abs(sync.Factor() - 1.2) < 0.01);
+		for (int i = 0; i < 180; ++i) { now += step; sync.Update(now, 57.0, now, true); }
+		EXPECT_TRUE(std::abs(sync.Factor() - (60.0 / 57.0)) < 0.01);
 		double previous = sync.Factor();
 		for (int i = 0; i < 10; ++i) { now += step; const double f = sync.Update(now, 40.0, now, true); EXPECT_TRUE(f >= previous && f - previous < 0.02); previous = f; }
 		for (int i = 0; i < 300; ++i) { now += step; sync.Update(now, 30.0, now, true); }
@@ -4281,7 +4461,117 @@ static std::vector<uint8_t> MakeTekken6ModPatchV2(const std::vector<uint8_t> &ba
 	return patch;
 }
 
+// Version 4 add-ons for already modded ISOs, on a small synthetic game: one program
+// segment, file offset 0x100 at 0x08804000. Each feature has one hook word.
+static bool TestTekken6ModdedIso() {
+	using namespace Tekken6Mods;
+	auto put32 = [](std::string &s, uint32_t v) { for (int i = 0; i < 4; ++i) s.push_back((char)((v >> (8 * i)) & 0xFF)); };
+	auto get32 = [](const std::vector<uint8_t> &d, size_t at) { uint32_t v; memcpy(&v, d.data() + at, 4); return v; };
+	auto set32 = [](std::vector<uint8_t> &d, size_t at, uint32_t v) { memcpy(d.data() + at, &v, 4); };
+	constexpr uint32_t BASE = 0x08804000, FILE_AT = 0x100, SIZE = 0x400;
+	constexpr uint32_t LOBBY = 0x08270000, SELECTOR = 0x08264000, STAGES = 0x08264400;
+	auto header = [&](std::vector<uint8_t> &d, size_t at, uint32_t offset, uint32_t address, uint32_t file, uint32_t memory) {
+		const uint32_t h[8] = {1, offset, address, 0x20, file, memory, 7, 16};
+		memcpy(d.data() + at, h, 32);
+	};
+	std::vector<uint8_t> game(FILE_AT + SIZE);
+	memcpy(game.data(), "\x7f" "ELF\x01\x01\x01", 7);
+	set32(game, 16, 2 | 8 << 16); set32(game, 28, 52); set32(game, 40, 52 | 32 << 16); set32(game, 44, 1);
+	header(game, 52, FILE_AT, BASE, SIZE, 0x8000);
+	for (uint32_t i = 0; i < SIZE; i += 4) set32(game, FILE_AT + i, 0x24000000 | i);
+	auto spotAt = [&](uint32_t address) { return FILE_AT + (address - BASE); };
+
+	struct Spot { uint32_t address, flags, after; };
+	auto addon = [&](std::string &body, uint32_t feature, uint32_t address, const std::vector<uint32_t> &words, const std::vector<Spot> &spots) {
+		put32(body, feature); put32(body, feature == FEATURE_STAGES ? 1 : 0); put32(body, address); put32(body, (uint32_t)words.size() * 4);
+		for (uint32_t w : words) put32(body, w);
+		put32(body, (uint32_t)spots.size());
+		for (const Spot &s : spots) { put32(body, s.address); put32(body, 4); put32(body, s.flags); put32(body, get32(game, spotAt(s.address))); put32(body, s.after); }
+	};
+	auto makePatch = [&](uint32_t lobbyAddress) {
+		std::string body; put32(body, 3);
+		addon(body, FEATURE_LOBBY, lobbyAddress, {0x11, 0x12}, {{BASE + 0x10, 0, 0x1111}});
+		addon(body, FEATURE_LOBBY_SELECTOR, SELECTOR, {0x21}, {{BASE + 0x20, 0, 0x2222}, {BASE + 0x24, 2, 0x2424}});
+		addon(body, FEATURE_STAGES, STAGES, {0x31}, {{BASE + 0x30, 0, 0x3333}, {BASE + 0x34, 4, get32(game, spotAt(BASE + 0x34))}, {BASE + 0x38, 1, 0x3838}});
+		std::string packed; compress_string(body, &packed);
+		std::vector<uint8_t> target = game; target[0x1F0] ^= 1;
+		auto patch = MakeTekken6ModPatchV2(game, target, {{0x1F0, 1}}, {{0x1F0, 4}});
+		patch[4] = 4;
+		std::string tail; put32(tail, 0); put32(tail, (uint32_t)packed.size()); tail += packed;
+		patch.insert(patch.end(), tail.begin(), tail.end());
+		return patch;
+	};
+	auto patch = makePatch(LOBBY);
+	std::vector<uint8_t> out; std::vector<Tekken6Mods::CodeBlock> code; std::string reason; uint32_t own = 99;
+	// The original game still gets the full mod, exactly as before.
+	std::vector<uint8_t> full = game; full[0x1F0] ^= 1;
+	EXPECT_TRUE(ApplyPatch(patch.data(), patch.size(), game.data(), game.size(), &out, &reason) && out == full);
+
+	auto add = [&](const std::vector<uint8_t> &iso, uint32_t enabled) {
+		return AddToModded(patch.data(), patch.size(), enabled, iso.data(), iso.size(), &out, &code, &reason, &own);
+	};
+	// `iso` with these words changed, and nothing else.
+	auto changed = [&](std::vector<uint8_t> iso, const std::vector<std::pair<uint32_t, uint32_t>> &words) {
+		for (const auto &[at, value] : words) set32(iso, spotAt(BASE + at), value);
+		return iso;
+	};
+	// The ISO changed something unrelated: everything is added.
+	std::vector<uint8_t> iso = changed(game, {{0x80, 0xAAAA}});
+	EXPECT_TRUE(add(iso, FEATURE_ALL) && own == 0);
+	EXPECT_TRUE(out == changed(iso, {{0x10, 0x1111}, {0x20, 0x2222}, {0x24, 0x2424}, {0x30, 0x3333}, {0x38, 0x3838}}));
+	EXPECT_TRUE(code.size() == 3 && code[0].address == LOBBY && code[0].bytes.size() == 8 && code[0].bytes[4] == 0x12 && code[2].address == STAGES);
+	EXPECT_TRUE(reason.find("Added: automatic lobby, lobby selector, multiplayer stages.") != std::string::npos);
+
+	// SOLARIS 6: its own code behind the game, its program headers at the end of the file,
+	// and its own multiplayer stage selector (the watched call). The size, the headers and
+	// every byte of the ISO stay; only the lobby hooks are added.
+	std::vector<uint8_t> solaris = game;
+	const uint32_t ownCode = (uint32_t)solaris.size();
+	solaris.resize(ownCode + 0x40 + 64, 0x5A);
+	header(solaris, ownCode + 0x40, FILE_AT, BASE, SIZE, 0x8000);
+	header(solaris, ownCode + 0x60, ownCode, 0x08C64100, 0x40, 0x10000);
+	set32(solaris, 28, ownCode + 0x40); set32(solaris, 44, 2);
+	solaris = changed(solaris, {{0x34, 0xBBBB}});
+	EXPECT_TRUE(add(solaris, FEATURE_ALL) && own == FEATURE_STAGES);
+	EXPECT_TRUE(out == changed(solaris, {{0x10, 0x1111}, {0x20, 0x2222}, {0x24, 0x2424}}) && code.size() == 2);
+	EXPECT_TRUE(reason.find("Added: automatic lobby, lobby selector.") != std::string::npos);
+
+	// DX Tech: fixed addresses in the game's heap. The stages would move the heap, so they
+	// are left out; the lobby is not affected.
+	iso = changed(game, {{0x80, 0x3C0509BD}, {0x88, 0x24A54280}});  // lui a1,0x9BD; addiu a1,a1,0x4280
+	EXPECT_TRUE(add(iso, FEATURE_ALL) && own == 0);
+	EXPECT_TRUE(out == changed(iso, {{0x10, 0x1111}, {0x20, 0x2222}, {0x24, 0x2424}}) && code.size() == 2);
+	EXPECT_TRUE(reason.find("would break its own features: multiplayer stages.") != std::string::npos);
+	// Its own variables inside the program, the game's own constant and the stacks are fine.
+	iso = changed(game, {{0x80, 0x3C050881}, {0x84, 0x8CA5B000}, {0x90, 0x3C02094F}, {0x94, 0x34422095}, {0xA0, 0x3C0209FF}, {0xA4, 0x8C420010}});
+	EXPECT_TRUE(add(iso, FEATURE_ALL) && code.size() == 3);
+
+	// Its own lobby stays whole; an optional spot of its own is skipped alone.
+	iso = changed(game, {{0x10, 0xCCCC}, {0x38, 0xDDDD}});
+	EXPECT_TRUE(add(iso, FEATURE_ALL) && own == FEATURE_LOBBY);
+	EXPECT_TRUE(out == changed(iso, {{0x20, 0x2222}, {0x24, 0x2424}, {0x30, 0x3333}}) && code.size() == 2 && code[0].address == SELECTOR);
+	// Switched off in the settings: not added, except what every player needs (SPOT_ALWAYS).
+	EXPECT_TRUE(add(game, 0) && out == changed(game, {{0x24, 0x2424}}) && code.size() == 1);
+	EXPECT_TRUE(reason.find("Added") == std::string::npos);
+	// It already has all of it: kept exactly as it is.
+	EXPECT_FALSE(add(changed(game, {{0x10, 1}, {0x20, 1}, {0x30, 1}}), FEATURE_ALL));
+	EXPECT_TRUE(reason == KEPT_AS_IS && own == (FEATURE_LOBBY | FEATURE_LOBBY_SELECTOR | FEATURE_STAGES) && out.empty() && code.empty());
+	// Damaged programs are left to the loader; damaged patches are refused.
+	iso = game; set32(iso, 28, 0xFFFFFFF0);
+	EXPECT_FALSE(add(iso, FEATURE_ALL) || reason != KEPT_AS_IS);
+	iso = game; set32(iso, 52 + 16, 0xFFFFFFFF);
+	EXPECT_FALSE(add(iso, FEATURE_ALL) || reason != KEPT_AS_IS);
+	for (size_t cut = 1; cut < 60; cut += 7)
+		EXPECT_FALSE(AddToModded(patch.data(), patch.size() - cut, FEATURE_ALL, game.data(), game.size(), &out, &code, &reason));
+	patch = makePatch(0x08900000);  // add-on code outside system memory
+	EXPECT_FALSE(add(game, FEATURE_ALL));
+	patch = makePatch(LOBBY); patch[4] = 3;
+	EXPECT_FALSE(add(game, FEATURE_ALL));
+	return true;
+}
+
 bool TestTekken6Mods() {
+	if (!TestTekken6ModdedIso()) return false;
 	std::vector<uint8_t> base(8192);
 	for (size_t i = 0; i < base.size(); ++i) base[i] = (uint8_t)(i * 7 + 3);
 	// Hooks inside the original, plus appended mod code past its end.
@@ -4300,36 +4590,6 @@ bool TestTekken6Mods() {
 	// Already modded / another release: refused, nothing applied twice.
 	EXPECT_FALSE(Tekken6Mods::ApplyPatch(patch.data(), patch.size(), target.data(), target.size(), &out, &reason));
 	EXPECT_TRUE(reason.find("isn't the original USA game") != std::string::npos);
-	// Update 72: a modded executable keeps all its own features; this mod is
-	// added only where it still has the original code or empty space.
-	{
-		const auto v2 = MakeTekken6ModPatchV2(base, target, {{100, 2}, {4000, 1}, {(uint32_t)base.size(), 3000}},
-			{{68, 8}, {100, 4}, {2000, 4}, {4000, 4}});
-		bool merged = true;
-		EXPECT_TRUE(Tekken6Mods::ApplyPatch(v2.data(), v2.size(), base.data(), base.size(), &out, &reason, &merged));
-		EXPECT_TRUE(out == target && !merged);
-		// Another mod changed byte 2001 (its own feature) and nothing this mod uses: kept, and this mod added.
-		std::vector<uint8_t> otherMod = base; otherMod[2001] = 0x22;
-		EXPECT_TRUE(Tekken6Mods::ApplyPatch(v2.data(), v2.size(), otherMod.data(), otherMod.size(), &out, &reason, &merged));
-		EXPECT_TRUE(merged && out.size() == target.size() && out[2001] == 0x22 && out[100] == target[100] && out[4000] == target[4000] &&
-			memcmp(out.data() + base.size(), target.data() + base.size(), 3000) == 0);
-		// The same mod already in the ISO: nothing applied twice.
-		EXPECT_TRUE(Tekken6Mods::ApplyPatch(v2.data(), v2.size(), target.data(), target.size(), &out, &reason, &merged));
-		EXPECT_TRUE(merged && out == target);
-		// Update 73: its own version at one hook spot (100): that spot keeps the
-		// ISO's code, every other change of this mod is still added.
-		std::vector<uint8_t> ownLobby = base; ownLobby[100] = 0x11;
-		EXPECT_TRUE(Tekken6Mods::ApplyPatch(v2.data(), v2.size(), ownLobby.data(), ownLobby.size(), &out, &reason, &merged));
-		EXPECT_TRUE(merged && out[100] == 0x11 && out[101] == base[101] && out[4000] == target[4000] &&
-			memcmp(out.data() + base.size(), target.data() + base.size(), 3000) == 0);
-		// Its own code where this mod appends: kept as is.
-		// (A real mod also raises the load size in the ELF header at offset 68.)
-		std::vector<uint8_t> ownCode = base; ownCode.resize(base.size() + 5000, 0x33); ownCode[70] ^= 0x01;
-		EXPECT_FALSE(Tekken6Mods::ApplyPatch(v2.data(), v2.size(), ownCode.data(), ownCode.size(), &out, &reason, &merged));
-		EXPECT_TRUE(reason == Tekken6Mods::KEPT_AS_IS);
-		// Truncated restore section.
-		EXPECT_FALSE(Tekken6Mods::ApplyPatch(v2.data(), v2.size() - 3, otherMod.data(), otherMod.size(), &out, &reason));
-	}
 	// v1.0.6.2 Enhanced Features switches (version 3): a switched-off feature puts
 	// back the original bytes at its spots, only where this mod's bytes are.
 	{
@@ -4373,7 +4633,8 @@ bool TestTekken6Mods() {
 	EXPECT_FALSE(Tekken6Mods::ApplyPatch(incomplete.data(), incomplete.size(), base.data(), base.size(), &out, &reason));
 	EXPECT_TRUE(out.empty() && reason.find("doesn't match this game") != std::string::npos);
 	// Only ULUS10466 is considered at all.
-	EXPECT_FALSE(Tekken6Mods::PatchBootExecutable("ULES01376", base.data(), base.size(), &out, &reason));
+	std::vector<Tekken6Mods::CodeBlock> blocks;
+	EXPECT_FALSE(Tekken6Mods::PatchBootExecutable("ULES01376", base.data(), base.size(), &out, &blocks, &reason));
 	EXPECT_TRUE(reason.empty());
 	Tekken6Mods::SetBootExecutableDigest(target.data(), target.size());
 	const auto digest = Tekken6Mods::BootExecutableDigest();
@@ -4430,6 +4691,39 @@ bool TestRollbackReport() {
 		printf("Sanitize differs at %d: got \"%s\"\n", (int)i, out.substr(i > 20 ? i - 20 : 0, 80).c_str());
 	}
 	EXPECT_EQ_STR(out, expected);
+
+	// 2026-12-25: IPv6, email, unexpected packet bytes, home folders, and this player's own names anywhere.
+	const std::string more =
+		"peer 2001:db8:0:1:2:3:4:5 and fe80::1c2d:3 at 12:34:567 Core::Init\n"
+		"mail some.one@example.com now\n"
+		"\"continuousRejectedPacketHex\": \"4e69636b00ff\", \"frame\": 7\n"
+		"/home/someone/psp/x.txt\n"
+		"Tekken6 rollback: relay my.server.example:27312 for KING_99, not KING_990\n";
+	EXPECT_EQ_STR(RollbackReport::Sanitize(more, { "my.server.example", "king_99" }), std::string(
+		"peer <ipv6> and <ipv6> at 12:34:567 Core::Init\n"
+		"mail <email> now\n"
+		"\"continuousRejectedPacketHex\": \"\", \"frame\": 7\n"
+		"/home/<user>/psp/x.txt\n"
+		"Tekken6 rollback: relay <private>:27312 for <private>, not KING_990\n"));
+	EXPECT_EQ_STR(RollbackReport::RollbackLogLines("Loading D:/Games/x.iso\nTekken6 rollback: relay ok\nfriend Bob joined\n"),
+		std::string("Tekken6 rollback: relay ok\n"));
+
+	// The summary: speed without the first and last seconds, and whose stops they were.
+	const std::string summary = RollbackReport::MatchSummary("15:11", "{\"continuousFrame\": 300, \"error\": \"\", \"appVersion\": \"v1.0.7\","
+		"\"rollbackProfile\": \"Standard\", \"peerRollbackProfile\": 2, \"netRttSmoothedMs\": 67, \"netJitterMs\": 1, \"addedInputDelayFrames\": 1,"
+		"\"ggpoCorrections\": 26, \"localPerfP90WorkMs\": 21.5, \"localPerfValid\": true, \"localPerfTier\": 2, \"peerPerfValid\": true, \"peerPerfTier\": 1,"
+		"\"fastCoresColumns\": \"mask,hottestThermalStatus,awakeMs\", \"fastCores\": [240, 3, 9], \"relayPdpRevives\": 1, \"spikeTimelineColumns\": \"second,liveFrames,maxDepth\","
+		"\"spikeTimeline\": \"1,0,0;2,5,0;3,60,4;4,50,6;5,60,1;6,9,0;\", \"freezeWaitsColumns\": \"atSec,durationMs,side\", \"freezeWaits\": \"3,700,2;4,300,3;\"}");
+	EXPECT_EQ_STR(summary, std::string(
+		"15:11  300 frames, 55.0 fps, ping 67 ms (jitter 1), delay 1F, 26 rollbacks (deepest 6F)\n"
+		"    app v1.0.7, profile Standard, opponent Fluidity\n"
+		"    this device: SLOW (needs 21.5 ms per frame, 16.7 is the limit), opponent's device: BORDERLINE\n"
+		"    ! stops: 2, 1.0 s in total, longest 700 ms: this device 0, this device's connection 1, other side or server 1, unknown 0\n"
+		"    ! this device is too slow for a steady 60 fps\n"
+		"    ! this phone got hot, which makes it slower\n"
+		"    ! the connection to the server was rebuilt, times: 1\n"));
+	EXPECT_EQ_STR(RollbackReport::MatchSummary("15:12", "{\"continuousFrame\": 0, \"phase\": \"waiting\", \"error\": \"\"}"),
+		std::string("15:12  no rollback match here, state: waiting\n"));
 
 	// The zip: two entries, one compressible, one empty; read it back.
 	std::string big;
@@ -4906,7 +5200,8 @@ bool TestRollbackDelaySimulation() {
 				for (int p = 0; p < 3; ++p) {
 					DelayControllerInputs in;
 					in.profile = profiles[p];
-					in.netValid = meter.Valid(); in.rttMs = meter.RttMs(); in.jitterMs = meter.JitterMs();
+					in.netValid = meter.Valid();
+					in.rttMs = meter.RttFor(profiles[p]); in.jitterMs = meter.JitterFor(profiles[p]);
 					in.maxFrames = MAX_AUTO_DELAY_FRAMES;
 					in.previousDelay = round > 0 ? delays[p][round - 1] : 0;
 					delays[p][round] = RecommendRelayDelayFrames(in);
@@ -4920,21 +5215,62 @@ bool TestRollbackDelaySimulation() {
 			printf("\n");
 			for (int round = 0; round < 6; ++round) {
 				// Profiles keep their order, and each recommendation is in range.
-				EXPECT_TRUE(delays[0][round] <= delays[1][round] && delays[1][round] <= delays[2][round]);
+				// (Response counts jitter, Standard only the ping, so not on a very uneven link.)
+				if (condition.jitter <= 2.0) EXPECT_TRUE(delays[0][round] <= delays[1][round]);
+				EXPECT_TRUE(delays[1][round] <= delays[2][round]);
 				for (int p = 0; p < 3; ++p) EXPECT_TRUE(delays[p][round] >= 1 && delays[p][round] <= 4);
-				// Never drops more than one frame per round (no oscillation).
-				for (int p = 0; p < 3; ++p) if (round > 0) EXPECT_TRUE(delays[p][round] >= delays[p][round - 1] - 1);
+				// Fluidity never drops more than one frame per round.
+				if (round > 0) EXPECT_TRUE(delays[2][round] >= delays[2][round - 1] - 1);
 			}
 			// Stable connections settle: rounds 3-6 use one delay.
 			if (condition.jitter <= 2.0 && !condition.spikeEvery) {
 				for (int p = 0; p < 3; ++p)
 					for (int round = 3; round < 6; ++round) EXPECT_EQ_INT(delays[p][round], delays[p][2]);
 			}
+			// Response and Standard: spikes do not change the delay at all.
+			if (condition.spikeEvery)
+				for (int p = 0; p < 2; ++p)
+					for (int round = 2; round < 6; ++round) EXPECT_EQ_INT(delays[p][round], delays[p][1]);
 			// Both players agree: every pairing applies the larger recommendation.
 			for (int a = 0; a < 3; ++a)
 				for (int b = 0; b < 3; ++b)
 					EXPECT_EQ_INT(std::max(delays[a][5], delays[b][5]), std::max(delays[b][5], delays[a][5]));
 		}
+	}
+	{
+		// The Samsung's unstable session (2026-12-23, 4104): about 57 ms with long bad
+		// spells. Its delay went 1F, 2F, 1F, 2F, 1F, 2F between rounds.
+		auto choose = [](P profile, const NetConditionMeter &meter, int previous, uint64_t waitMs) {
+			DelayControllerInputs in;
+			in.profile = profile; in.netValid = true; in.maxFrames = MAX_AUTO_DELAY_FRAMES;
+			in.rttMs = meter.RttFor(profile); in.jitterMs = meter.JitterFor(profile);
+			in.lagValid = true; in.lag = {2700, 300, 1200, waitMs, previous}; in.previousDelay = previous;
+			return RecommendRelayDelayFrames(in);
+		};
+		int old = 1;
+		bool oldChanged = false;
+		for (int badSeconds : {14, 0, 15, 2, 14, 6}) {  // At the end of the round.
+			NetConditionMeter meter;
+			for (int s = 0; s < 45; ++s) meter.AddRtt(s >= 45 - badSeconds ? 260.0 + 9 * (s % 5) : 55.0 + s % 5);
+			for (P profile : {P::RESPONSE, P::STANDARD}) EXPECT_EQ_INT(choose(profile, meter, 1, badSeconds * 300), 1);
+			DelayControllerInputs in;
+			in.profile = P::RESPONSE; in.netValid = true; in.maxFrames = 4;
+			in.rttMs = meter.RttMs(); in.jitterMs = badSeconds > 10 ? 77.5 : meter.JitterMs();  // As measured then.
+			const int now = RecommendRelayDelayFrames(in);
+			oldChanged |= now != old; old = now;
+		}
+		EXPECT_TRUE(oldChanged);  // The old numbers do swing.
+		// A connection that stays worse does count, and a better one counts at once.
+		NetConditionMeter worse;
+		for (int s = 0; s < 60; ++s) worse.AddRtt(s < 20 ? 60.0 : 150.0);
+		EXPECT_EQ_INT(choose(P::STANDARD, worse, 1, 0), 3);
+		for (int s = 0; s < 32; ++s) worse.AddRtt(60.0);
+		EXPECT_EQ_INT(choose(P::STANDARD, worse, 3, 0), 1);
+		EXPECT_EQ_INT(choose(P::RESPONSE, worse, 2, 0), 1);
+		// Too few samples (round 1's test): the plain median, as before.
+		NetConditionMeter fresh;
+		for (double ms : {100.0, 104.0, 109.0}) fresh.AddRtt(ms);
+		EXPECT_TRUE(fresh.RttFor(P::STANDARD) == fresh.RttMs() && fresh.JitterFor(P::STANDARD) == fresh.JitterMs());
 	}
 	// A disconnection with a new opponent (or 2 minutes of silence) resets the
 	// meter: the next match starts again from each profile's starting point.
@@ -4965,9 +5301,11 @@ bool TestRollbackProfiles() {
 	const Row rows[] = {
 		{20, 1, 1, 1},    // 0.6F one way. 0F is not possible (native path minimum 1F).
 		{50, 1, 1, 1},    // 1.5F.
-		{100, 1, 2, 3},   // 3.0F.
+		{100, 1, 1, 3},   // 3.0F.
+		{101, 1, 2, 3},
 		{150, 2, 3, 4},   // 4.5F.
 		{200, 2, 3, 4},   // 6.0F (profile caps).
+		{201, 2, 4, 4},
 	};
 	for (const auto &row : rows) {
 		EXPECT_EQ_INT(recommend(P::RESPONSE, row.rtt, 0), row.response);
@@ -4981,8 +5319,13 @@ bool TestRollbackProfiles() {
 	EXPECT_EQ_INT(recommend(P::STANDARD, 200, 0, LEGACY_MAX_DELAY_FRAMES), 3);
 	// v1.0.6.2: Ultra Low-Latency no longer caps the delay; a v1.0.6.1 opponent
 	// with it on still announces 2F, and the lower limit wins.
-	EXPECT_EQ_INT(LocalMaxDelayFrames(true), 4);
-	EXPECT_EQ_INT(LocalMaxDelayFrames(false), 4);
+	EXPECT_EQ_INT(LocalMaxDelayFrames(P::RESPONSE), 4);
+	EXPECT_EQ_INT(LocalMaxDelayFrames(P::STANDARD), 5);
+	EXPECT_EQ_INT(LocalMaxDelayFrames(P::FLUIDITY), 12);
+	EXPECT_EQ_INT(AgreedMaxDelayFrames(12, true, 4), 4);    // The opponent is not on Fluidity.
+	EXPECT_EQ_INT(AgreedMaxDelayFrames(4, true, 12), 4);    // This side is not.
+	EXPECT_EQ_INT(AgreedMaxDelayFrames(12, true, 12), 12);
+	EXPECT_EQ_INT(AgreedMaxDelayFrames(12, false, 0), 3);
 	EXPECT_EQ_INT(AgreedMaxDelayFrames(4, true, 4), 4);
 	EXPECT_EQ_INT(AgreedMaxDelayFrames(4, false, 0), 3);  // older opponent
 	EXPECT_EQ_INT(AgreedMaxDelayFrames(2, true, 4), 2);   // this side has ULL
@@ -4992,21 +5335,21 @@ bool TestRollbackProfiles() {
 	EXPECT_EQ_INT(recommend(P::FLUIDITY, 200, 30, 2), 2);
 	EXPECT_EQ_INT(recommend(P::STANDARD, 250, 0, 2), 2);
 	{
-		// Freezes and a slow device cannot push past the 2F limit either.
+		// Freezes alone cannot push past the 2F limit, and only count on Fluidity.
 		DelayControllerInputs in;
-		in.profile = P::STANDARD; in.maxFrames = 2;
+		in.profile = P::FLUIDITY; in.maxFrames = 2;
 		in.lagValid = true; in.lag.frames = 3600; in.lag.delayFrames = 2;
-		in.lag.waitSleepMs = 5000; in.lag.corrections = 60; in.lag.avgCorrectionMs = 70.0;
+		in.lag.waitSleepMs = 5000; in.lag.corrections = 60;
 		in.previousDelay = 2;
 		EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 2);
-		in.maxFrames = 4;
-		EXPECT_TRUE(RecommendRelayDelayFrames(in) >= 3);
+		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
 	}
 	// High jitter raises the delay (one-way latency plus jitter allowance).
-	EXPECT_EQ_INT(recommend(P::STANDARD, 100, 0), 2);
-	EXPECT_EQ_INT(recommend(P::STANDARD, 100, 20), 3);
+	EXPECT_EQ_INT(recommend(P::STANDARD, 100, 0), 1);
+	EXPECT_EQ_INT(recommend(P::STANDARD, 100, 20), 1);  // Standard: the ping alone.
+	EXPECT_EQ_INT(recommend(P::FLUIDITY, 100, 20), 4);
 	EXPECT_EQ_INT(recommend(P::RESPONSE, 50, 25), 1);  // 25 + 25 ms = 3F one way.
-	EXPECT_EQ_INT(recommend(P::STANDARD, 50, 25), 2);
+	EXPECT_EQ_INT(recommend(P::STANDARD, 50, 25), 1);
 	// No measurement yet (first round): each profile's starting point.
 	{
 		DelayControllerInputs in;
@@ -5015,54 +5358,41 @@ bool TestRollbackProfiles() {
 		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
 		in.profile = P::FLUIDITY; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 2);
 	}
-	// Hysteresis: an improved connection lowers the delay one frame per round.
-	EXPECT_EQ_INT(recommend(P::STANDARD, 50, 0, 4, 3), 2);
+	// An improved connection lowers the delay at once; Fluidity one frame per round.
+	EXPECT_EQ_INT(recommend(P::STANDARD, 50, 0, 4, 3), 1);
+	EXPECT_EQ_INT(recommend(P::FLUIDITY, 50, 0, 4, 3), 2);
 	EXPECT_EQ_INT(recommend(P::STANDARD, 50, 0, 4, 2), 1);
-	// Near a boundary it stays (no oscillation): 2.8F one way at previous 2F.
-	EXPECT_EQ_INT(recommend(P::STANDARD, 93, 0, 4, 2), 2);
-	EXPECT_EQ_INT(recommend(P::STANDARD, 93, 0, 4, 0), 1);
+	// Near a boundary it stays (no oscillation): 95 ms at previous 2F.
+	EXPECT_EQ_INT(recommend(P::STANDARD, 95, 0, 4, 2), 2);
+	EXPECT_EQ_INT(recommend(P::STANDARD, 95, 0, 4, 0), 1);
+	EXPECT_EQ_INT(recommend(P::STANDARD, 85, 0, 4, 2), 1);
 	// A worse connection raises it at once.
 	EXPECT_EQ_INT(recommend(P::STANDARD, 150, 0, 4, 1), 3);
-	// The previous round's real rollbacks also count, by profile.
+	EXPECT_EQ_INT(recommend(P::STANDARD, 200, 0, 4, 1), 3);
+	// The previous round's real rollbacks also count, on Fluidity only.
 	{
 		DelayControllerInputs in;
 		in.netValid = true; in.rttMs = 20; in.maxFrames = 4;
 		in.lagValid = true; in.lag = {3600, 300, 1650, 0, 1};  // ~5.5F late, 300 rollbacks/min.
 		in.profile = P::RESPONSE; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
-		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 2);
+		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
 		in.profile = P::FLUIDITY; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 4);
 		in.lag = {2051, 8, 15, 39, 1};  // Quiet round: the network decides.
 		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
 	}
-	// Freezes beat delay: a round that kept waiting for the opponent's inputs
-	// (Samsung 2026-11-09 round 21: ~5.4 s of waits a minute at 2F) goes up one
-	// frame, even past the profile's cap.
+	// Fluidity: a round that kept waiting for the opponent's inputs (Samsung
+	// 2026-11-09 round 21: ~5.4 s of waits a minute at 2F) goes up one frame.
+	// Response and Standard do not: one frame covers 16.7 ms of a stop, but delays
+	// every press (2026-12-24: 16 stops averaged 337 ms).
 	{
 		DelayControllerInputs in;
 		in.netValid = true; in.rttMs = 50; in.maxFrames = 4;
 		in.lagValid = true; in.lag = {4680, 24, 91, 7050, 2};
-		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 3);
+		in.profile = P::FLUIDITY; EXPECT_TRUE(RecommendRelayDelayFrames(in) >= 3);
 		in.lag = {4680, 24, 91, 7050, 3};
-		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 4);
-		in.lag = {4680, 24, 91, 7050, 2};
-		in.profile = P::RESPONSE; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 3);
-		// A calm round right after: down one frame per round, not at once.
-		in.lag = {4680, 8, 16, 0, 3};
-		in.previousDelay = 3;
-		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 2);
-	}
-	// A slow device (Samsung corrections average ~25-30 ms, Vivo ~80 ms) adds a
-	// frame only when its corrections are slow and frequent.
-	{
-		DelayControllerInputs in;
-		in.netValid = true; in.rttMs = 100; in.maxFrames = 4;
-		in.lagValid = true;
-		in.lag = {3600, 30, 75, 0, 2, 28.0};  // Samsung-like.
-		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 2);
-		in.lag = {3600, 30, 75, 0, 2, 80.0};  // Vivo-like.
-		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 3);
-		in.lag = {3600, 10, 25, 0, 2, 80.0};  // Slow but rare corrections.
-		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 2);
+		in.profile = P::FLUIDITY; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 4);
+		in.profile = P::STANDARD; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
+		in.profile = P::RESPONSE; EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
 	}
 	// Smoothed RTT/jitter: a single spike barely moves the choice.
 	{
@@ -5074,14 +5404,14 @@ bool TestRollbackProfiles() {
 		EXPECT_TRUE(std::fabs(meter.RttMs() - 100.0) < 0.01 && meter.JitterMs() < 0.01);
 		meter.AddRtt(300);  // Sudden spike: ignored by the median.
 		EXPECT_TRUE(std::fabs(meter.RttMs() - 100.0) < 0.01 && meter.JitterMs() < 0.01);
-		EXPECT_EQ_INT(recommend(P::STANDARD, meter.RttMs(), meter.JitterMs()), 2);
+		EXPECT_EQ_INT(recommend(P::STANDARD, meter.RttMs(), meter.JitterMs()), 1);
 		// Sustained instability does count: half the samples 60 ms late.
 		{
 			NetConditionMeter unstable;
 			for (int i = 0; i < 20; ++i) unstable.AddRtt(i % 2 ? 160 : 100);
 			EXPECT_TRUE(unstable.JitterMs() >= 29.0);
-			// Raised to Standard's cap (3F); freezes in play could push it to 4F.
-			EXPECT_EQ_INT(recommend(P::STANDARD, unstable.RttMs(), unstable.JitterMs()), 3);
+			// Standard follows the ping alone; Fluidity adds the jitter.
+			EXPECT_EQ_INT(recommend(P::STANDARD, unstable.RttMs(), unstable.JitterMs()), 2);  // 130 ms
 			EXPECT_EQ_INT(recommend(P::FLUIDITY, unstable.RttMs(), unstable.JitterMs()), 4);
 		}
 		meter.AddRtt(100); meter.AddRtt(100); meter.AddRtt(100); meter.AddRtt(100);
@@ -5180,6 +5510,12 @@ bool TestRollbackProfiles() {
 		snapshot.profile = 2; snapshot.recommendedDelayFrames = 4; snapshot.jitterMs = 9; snapshot.correctionsPerMinute = 12;
 		EXPECT_EQ_STR(RollbackMetrics::Format(snapshot),
 			std::string("Ping: 100ms   Delay Frames: 3f   Rollback Frames: 2f   Jitter: 9ms"));
+		// A slow device changes only the color of the text, never the words.
+		auto slow = snapshot;
+		slow.transport = RollbackMetrics::Transport::TCP;
+		slow.perfStatus = RollbackMetrics::PerfStatus::BOTH_SLOW;
+		EXPECT_EQ_STR(RollbackMetrics::Format(slow),
+			std::string("Ping: 100ms (TCP)   Delay Frames: 3f   Rollback Frames: 2f   Jitter: 9ms"));
 		RollbackMetrics::Snapshot empty; empty.active = true;
 		EXPECT_EQ_STR(RollbackMetrics::Format(empty),
 			std::string("Ping: --   Delay Frames: --   Rollback Frames: 0f   Jitter: --"));
@@ -5197,8 +5533,8 @@ bool TestRollbackProfiles() {
 		EXPECT_TRUE(metrics.SetDelayController(session, 1, 2));
 		EXPECT_FALSE(metrics.SetDelayController(session, 3, 2));
 		EXPECT_FALSE(metrics.SetDelayController(session + 1, 1, 2));
-		EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 10, 13));
-		EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 20, 22));
+		EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 10, 13, 3));
+		EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 20, 22, 2));
 		const auto read = metrics.Read();
 		EXPECT_TRUE(read.active && read.profile == 1 && read.recommendedDelayFrames == 2u && read.correctionsPerMinute == 2);
 		EXPECT_FALSE(read.jitterMs.has_value());  // No RTT yet, so no jitter shown.
@@ -5219,7 +5555,7 @@ bool TestRelayHybridDelay() {
 	EXPECT_TRUE(ap[6] == 1 && bp[6] == 3);
 	RelayStartOffer decoded;
 	EXPECT_TRUE(RelayStartOffer::Decode(bp.data(), bp.size(), &decoded) && decoded.delayFrames == 3);
-	for (uint8_t bad : {uint8_t(0), uint8_t(5), uint8_t(255)}) {
+	for (uint8_t bad : {uint8_t(0), uint8_t(13), uint8_t(255)}) {
 		auto wrong = bp; wrong[6] = bad;
 		EXPECT_FALSE(RelayStartOffer::Decode(wrong.data(), wrong.size(), &decoded));
 	}
@@ -5227,8 +5563,11 @@ bool TestRelayHybridDelay() {
 		// v0.4: 4F is a valid offer (sent only to opponents that announced it).
 		auto four = bp; four[6] = 4;
 		EXPECT_TRUE(RelayStartOffer::Decode(four.data(), four.size(), &decoded) && decoded.delayFrames == 4);
+		// Up to 12F when both sides are on Fluidity at very high ping.
+		four[6] = 12;
+		EXPECT_TRUE(RelayStartOffer::Decode(four.data(), four.size(), &decoded) && decoded.delayFrames == 12);
 	}
-	auto tooLarge = a; tooLarge.delayFrames = 5;
+	auto tooLarge = a; tooLarge.delayFrames = 13;
 	RelayStartOffer::Packet unused;
 	EXPECT_FALSE(tooLarge.Encode(&unused));
 	EXPECT_TRUE(left.ReceiveOffer(bp.data(), bp.size(), 101));
@@ -5279,7 +5618,7 @@ bool TestAdaptiveDrawThinning() {
 	// and stays there once it keeps up.
 	{
 		Thinning t; double now = 1.0;
-		for (int i = 0; i < 30; ++i) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); }
+		for (int i = 0; i < Thinning::Window; ++i) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); }
 		EXPECT_EQ_INT(t.Level(), 1);
 		int dropped = 0;
 		for (int i = 0; i < 40; ++i) { now += step; if (t.OnFrameEnd(true, now, step)) ++dropped; }
@@ -5287,32 +5626,35 @@ bool TestAdaptiveDrawThinning() {
 		EXPECT_EQ_INT(t.Level(), 1);
 		EXPECT_TRUE(t.ThinnedFrames() >= 10);
 	}
-	// A device still behind steps up one level at a time, up to two in three.
+	// A device still behind steps up one level at a time (never counting thinned frames
+	// in its own escalation window), up to MaxLevel (1 in 3).
 	{
 		Thinning t; double now = 1.0;
-		for (int i = 0; i < 30; ++i) { now += 0.04; t.OnFrameEnd(true, now, step); }
+		for (int i = 0; i < Thinning::Window; ++i) { now += 0.04; t.OnFrameEnd(true, now, step); }
 		EXPECT_EQ_INT(t.Level(), 1);
 		for (int level = 2; level <= Thinning::MaxLevel; ++level) {
-			for (int i = 0; i < 30; ++i) { now += 0.04; t.OnFrameEnd(true, now, step); }
+			// Feed enough frames so Window unthinned frames accumulate despite 1-in-4 drops.
+			for (int i = 0; i < Thinning::Window * 2 && t.Level() < level; ++i) { now += 0.04; t.OnFrameEnd(true, now, step); }
 			EXPECT_EQ_INT(t.Level(), level);
 		}
-		for (int i = 0; i < 30; ++i) { now += 0.04; t.OnFrameEnd(true, now, step); }
+		// One full unthinned window at MaxLevel (68 frames = 45 unthinned, 2.72s < 3.0s hold) must not exceed MaxLevel.
+		for (int i = 0; i < 68; ++i) { now += 0.04; t.OnFrameEnd(true, now, step); }
 		EXPECT_EQ_INT(t.Level(), Thinning::MaxLevel);
 		EXPECT_EQ_INT((int)t.Escalations(), Thinning::MaxLevel - 1);
 		int dropped = 0;
 		for (int i = 0; i < 30; ++i) { now += step; if (t.OnFrameEnd(true, now, step)) ++dropped; }
-		EXPECT_EQ_INT(dropped, 20);
+		EXPECT_EQ_INT(dropped, 10);
 	}
-	// After a step down, a device still too slow is back up within ten frames
+	// After a step down, a device still too slow is back up within RelapseWindow frames
 	// and waits twice as long before trying again.
 	{
 		Thinning t; double now = 1.0;
-		for (int i = 0; i < 30; ++i) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); }
+		for (int i = 0; i < Thinning::Window; ++i) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); }
 		EXPECT_EQ_INT(t.Level(), 1);
 		for (int i = 0; i < 400 && t.Level() == 1; ++i) { now += step; t.OnFrameEnd(true, now, step); }
 		EXPECT_EQ_INT(t.Level(), 0);
 		int frames = 0;
-		while (t.Level() == 0 && frames < 30) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); ++frames; }
+		while (t.Level() == 0 && frames < Thinning::Window) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); ++frames; }
 		EXPECT_EQ_INT(t.Level(), 1);
 		EXPECT_TRUE(frames <= Thinning::RelapseWindow);
 		EXPECT_EQ_INT((int)(t.HoldSeconds() * 10), 60);
@@ -5321,11 +5663,23 @@ bool TestAdaptiveDrawThinning() {
 	// Leaving the live fight (or a replay) stops it at once.
 	{
 		Thinning t; double now = 1.0;
-		for (int i = 0; i < 31; ++i) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); }
+		for (int i = 0; i < Thinning::Window + 1; ++i) { now += 1.0 / 40.0; t.OnFrameEnd(true, now, step); }
 		EXPECT_TRUE(t.Active());
 		now += step;
 		EXPECT_FALSE(t.OnFrameEnd(false, now, step));
 		EXPECT_FALSE(t.Active());
+	}
+	// NEON: Network-stalled wall clock (35 ms/frame) with fast clean CPU work (5.5 ms)
+	// must NEVER trigger draw thinning; genuine CPU overload (21 ms, p90 > 18 ms) must.
+	{
+		Thinning fastOnHighPing; double now = 1.0;
+		for (int i = 0; i < 300; ++i) { now += 0.035; EXPECT_FALSE(fastOnHighPing.OnFrameEnd(true, now, step, false, 5.5)); }
+		EXPECT_EQ_INT((int)fastOnHighPing.Activations(), 0);
+		EXPECT_EQ_INT((int)fastOnHighPing.ThinnedFrames(), 0);
+
+		Thinning slowCpu; now = 1.0;
+		for (int i = 0; i < Thinning::Window; ++i) { now += 0.021; slowCpu.OnFrameEnd(true, now, step, false, 21.0); }
+		EXPECT_EQ_INT(slowCpu.Level(), 1);
 	}
 	return true;
 }
@@ -7556,21 +7910,32 @@ bool TestRollbackMetrics() {
 	EXPECT_TRUE(metrics.RecordProbeReply(session, 123, 1, start + milliseconds(80)));
 	EXPECT_TRUE(!metrics.RecordProbeReply(session, 123, 1, start + milliseconds(90)));
 	EXPECT_TRUE(metrics.RecordAppliedLocalInput(session, 100, 102));
-	EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 110, 113));
+	EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 110, 113, 3, start));
 	EXPECT_TRUE(Metrics::Format(metrics.Read(start + milliseconds(90))) == "Ping: 80ms   Delay Frames: 2f   Rollback Frames: 3f   Jitter: --");
 	// Invalid input samples and attempted/old corrections cannot change the last real values.
 	EXPECT_TRUE(!metrics.RecordAppliedLocalInput(session, 101, 100));
 	EXPECT_TRUE(!metrics.RecordAppliedLocalInput(session, 0, 200));
 	EXPECT_TRUE(!metrics.RecordAppliedLocalInput(session, 102, 102));
-	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 113, 113));
-	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 0, 200));
-	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 10, 11));
+	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 113, 113, 0, start));
+	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 0, 200, 3, start));
+	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 10, 11, 1, start));
+	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 113, 115, 0, start));  // Nothing was late.
+	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 113, 115, 3, start));  // Later than it replayed.
 	EXPECT_TRUE(Metrics::Format(metrics.Read(start + seconds(1))) == "Ping: 80ms   Delay Frames: 2f   Rollback Frames: 3f   Jitter: --");
 	EXPECT_TRUE(metrics.RecordProbeSent(session, 123, 2, start + seconds(1)));
 	EXPECT_TRUE(metrics.RecordProbeSent(session, 123, 3, start + seconds(1)));
 	EXPECT_TRUE(metrics.RecordProbeReply(session, 123, 3, start + seconds(1) + milliseconds(42)));
 	EXPECT_TRUE(!metrics.RecordProbeReply(session, 123, 2, start + seconds(1) + milliseconds(99)));
-	EXPECT_TRUE(Metrics::Format(metrics.Read(start + seconds(2))) == "Ping: 42ms   Delay Frames: 2f   Rollback Frames: 3f   Jitter: --");
+	// A second without a rollback: the number goes back to 0.
+	EXPECT_TRUE(Metrics::Format(metrics.Read(start + seconds(2))) == "Ping: 42ms   Delay Frames: 2f   Rollback Frames: 0f   Jitter: --");
+	// The late frames, not the replayed ones, averaged over the last second.
+	EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 116, 120, 2, start + milliseconds(1500)));
+	EXPECT_EQ_INT((int)metrics.Read(start + seconds(2)).rollbackFrames, 2);
+	EXPECT_TRUE(metrics.RecordCompletedCorrection(session, 130, 138, 7, start + milliseconds(1900)));
+	EXPECT_EQ_INT((int)metrics.Read(start + seconds(2)).rollbackFrames, 5);  // 4.5
+	EXPECT_EQ_INT((int)metrics.Read(start + milliseconds(2600)).rollbackFrames, 7);
+	EXPECT_EQ_INT((int)metrics.Read(start + milliseconds(2950)).rollbackFrames, 0);
+	EXPECT_EQ_INT((int)metrics.Read(start + milliseconds(2950)).correctionsPerMinute, 3);
 	EXPECT_TRUE(!metrics.RecordPeerPacket(session, 123, start));
 	EXPECT_TRUE(!metrics.Read(start + seconds(7)).active);
 	EXPECT_TRUE(metrics.RecordPeerPacket(session, 123, start + seconds(7)));
@@ -7579,7 +7944,7 @@ bool TestRollbackMetrics() {
 	EXPECT_TRUE(metrics.SetGameplayActive(session, false));
 	EXPECT_TRUE(!metrics.Read(start + seconds(7)).active);
 	EXPECT_TRUE(!metrics.RecordAppliedLocalInput(session, 200, 201));
-	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 200, 201));
+	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 200, 201, 1, start + seconds(7)));
 	EXPECT_TRUE(metrics.SetGameplayActive(session, true));
 	EXPECT_TRUE(Metrics::Format(metrics.Read(start + seconds(7))) == "Ping: --   Delay Frames: --   Rollback Frames: 0f   Jitter: --");
 	EXPECT_TRUE(metrics.EndSession(session));
@@ -7590,7 +7955,7 @@ bool TestRollbackMetrics() {
 	EXPECT_TRUE(!metrics.RecordPeerPacket(session, 123, start));
 	EXPECT_TRUE(!metrics.RecordProbeSent(session, 123, 4, start));
 	EXPECT_TRUE(!metrics.RecordAppliedLocalInput(session, 1, 2));
-	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 1, 2));
+	EXPECT_TRUE(!metrics.RecordCompletedCorrection(session, 1, 2, 1, start));
 	EXPECT_TRUE(!metrics.Read(start).active);
 	EXPECT_TRUE(metrics.SetGameplayActive(next, true));
 	// Lost probes are bounded. Old echoes cannot revive a timed-out measurement.
@@ -7605,14 +7970,14 @@ bool TestRollbackMetrics() {
 	EXPECT_TRUE(metrics.RecordProbeReply(next, 123, 10, start + seconds(7) + microseconds(42499)));
 	EXPECT_EQ_INT(*metrics.Read(start + seconds(8)).pingMs, 42);
 	EXPECT_TRUE(metrics.RecordAppliedLocalInput(next, 0x100000000ULL, 0x100000000ULL));
-	EXPECT_TRUE(metrics.RecordCompletedCorrection(next, 0x100000000ULL, 0x100000004ULL));
+	EXPECT_TRUE(metrics.RecordCompletedCorrection(next, 0x100000000ULL, 0x100000004ULL, 4, start + seconds(8)));
 	EXPECT_TRUE(Metrics::Format(metrics.Read(start + seconds(8))) == "Ping: 42ms   Delay Frames: 0f   Rollback Frames: 4f   Jitter: --");
 	// UI reads and telemetry writes use independent host threads.
 	std::atomic<bool> finished{false};
 	std::thread producer([&]() {
 		for (uint64_t i = 1; i <= 2000; ++i) {
 			metrics.RecordAppliedLocalInput(next, 0x100000000ULL + i, 0x100000000ULL + i);
-			metrics.RecordCompletedCorrection(next, 0x100000000ULL + i, 0x100000004ULL + i);
+			metrics.RecordCompletedCorrection(next, 0x100000000ULL + i, 0x100000004ULL + i, 4, start + seconds(8));
 		}
 		finished = true;
 	});
@@ -10806,7 +11171,7 @@ bool TestTekken6RollbackGame() {
 				auto mark = history.Recorded(first + i); ++mark.controls; mark.ticks += 10;
 				if (i == 3 && fault == 2) ++mark.effects;
 				if (i == 3 && fault == 3) ++mark.controls;
-				if (i == 3 && fault == 4) mark.controls -= 2;
+				if (i == 3 && fault == 4) mark.controls -= 3;  // Two samples short; one is allowed.
 				EXPECT_TRUE(proof.Observe(false, mark));
 				EXPECT_FALSE(proof.Observe(true, mark));  // Policy is fixed at Begin.
 			}
@@ -10976,6 +11341,55 @@ bool TestTekken6RollbackGame() {
 		EXPECT_TRUE(admissions.InspectTimed(710, 832, 422, 38464703118ULL, sample) == Admission::Result::Missing);
 		admissions.Record(710, 832, UINT64_MAX, 1);
 		EXPECT_TRUE(admissions.InspectTimed(710, 832, 0, 3, {0, 2, true}) == Admission::Result::Wait);
+	}
+	{
+		// The mirror case ended two online matches (2026-12-23, Samsung). The replay
+		// reached its cut 0.01-0.1 ms before a sample that the live game took just
+		// before it. Values from reports 12438-31 and 4104-9 (their last poll).
+		using Admission = Tekken6Rollback::AdmissionHistory<32>;
+		struct Report { u32 sequence; u64 effects, controls, liveTicks, replayTicks, sampleTicks, nextTicks; };
+		const Report reports[] = {
+			{1596, 3186, 1586, 299840446511ULL, 299840438007ULL, 299836737200ULL, 299840440900ULL},
+			{441, 873, 448, 128699921350ULL, 128699869426ULL, 128696167600ULL, 128699871300ULL},
+		};
+		for (const auto &r : reports) {
+			Admission admissions;
+			admissions.Record(r.sequence, r.effects, r.controls + 1, r.liveTicks);
+			const Admission::TimedSample due{r.controls, r.sampleTicks, true, r.nextTicks, true};
+			EXPECT_TRUE(admissions.Inspect(r.sequence, r.effects, r.controls) == Admission::Result::Wait);
+			EXPECT_TRUE(admissions.InspectTimed(r.sequence, r.effects, r.controls, r.replayTicks, due) == Admission::Result::Ready);
+			for (int field = 0; field < 7; ++field) {
+				auto bad = due;
+				u64 effects = r.effects, controls = r.controls, ticks = r.replayTicks;
+				if (field == 0) bad.nextValid = false;
+				if (field == 1) bad.nextTicks = r.liveTicks + 1;  // Live had not taken it yet.
+				if (field == 2) ticks = r.nextTicks;               // Due now: it arrives first.
+				if (field == 3) effects--;                         // A network effect is missing.
+				if (field == 4) controls--;                        // Two samples short.
+				if (field == 5) bad.nextTicks = ticks;
+				if (field == 6) ticks = r.liveTicks;
+				EXPECT_TRUE(admissions.InspectTimed(r.sequence, effects, controls, ticks, bad) == Admission::Result::Wait);
+			}
+			// A network effect too many still ends the replay.
+			EXPECT_TRUE(admissions.InspectTimed(r.sequence, r.effects + 3, r.controls + 1, r.nextTicks, due) == Admission::Result::Passed);
+		}
+		// 2026-11-22, report 25044-1: this sample was already overdue at both cuts, so
+		// it is lost, not late. Admitting that update would hide it.
+		Admission lost;
+		lost.Record(2710, 9538, 2692, 23685187023ULL);
+		EXPECT_TRUE(lost.InspectTimed(2710, 9538, 2691, 23685204334ULL, {2691, 23681457800ULL, false, 23685161500ULL, true}) == Admission::Result::Wait);
+		// The corrected update keeps the replay's own cut, one sample either side.
+		for (int shift = -2; shift <= 2; ++shift) {
+			Admission history;
+			history.Record(50, 100, 60, 5000);
+			Tekken6Rollback::AdmissionRebase<32> proof;
+			EXPECT_TRUE(proof.Begin(50, 51, 1, false) && proof.Captured(50));
+			EXPECT_TRUE(proof.Observe(false, {50, 100, (u64)(60 + shift), true, 4990}));
+			u32 changes = 0;
+			const bool allowed = shift >= -1 && shift <= 1;
+			EXPECT_TRUE(proof.CommitCorrected(&history, 51, &changes) == allowed);
+			EXPECT_TRUE(history.Recorded(50).controls == (allowed ? (u64)(60 + shift) : 60ULL));
+		}
 	}
 	{
 		Tekken6Rollback::ConsumedSceneTicket scene;
@@ -11194,6 +11608,43 @@ bool TestTekken6RollbackGame() {
 	EXPECT_TRUE(resend.cursor == 0x12345678);
 	EXPECT_TRUE(PlanNativeRecoverySend(recovering, 0, 356, 16, &resend));
 	EXPECT_TRUE(resend.cursor == 324 && resend.pending == 8);
+	// Sample lead 5: aimed recovery resend covers opponent gap, plus sweep/rotation.
+	{
+		ReadinessCut stuck = recovering;
+		stuck.slots[0] = {1422, 1428, 0, 1, true};
+		stuck.slots[1] = {1422, 1418, 0, 0, false};
+		NativeRecoverySendPlan aimed{};
+		EXPECT_TRUE(PlanNativeRecoverySend(stuck, 0, 1428, 16, &aimed, -4, 8, 5));
+		EXPECT_TRUE(aimed.cursor == 1404 && aimed.pending == 8 && aimed.cursor <= 1409 && 1409 < aimed.cursor + 8);
+		EXPECT_TRUE(PlanNativeRecoverySend(stuck, 0, 1428, 16, &aimed, -4, 8, 0));
+		EXPECT_TRUE(aimed.cursor == 1396);
+		// PC vs PC 2026-12-24: the peer stood at 3021 without record 3013 for 10.5 s,
+		// while the retries started at 3015. One retry now brings 3013-3036.
+		stuck.slots[0] = {3031, 3037, 0, 1, true};
+		stuck.slots[1] = {3031, 3027, 0, 0, false};
+		EXPECT_TRUE(PlanNativeRecoverySend(stuck, 0, 3037, 16, &aimed, -4, 8, 5));
+		EXPECT_TRUE(aimed.cursor == 3013 && aimed.pending == 8);
+		EXPECT_TRUE(PlanNativeRecoverySend(stuck, 16, 3021, 0, &aimed, -4, 8, 5));
+		EXPECT_TRUE(aimed.cursor == 3021 && aimed.pending == 8);
+		EXPECT_FALSE(PlanNativeRecoverySend(stuck, 8, 3029, 0, &aimed, -4, 8, 5));  // The game sends the last 8 itself.
+		// Every delay, both barriers: the peer waits for the record its native queue
+		// (remote lag) or its prediction (8 frames) needs, and its producer is lead or
+		// lead + 1 past its update. We may know an older producer. The retry never starts
+		// after that record, and no more than two batches before it when we are up to date.
+		for (uint32_t delay = 1; delay <= 12; ++delay) for (uint32_t past : {5U, 6U}) for (uint32_t old : {0U, 1U, 4U, 9U}) {
+			const uint32_t peer = 5000, limit = NativeRemoteLag(delay, 5), known = peer + past - old;
+			// Our own queue trails too, by the least that allows a retry.
+			const uint32_t lag = std::min<uint32_t>(limit, (uint32_t)std::max(1, 8 + (int)delay - 5)), sent = known + lag + 5;
+			stuck.slots[0] = {known + lag, sent, 0, 1, true};
+			stuck.slots[1] = {known + lag, known, 0, 0, false};
+			EXPECT_TRUE(PlanNativeRecoverySend(stuck, 0, sent, 16, &aimed, (int)delay - 5, 8, 5));
+			for (uint32_t missing : {peer - limit, peer + 5 - delay - 8}) {
+				if (missing < sent - 32) { EXPECT_TRUE(aimed.cursor == sent - 32); continue; }  // Not retained: the oldest we have.
+				EXPECT_TRUE(aimed.cursor <= missing);
+				if (!old) { EXPECT_TRUE(missing < aimed.cursor + 8); }
+			}
+		}
+	}
 	for (uint32_t cursor : {332U, 340U}) {
 		EXPECT_TRUE(PlanNativeRecoverySend(recovering, 356 - cursor, cursor, 0, &resend));
 		EXPECT_TRUE(resend.cursor == cursor && resend.pending == 8);
@@ -11995,7 +12446,8 @@ bool TestTekken6ShadowInputs() {
 			const auto beforeReplayMemory = memory.bytes;
 			memory.Put(manager + 88 + 4 * remote, sequence - 9);
 			EXPECT_FALSE(InspectReadinessWithRemoteLag("ULUS10466", 32 * 1024 * 1024, regs, memory, 8, &cut));
-			EXPECT_FALSE(InspectReadinessWithRemoteLag("ULUS10466", 32 * 1024 * 1024, regs, memory, 9, &cut));
+			EXPECT_TRUE(InspectReadinessWithRemoteLag("ULUS10466", 32 * 1024 * 1024, regs, memory, 9, &cut));  // A round above 4F.
+			EXPECT_FALSE(InspectReadinessWithRemoteLag("ULUS10466", 32 * 1024 * 1024, regs, memory, MAX_REMOTE_LAG + 1, &cut));
 			const ReplayReadinessWindow replay{sequence - 7, sequence + 1, local};
 			EXPECT_TRUE(InspectReplayReadiness("ULUS10466", 32 * 1024 * 1024, regs, memory, replay, &cut));
 			EXPECT_FALSE(InspectReplayReadiness("ULUS10466", 32 * 1024 * 1024, regs, memory, {sequence - 8, sequence + 1, local}, &cut));
@@ -12132,6 +12584,89 @@ bool TestTekken6ShadowInputs() {
 				EXPECT_TRUE(memory.bytes == beforeReject && !transaction.active);
 			}
 		}
+	}
+	// Above 4F (Fluidity at very high ping): the record applied is older than this
+	// update, and the opponent's queue may trail by delay + 4, no further.
+	for (u32 frames : {4U, 5U, 6U, 11U, 12U}) for (u32 local : {1U, 2U}) for (u32 sequence : {40U, 299U, 300U, 5U}) {
+		constexpr u32 lead = NATIVE_SAMPLE_LEAD;
+		const u32 sample = sequence + lead - frames, limit = NativeRemoteLag(frames, lead);
+		EXPECT_EQ_INT((int)limit, frames == 4 ? 8 : (int)frames + 5);
+		memory.Put(INPUT_MANAGER_POINTER, manager);
+		memory.Put(manager + 8, 1); memory.Put(manager + 12, 1);
+		memory.Put(manager + 16, 1); memory.Put(manager + 20, local);
+		InputPair records{};
+		for (u32 i = 0; i < 2; ++i) {
+			const u32 base = 0x09F04000 + 0x6000 * i, flags = 0x09F18000 + 0x200 * i;
+			memory.Put(manager + 28 + 16 * i, base); memory.Put(manager + 32 + 16 * i, base + 300 * 76);
+			memory.Put(manager + 60 + 16 * i, flags);
+			memory.Put(manager + 96 + 4 * i, sequence);
+			memory.Put(manager + 88 + 4 * i, i + 1 == local ? sequence + lead : sequence - (limit - 1));
+			for (u32 b = 0; b < 300; ++b) memory.bytes[flags + b - 0x08800000] = 7;
+			if (i + 1 != local) continue;
+			for (u32 ahead = 0; ahead < lead; ++ahead) memory.bytes[flags + (sequence + ahead) % 300 - 0x08800000] = 1;
+			std::array<u8, 76> held{};
+			for (u32 b = 0; b < 76; ++b) held[b] = (u8)(0x40 + b);
+			EXPECT_TRUE(memory.WriteBytes(base + sample % 300 * 76, held.data(), 76));
+			records[i] = held;
+		}
+		const ReadinessRegisters regs{READINESS_PC, manager, 1};
+		const NativeDelayWindow window{sequence - frames - 20, frames, lead}, old{sequence - frames - 20, frames, 0};
+		const auto original = memory.bytes;
+		ShadowInputTransaction transaction;
+		EXPECT_TRUE(StageShadowInputs("ULUS10466", 32 * 1024 * 1024, regs, memory, arena, records, &transaction, nullptr, &window));
+		EXPECT_EQ_INT((int)transaction.remoteLag, (int)limit);
+		EXPECT_FALSE(transaction.localKept);
+		memory.bytes = original; transaction = {};
+		// PC vs an online opponent 2026-12-24: a replay sampled the pad again and the
+		// ring's version of this record changed. The first version, known from the
+		// ledger, is applied; anything else is still refused.
+		{
+			const u32 base = memory.Word(manager + 28 + 16 * (local - 1)), at = base + sample % 300 * 76;
+			InputPair kept = records;
+			Input first{{0x4000, 0x4000, 0, 0x10, 0x10, 0}, 1}, later{{0, 0, 0, 0, 0, 0}, 1};
+			EXPECT_TRUE(first.ToNormalized(kept[local - 1].data(), 76));
+			for (u32 b = 24; b < 72; ++b) kept[local - 1][b] = (u8)(b * 3);  // Local-only bytes, as captured live.
+			std::array<u8, 76> resampled{};
+			EXPECT_TRUE(later.ToNormalized(resampled.data(), 76));
+			EXPECT_TRUE(memory.WriteBytes(at, resampled.data(), 76));
+			const auto changed = memory.bytes;
+			LocalInputLedger ledger;
+			auto stage = [&](const LocalInputLedger *known) {
+				memory.bytes = changed; transaction = {};
+				return StageShadowInputs("ULUS10466", 32 * 1024 * 1024, regs, memory, arena, kept, &transaction, nullptr, &window, known);
+			};
+			EXPECT_FALSE(stage(nullptr));
+			EXPECT_FALSE(stage(&ledger));  // Never used or sent.
+			Input pinned = first;
+			EXPECT_FALSE(ledger.Pin(sample, &pinned));
+			EXPECT_TRUE(stage(&ledger) && transaction.localKept);
+			for (u32 b = 0; b < 76; ++b) {
+				EXPECT_TRUE(memory.Byte(arena + 112 + (local - 1) * 300 * 76 + sequence % 300 * 76 + b) == kept[local - 1][b]);
+				EXPECT_TRUE(memory.Byte(at + b) == resampled[b]);  // The game's ring is never written.
+			}
+			LocalInputLedger other;
+			pinned = later;
+			EXPECT_FALSE(other.Pin(sample, &pinned));
+			EXPECT_FALSE(stage(&other));  // The kept record is not what was sent.
+			LocalInputLedger neighbour;
+			pinned = first;
+			EXPECT_FALSE(neighbour.Pin(sample + 1, &pinned));
+			EXPECT_FALSE(stage(&neighbour));
+		}
+		memory.bytes = original; transaction = {};
+		if (frames > 4) EXPECT_FALSE(StageShadowInputs("ULUS10466", 32 * 1024 * 1024, regs, memory, arena, records, &transaction, nullptr, &old));
+		memory.bytes = original; transaction = {};
+		memory.Put(manager + 88 + 4 * (2 - local), sequence - limit);
+		EXPECT_FALSE(StageShadowInputs("ULUS10466", 32 * 1024 * 1024, regs, memory, arena, records, &transaction, nullptr, &window));
+		// Stopped at that barrier, the retained records still go out again.
+		ReadinessCut stuck;
+		stuck.localSlot = 1;
+		stuck.slots[0] = {1000, 1000 + lead, 0, 1, true};
+		stuck.slots[1] = {1000, 1000 - (frames + 3), 0, 7, false};
+		NativeRecoverySendPlan plan;
+		EXPECT_TRUE(PlanNativeRecoverySend(stuck, 0, 1000 + lead, 16, &plan, (int)frames - (int)lead, 8, lead));
+		stuck.slots[1].producer = 1000 - (limit + 1);
+		EXPECT_FALSE(PlanNativeRecoverySend(stuck, 0, 1000 + lead, 16, &plan, (int)frames - (int)lead, 8, lead));
 	}
 	// Startup hashes held real samples in canonical player order without
 	// requiring the user to release controls at a KO or losing local analogs.
@@ -13000,6 +13535,70 @@ bool TestRollbackCPUThreadHandover() {
 	return true;
 }
 
+bool TestRollbackFastCores() {
+	using RollbackFastCores::Pick;
+	EXPECT_TRUE(Pick({572, 572, 572, 572, 1024, 1024, 1024, 1024}) == 0xF0);  // Vivo V2036
+	EXPECT_TRUE(Pick({414, 414, 414, 414, 900, 900, 900, 1024}) == 0xF0);     // One faster core on top.
+	EXPECT_TRUE(Pick({250, 250, 250, 250, 780, 780, 780, 1024}) == 0xF0);
+	EXPECT_TRUE(Pick({1024, 1024, 400, 400, 400, 400, 400, 400}) == 0x03);
+	EXPECT_TRUE(Pick({400, 400, 400, 400, 400, 400, 400, 1024}) == 0);        // One fast core: leave it.
+	EXPECT_TRUE(Pick({1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024}) == 0);
+	EXPECT_TRUE(Pick({1500000, 1500000, 1500000, 1500000, 2000000, 2000000, 2000000, 2000000}) == 0);  // Too alike.
+	EXPECT_TRUE(Pick({}) == 0 && Pick({0, 1024, 1024}) == 0);
+	return true;
+}
+
+bool TestRollbackFreezeSide() {
+	using Probe = Tekken6Rollback::FreezeLinkProbe;
+	using Side = Probe::Side;
+	// One stop of `stopMs`, polled every 10 ms, 52 ms ping. The server confirms
+	// `oneWay`-old data unless the link is down between downFrom and downTo.
+	auto tcp = [](int stopMs, int downFrom, int downTo, int pollStall, bool answers) {
+		Probe probe;
+		probe.Start(100.0);
+		uint64_t acked = 5000;
+		uint32_t inflight = 408;  // Three inputs were on their way.
+		for (int ms = 0; ms <= stopMs; ms += 10) {
+			if (ms > 0 && ms < pollStall) continue;
+			if (answers && ms >= 30 && !(ms >= downFrom && ms < downTo) && inflight) { acked += inflight; inflight = 0; }
+			probe.Poll(100.0 + ms / 1000.0, true, acked, inflight, -1);
+		}
+		return probe.Judge(100.0 + stopMs / 1000.0, 52.0);
+	};
+	for (int stop : {110, 250, 420, 700, 1500}) {
+		EXPECT_TRUE(tcp(stop, 0, 0, 0, true) == Side::OTHER_SIDE);
+		EXPECT_TRUE(tcp(stop, 0, stop - 5, 0, true) == Side::THIS_LINK);
+		EXPECT_TRUE(tcp(stop, 0, 0, 0, false) == Side::THIS_LINK);
+		EXPECT_TRUE(tcp(stop, 0, 0, stop * 3 / 4, true) == Side::THIS_DEVICE);
+	}
+	// A reconnect starts its count again: no confirmation by itself.
+	{
+		Probe probe;
+		probe.Start(10.0);
+		probe.Poll(10.0, true, 90000, 300, -1);
+		probe.Poll(10.1, true, 90000, 300, -1);
+		probe.Poll(10.2, true, 28, 0, -1);
+		EXPECT_EQ_INT((int)probe.Confirms(), 0);
+		EXPECT_EQ_INT((int)probe.UnconfirmedMs(), 100);
+	}
+	// UDP relay: a ping answer every 500 ms. Short stops stay unknown.
+	auto udp = [](int stopMs, bool serverAlive) {
+		Probe probe;
+		probe.Start(50.0);
+		for (int ms = 0; ms <= stopMs; ms += 10)
+			probe.Poll(50.0 + ms / 1000.0, false, 0, 0, serverAlive ? (ms + 200) % 500 : ms + 20);
+		return probe.Judge(50.0 + stopMs / 1000.0, 167.0);
+	};
+	EXPECT_TRUE(udp(1200, true) == Side::OTHER_SIDE);
+	EXPECT_TRUE(udp(1200, false) == Side::THIS_LINK);
+	EXPECT_TRUE(udp(150, false) == Side::UNKNOWN);
+	Probe none;
+	none.Start(1.0);
+	for (int i = 1; i <= 30; ++i) none.Poll(1.0 + i * 0.01, false, 0, 0, -1);
+	EXPECT_TRUE(none.Judge(1.3, 50.0) == Side::UNKNOWN);  // Direct UDP: no server to ask.
+	return true;
+}
+
 bool TestRollbackSpikeTimeline() {
 	// v1.0.5 network spike tests: one row per host second, gaps kept.
 	using Log = Tekken6Rollback::PerformanceEventLog;
@@ -13047,6 +13646,77 @@ static bool TrackerRealProtect(void *address, size_t bytes, bool writable) {
 	return ProtectMemoryPages(address, bytes, writable ? (MEM_PROT_READ | MEM_PROT_WRITE) : MEM_PROT_READ);
 }
 
+// v1.0.7 (2026-12-21): VRAM is tracked by a second Tracker with eight mirror
+// views (dirtyViewMask_ is 8 bits). A write through any mirror marks only its
+// block; kernel writes are opened ahead (PrepareHostWrite); a nine-view
+// attach is refused.
+// v1.0.7 (2026-12-21) hot-block pinning: a block written in 4 intervals in a
+// row stays writable (no more faults) and counts as changed in every interval;
+// after 256 intervals every pin is dropped, the block is marked written in the
+// new interval and protected again.
+bool TestRollbackPinnedBlocks() {
+	using namespace RollbackWriteTracker;
+	constexpr size_t BYTES = 64 * 1024, PAGE = 16 * 1024;
+	static std::vector<uint8_t> memory(2 * BYTES + PAGE);
+	uint8_t *base = (uint8_t *)(((uintptr_t)memory.data() + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+	const uint8_t *views[2] = {base, base + BYTES};
+	auto protect = [](void *, size_t, bool) { return true; };
+	Tracker tracker;
+	EXPECT_TRUE(tracker.Attach(views, 2, BYTES, PAGE, protect));
+	uint32_t g = tracker.BeginInterval();
+	for (int i = 0; i < 4; ++i) {
+		EXPECT_TRUE(tracker.OnFault((uintptr_t)views[1] + 2 * PAGE));  // block 2, every interval
+		g = tracker.BeginInterval();
+	}
+	EXPECT_TRUE(tracker.PinnedBlocks() == 1 && tracker.Pins() == 1);
+	const uint32_t pinnedAt = g;
+	// Pinned: always changed, even for checkpoints taken after the last write.
+	for (int i = 0; i < 10; ++i) g = tracker.BeginInterval();
+	EXPECT_TRUE(tracker.Changed(2, g) && tracker.Changed(2, pinnedAt) && !tracker.Changed(1, 1));
+	tracker.PrepareHostWrite(views[0] + 2 * PAGE, 8);  // already open: not counted as a new open
+	EXPECT_TRUE(tracker.Prepares() == 0);
+	// Unpin after 256 intervals: marked in that interval, then tracked normally.
+	uint32_t unpinnedAt = 0;
+	for (int i = 0; i < 300 && !unpinnedAt; ++i) {
+		g = tracker.BeginInterval();
+		if (!tracker.PinnedBlocks()) unpinnedAt = g;
+	}
+	EXPECT_TRUE(unpinnedAt != 0);
+	EXPECT_TRUE(tracker.Changed(2, unpinnedAt) && !tracker.Changed(2, unpinnedAt + 1));
+	g = tracker.BeginInterval();
+	EXPECT_FALSE(tracker.Changed(2, g));
+	EXPECT_TRUE(tracker.OnFault((uintptr_t)views[0] + 2 * PAGE));  // faults again once protected
+	EXPECT_TRUE(tracker.Changed(2, g));
+	tracker.Detach();
+	return true;
+}
+
+bool TestRollbackVramTracker() {
+	using namespace RollbackWriteTracker;
+	constexpr size_t BYTES = 64 * 1024, PAGE = 16 * 1024;
+	static std::vector<uint8_t> memory(9 * BYTES + PAGE);
+	uint8_t *base = (uint8_t *)(((uintptr_t)memory.data() + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+	const uint8_t *views[9];
+	for (int i = 0; i < 9; ++i) views[i] = base + i * BYTES;
+	static int protects = 0;
+	auto protect = [](void *, size_t, bool) { ++protects; return true; };
+	Tracker tracker;
+	EXPECT_FALSE(tracker.Attach(views, 9, BYTES, PAGE, protect));
+	EXPECT_TRUE(tracker.Attach(views, 8, BYTES, PAGE, protect));
+	EXPECT_FALSE(tracker.OnFault((uintptr_t)views[0]));  // not armed before the first interval
+	const uint32_t g1 = tracker.BeginInterval();
+	EXPECT_TRUE(g1 == 1);
+	EXPECT_TRUE(tracker.OnFault((uintptr_t)views[7] + PAGE + 100));  // last mirror, block 1
+	EXPECT_FALSE(tracker.OnFault((uintptr_t)base + 8 * BYTES));      // past the eighth view
+	const uint32_t g2 = tracker.BeginInterval();
+	EXPECT_TRUE(tracker.Changed(1, g1) && !tracker.Changed(0, g1) && !tracker.Changed(2, g1) && !tracker.Changed(1, g2));
+	tracker.PrepareHostWrite(views[3] + 3 * PAGE + 8, 16);
+	EXPECT_TRUE(tracker.Changed(3, g2) && !tracker.Changed(1, g2));
+	tracker.Detach();
+	EXPECT_FALSE(tracker.Attached() || tracker.Armed());
+	return true;
+}
+
 bool TestRollbackWriteTracker() {
 	using RollbackWriteTracker::Tracker;
 	const size_t pageSize = (size_t)GetMemoryProtectPageSize();
@@ -13063,42 +13733,51 @@ bool TestRollbackWriteTracker() {
 		EXPECT_FALSE(tracker.Armed() || tracker.OnFault((uintptr_t)a));
 		g_trackerProtectCalls.clear();
 		EXPECT_EQ_INT((int)tracker.BeginInterval(), 1);
-		EXPECT_TRUE(tracker.Armed() && g_trackerProtectCalls.size() == 2 && !std::get<2>(g_trackerProtectCalls[0]));
-		// A write through the second view marks the shared page and opens it in both views.
+		EXPECT_TRUE(tracker.Armed() && g_trackerProtectCalls.size() == 2 && !std::get<2>(g_trackerProtectCalls[0]) &&
+			std::get<1>(g_trackerProtectCalls[0]) == bytes);
+		// A write through the second view marks the shared page and opens it in that view only (R23).
 		g_trackerProtectCalls.clear();
 		EXPECT_TRUE(tracker.OnFault((uintptr_t)(b + pageSize + 5)));
-		EXPECT_TRUE(g_trackerProtectCalls.size() == 2 && std::get<2>(g_trackerProtectCalls[0]) &&
-			std::get<0>(g_trackerProtectCalls[0]) == (uintptr_t)(a + pageSize) && std::get<0>(g_trackerProtectCalls[1]) == (uintptr_t)(b + pageSize));
+		EXPECT_TRUE(g_trackerProtectCalls.size() == 1 && std::get<2>(g_trackerProtectCalls[0]) &&
+			std::get<0>(g_trackerProtectCalls[0]) == (uintptr_t)(b + pageSize) && std::get<1>(g_trackerProtectCalls[0]) == pageSize);
 		EXPECT_TRUE(tracker.Changed(1, 1) && !tracker.Changed(0, 1) && !tracker.Changed(2, 1));
 		EXPECT_FALSE(tracker.OnFault((uintptr_t)(a + bytes)));  // outside the state
+		// The next interval re-protects only what was opened: page 1 in the second view.
+		g_trackerProtectCalls.clear();
 		EXPECT_EQ_INT((int)tracker.BeginInterval(), 2);
+		EXPECT_TRUE(g_trackerProtectCalls.size() == 1 && !std::get<2>(g_trackerProtectCalls[0]) &&
+			std::get<0>(g_trackerProtectCalls[0]) == (uintptr_t)(b + pageSize) && std::get<1>(g_trackerProtectCalls[0]) == pageSize);
 		// Kernel-write preparation marks every page of the range, in the current interval.
+		g_trackerProtectCalls.clear();
 		tracker.PrepareHostWrite(a + pageSize * 2 - 1, 2);
+		EXPECT_TRUE(g_trackerProtectCalls.size() == 2 && tracker.Prepares() == 2);
 		EXPECT_TRUE(tracker.PageGeneration(1) == 2 && tracker.PageGeneration(2) == 2 && tracker.PageGeneration(3) == 0);
 		EXPECT_TRUE(tracker.Changed(1, 1) && tracker.Changed(2, 2) && !tracker.Changed(1, 3));
 		// Kernel preparation of a page already open in this interval: no protect calls.
 		g_trackerProtectCalls.clear();
 		tracker.PrepareHostWrite(a + pageSize * 2, 4);
 		EXPECT_TRUE(g_trackerProtectCalls.empty());
-		// A marker write makes its page a permanent marker page: opened once in
-		// both views, always changed, and left out of later protection.
+		// v1.0.7: a marker write is tracked like a kernel write: its page is opened
+		// once in the written view and changed in this interval only.
 		uint32_t *marker = (uint32_t *)(a + pageSize * 3);
 		tracker.MarkerWrite32(marker, 0x12345678);
-		EXPECT_TRUE(*marker == 0x12345678 && g_trackerProtectCalls.size() == 2 && std::get<2>(g_trackerProtectCalls[0]) &&
-			tracker.MarkerPages() == 1 && tracker.PageGeneration(3) == 0 && tracker.Changed(3, 100));
+		EXPECT_TRUE(*marker == 0x12345678 && g_trackerProtectCalls.size() == 1 && std::get<2>(g_trackerProtectCalls[0]) &&
+			std::get<0>(g_trackerProtectCalls[0]) == (uintptr_t)(a + pageSize * 3));
+		EXPECT_TRUE(tracker.MarkerOpens() == 1 && tracker.PageGeneration(3) == 2 && tracker.Changed(3, 2) && !tracker.Changed(3, 3));
 		g_trackerProtectCalls.clear();
 		tracker.MarkerWrite32(marker, 7);  // same page again: nothing to do
-		EXPECT_TRUE(*marker == 7 && g_trackerProtectCalls.empty() && tracker.MarkerPages() == 1);
-		// The next interval protects pages 0-2 only: one run per view.
-		EXPECT_EQ_INT((int)tracker.BeginInterval(), 3);
-		EXPECT_TRUE(g_trackerProtectCalls.size() == 2 && std::get<1>(g_trackerProtectCalls[0]) == pageSize * 3 &&
-			std::get<0>(g_trackerProtectCalls[1]) == (uintptr_t)b);
-		// A marker page in the middle splits the run.
-		tracker.MarkerWrite32((uint32_t *)(a + pageSize), 1);
+		EXPECT_TRUE(*marker == 7 && g_trackerProtectCalls.empty() && tracker.MarkerOpens() == 1);
+		tracker.MarkerWrite32((uint32_t *)(b + pageSize * 3 + 8), 9);  // the same page through the other view
+		EXPECT_TRUE(g_trackerProtectCalls.size() == 1 && std::get<0>(g_trackerProtectCalls[0]) == (uintptr_t)(b + pageSize * 3) &&
+			tracker.MarkerOpens() == 2 && tracker.Prepares() == 2);
+		// The next interval re-protects pages 1-3 of the first view (one run) and page 3
+		// of the second; afterwards the marker page no longer counts as changed.
 		g_trackerProtectCalls.clear();
-		EXPECT_EQ_INT((int)tracker.BeginInterval(), 4);
-		EXPECT_TRUE(g_trackerProtectCalls.size() == 4 && std::get<1>(g_trackerProtectCalls[0]) == pageSize &&
-			std::get<0>(g_trackerProtectCalls[1]) == (uintptr_t)(a + pageSize * 2) && std::get<1>(g_trackerProtectCalls[1]) == pageSize);
+		EXPECT_EQ_INT((int)tracker.BeginInterval(), 3);
+		EXPECT_TRUE(g_trackerProtectCalls.size() == 2 &&
+			std::get<0>(g_trackerProtectCalls[0]) == (uintptr_t)(a + pageSize) && std::get<1>(g_trackerProtectCalls[0]) == pageSize * 3 &&
+			std::get<0>(g_trackerProtectCalls[1]) == (uintptr_t)(b + pageSize * 3) && std::get<1>(g_trackerProtectCalls[1]) == pageSize);
+		EXPECT_TRUE(!tracker.Changed(3, 3) && !tracker.Changed(1, 3));
 		g_trackerProtectCalls.clear();
 		tracker.Detach();
 		EXPECT_TRUE(!tracker.Attached() && !tracker.Armed() && g_trackerProtectCalls.size() == 2 && std::get<2>(g_trackerProtectCalls[0]));
@@ -13118,24 +13797,25 @@ bool TestRollbackWriteTracker() {
 		page2[4] = 0xA5;  // same page: no second fault
 		EXPECT_TRUE(page2[3] == 0x5A && page2[4] == 0xA5 && tracker.Faults() == 1);
 		EXPECT_TRUE(tracker.Changed(2, generation) && !tracker.Changed(1, generation) && !tracker.Changed(3, generation));
-		// A marker write opens its page for good: no fault, and the page always
-		// counts as changed (later writes need no fault to be copied).
+		// A marker write opens its page without a fault; later writes there this
+		// interval need none either.
 		tracker.MarkerWrite32((uint32_t *)(a + pageSize), 0xCAFEF00D);
 		EXPECT_TRUE(*(volatile uint32_t *)(a + pageSize) == 0xCAFEF00D && tracker.Changed(1, generation) && tracker.Faults() == 1);
 		volatile uint8_t *page1 = a + pageSize;
 		page1[100] = 1;
 		EXPECT_TRUE(tracker.Faults() == 1);
-		// Next interval: every other page read-only again.
+		// Next interval: every page read-only again, the marker page too (v1.0.7).
 		const uint32_t next = tracker.BeginInterval();
+		EXPECT_TRUE(!tracker.Changed(1, next) && !tracker.Changed(2, next));
 		page2[3] = 0x11;
 		page1[101] = 2;
-		EXPECT_TRUE(tracker.Faults() == 2 && tracker.PageGeneration(2) == next && tracker.Changed(1, next + 5));
+		EXPECT_TRUE(tracker.Faults() == 3 && tracker.PageGeneration(2) == next && tracker.PageGeneration(1) == next);
 		volatile uint8_t *page3 = a + pageSize * 3;
 		page3[0] = 5;
-		EXPECT_TRUE(tracker.Faults() == 3 && tracker.PageGeneration(3) == next);
+		EXPECT_TRUE(tracker.Faults() == 4 && tracker.PageGeneration(3) == next);
 		tracker.Detach();
 		a[0] = 9;  // writable again without the tracker
-		EXPECT_TRUE(a[0] == 9 && tracker.Faults() == 3);
+		EXPECT_TRUE(a[0] == 9 && tracker.Faults() == 4);
 		UninstallExceptionHandler();
 		g_faultTestTracker = nullptr;
 	}
@@ -13221,6 +13901,17 @@ bool TestRollbackWriteTracker() {
 			memcpy(&ram[8], &tag, 4);  // a kept tag over the root's own instruction
 			EXPECT_TRUE(info.MatchesIgnoringKeptTags(clean.data(), ram.data(), 0x08000000 + (u32)B + 256, 64));
 			EXPECT_FALSE(info.MatchesIgnoringKeptTags(clean.data(), ram.data(), 0x08000000 + 2 * (u32)B + 256, 64));  // block 2 is rewritten
+			{
+				// v1.0.7: an untouched block (mark 0: not written since the checkpoint,
+				// so not compared) may hold tags too; each must sit over the root's word.
+				std::vector<uint8_t> clean0(64), ram0;
+				memcpy(clean0.data(), &rootImage[256], 64);
+				ram0 = clean0;
+				memcpy(&ram0[8], &tag, 4);
+				EXPECT_TRUE(info.MatchesIgnoringKeptTags(clean0.data(), ram0.data(), 0x08000000 + 256, 64));
+				clean0[8] ^= 1;  // the tag hides an instruction other than the cached one
+				EXPECT_FALSE(info.MatchesIgnoringKeptTags(clean0.data(), ram0.data(), 0x08000000 + 256, 64));
+			}
 			std::vector<uint8_t> changed = clean;
 			changed[12] ^= 1;  // the cached code differs from the root under no tag
 			EXPECT_FALSE(info.MatchesIgnoringKeptTags(changed.data(), ram.data(), 0x08000000 + (u32)B + 256, 64));
@@ -13318,7 +14009,9 @@ bool TestRollbackRamTracking() {
 		tracker.Detach();
 		UninstallExceptionHandler();
 		g_faultTestTracker = nullptr;
-		EXPECT_TRUE(written && faultsOneBlock == (block > 4096 ? 1u : 2u) && tracker.Faults() == faultsOneBlock + 2);
+		// R23: a fault opens only the mirror it came through, so the second write
+		// (another mirror) faults once more even inside the same block.
+		EXPECT_TRUE(written && faultsOneBlock == 2u && tracker.Faults() == faultsOneBlock + 2);
 		EXPECT_TRUE(tracker.Changed(7, generation) && tracker.Changed(8, generation) && !tracker.Changed(6, generation) &&
 			tracker.Changed(Memory::RAM_VIEW_BYTES / block, generation) && tracker.PageSize() == block && tracker.Pages() == bytes / block);
 	}
@@ -13364,18 +14057,18 @@ bool TestRollbackSoftPacing() {
 	// A two-frame blip at seven (33 ms) is filtered out.
 	run(7, 2);
 	EXPECT_TRUE(run(6, 60) == 1.0 && pacer.PacedFrames() == 0);
-	// Held at seven: slows to 1.2 within about a third of a second.
+	// Held at seven: slows to MaxFactor within about a third of a second.
 	run(7, 20);
-	EXPECT_TRUE(pacer.Factor() > 1.15);
-	EXPECT_TRUE(std::fabs(run(7, 120) - 1.2) < 0.002);
+	EXPECT_TRUE(pacer.Factor() > 1.05);
+	EXPECT_TRUE(std::fabs(run(7, 120) - Pacer::MaxFactor) < 0.002);
 	EXPECT_TRUE(run(12, 120) <= Pacer::MaxFactor + 1e-9);
 	// A correction (lead -1) keeps the factor.
-	EXPECT_TRUE(std::fabs(run(-1, 5) - 1.2) < 0.002);
+	EXPECT_TRUE(std::fabs(run(-1, 5) - Pacer::MaxFactor) < 0.002);
 	// Back to full speed within about a tenth of a second.
 	run(0, 8);
 	EXPECT_TRUE(pacer.Factor() < 1.02);
 	EXPECT_TRUE(run(2, 60) == 1.0);
-	EXPECT_TRUE(pacer.MaxFactorSeen() <= 1.2 + 1e-9 && pacer.PacedFrames() > 0);
+	EXPECT_TRUE(pacer.MaxFactorSeen() <= Pacer::MaxFactor + 1e-9 && pacer.PacedFrames() > 0);
 	// Off (or not live) is always full speed, at once.
 	run(7, 60);
 	t += 1.0 / 60.0;
@@ -13383,6 +14076,783 @@ bool TestRollbackSoftPacing() {
 	// Very small windows are never paced.
 	Pacer small;
 	EXPECT_TRUE(small.Update(1.0, 2, 2, true) == 1.0 && small.Update(2.0, 2, 2, true) == 1.0);
+	return true;
+}
+
+bool TestRollbackNeonHighPing() {
+	using namespace Tekken6Rollback;
+	const double step = 1.001 / 60.0;
+	// 1 & 6: DevicePerfMonitor must judge clean CPU work only — never demote a fast
+	// PC to SLOW/VERY_SLOW when network/host waits stretch wall-clock flip intervals.
+	{
+		DevicePerfMonitor mon;
+		double t = 10.0;
+		for (int i = 0; i < DevicePerfMonitor::WindowFrames + 5; ++i) {
+			t += 0.032;  // 31 FPS wall clock from network/host waits
+			mon.OnFrame(true, 5.2, t, step, false, 1);  // 5.2 ms clean CPU work
+		}
+		const auto snap = mon.Read(t);
+		EXPECT_TRUE(snap.valid);
+		EXPECT_EQ_INT((int)snap.tier, (int)DevicePerfTier::FAST);
+		EXPECT_TRUE(snap.capFps == DevicePerfMonitor::FullSpeed);
+		EXPECT_TRUE(snap.p90WorkMs < 6.0);
+	}
+	// Genuinely slow CPU devices still classify as SLOW and VERY_SLOW accurately.
+	{
+		DevicePerfMonitor slowMon;
+		double t = 10.0;
+		for (int i = 0; i < DevicePerfMonitor::WindowFrames + 5; ++i) {
+			t += 0.017;
+			slowMon.OnFrame(true, 15.5, t, step, false, 1);
+		}
+		const auto snap = slowMon.Read(t);
+		EXPECT_TRUE(snap.valid);
+		EXPECT_EQ_INT((int)snap.tier, (int)DevicePerfTier::SLOW);
+
+		DevicePerfMonitor verySlowMon;
+		t = 10.0;
+		for (int i = 0; i < DevicePerfMonitor::WindowFrames + 5; ++i) {
+			t += 0.022;
+			verySlowMon.OnFrame(true, 21.5, t, step, false, 1);
+		}
+		const auto vsSnap = verySlowMon.Read(t);
+		EXPECT_TRUE(vsSnap.valid);
+		EXPECT_EQ_INT((int)vsSnap.tier, (int)DevicePerfTier::VERY_SLOW);
+		EXPECT_TRUE(vsSnap.capFps < 52.0);
+	}
+	// LocalPaceMeter with clean workMs: never drops PaceReport FPS on network waits,
+	// while still reporting true capability FPS for genuinely CPU-bound devices.
+	{
+		LocalPaceMeter fastMeter;
+		double t = 1.0;
+		for (int i = 0; i < 180; ++i) {
+			t += 0.035;
+			fastMeter.OnFrame(true, t, step, false, 6.0);
+		}
+		EXPECT_TRUE(fastMeter.CapabilityFps() == LocalPaceMeter::FullSpeed);
+
+		LocalPaceMeter slowMeter;
+		t = 1.0;
+		for (int i = 0; i < 180; ++i) {
+			t += 0.022;
+			slowMeter.OnFrame(true, t, step, false, 22.0);
+		}
+		EXPECT_TRUE(slowMeter.CapabilityFps() < 48.0);
+	}
+	// 3: Pre-R1 multi-nonce probe ring matches RTT >= 150 ms replies arriving after
+	// subsequent pings are sent, deduplicates redundant echoes, and selects ping-based
+	// Round 1 delay while respecting profile caps (Response=2F, Standard=3F, Fluidity=4F).
+	{
+		PreProbeTracker tracker;
+		NetConditionMeter meter;
+		tracker.RecordSent(1, 100.000);
+		tracker.RecordSent(2, 100.150);  // Sent before nonce 1's 180 ms reply arrives!
+		double rtt = 0.0;
+		EXPECT_TRUE(tracker.MatchReply(1, 100.180, &rtt));
+		EXPECT_TRUE(std::fabs(rtt - 180.0) < 0.1);
+		meter.AddRtt(rtt);
+		// Duplicate PONG on redundant control channel is ignored.
+		EXPECT_FALSE(tracker.MatchReply(1, 100.185, &rtt));
+		tracker.RecordSent(3, 100.300);
+		EXPECT_TRUE(tracker.MatchReply(2, 100.330, &rtt));
+		EXPECT_TRUE(std::fabs(rtt - 180.0) < 0.1);
+		meter.AddRtt(rtt);
+		EXPECT_EQ_INT((int)meter.Samples(), 2);
+
+		DelayControllerInputs in;
+		in.netValid = meter.HasSamples();
+		in.rttMs = meter.RttMs();
+		in.jitterMs = meter.JitterMs();
+		in.maxFrames = MAX_AUTO_DELAY_FRAMES;
+
+		in.profile = RollbackProfile::RESPONSE;
+		EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 2);  // Ping-based 2F (capped by Response)
+		in.profile = RollbackProfile::STANDARD;
+		EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 3);  // Ping-based 3F (capped by Standard)
+		in.profile = RollbackProfile::FLUIDITY;
+		EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 4);  // Ping-based 4F (capped by Fluidity)
+
+		// Low ping still starts at 1F for Response/Standard.
+		in.rttMs = 20.0;
+		in.profile = RollbackProfile::RESPONSE;
+		EXPECT_EQ_INT(RecommendRelayDelayFrames(in), 1);
+	}
+	// 1: FrameTiming::NoteSkippedFrame resets frameStart_ and marks polluted so thinned
+	// frames never create multi-frame 30-60 ms workMs spikes on the next present.
+	{
+		FrameTiming timing;
+		timing.PostSubmit(false);
+		timing.PostPresent();
+		timing.NoteSkippedFrame();
+		EXPECT_TRUE(timing.LastWorkWasPolluted());
+		timing.PostSubmit(false);
+		timing.PostPresent();
+		EXPECT_FALSE(timing.LastWorkWasPolluted());
+		EXPECT_TRUE(timing.CurrentWorkMs() < 20.0);
+	}
+	return true;
+}
+
+// v1.0.7 (2026-12-22): a UDP (ENet) relay session survives brief socket errors.
+// Each one used to reconnect the relay in the middle of a fight.
+bool TestRelayEnetSocketErrors() {
+#ifdef _WIN32
+	const int unreachable = WSAENETUNREACH, badSocket = WSAENOTSOCK;
+#else
+	const int unreachable = ENETUNREACH, badSocket = EBADF;
+#endif
+	EXPECT_FALSE(enet_should_give_up(10.0, 10.0, unreachable));
+	EXPECT_FALSE(enet_should_give_up(10.0, 12.9, unreachable));
+	EXPECT_TRUE(enet_should_give_up(10.0, 13.1, unreachable));
+	EXPECT_FALSE(enet_should_give_up(0.0, 100.0, unreachable));
+	EXPECT_TRUE(enet_should_give_up(10.0, 10.0, badSocket));
+
+	// A tiny relay on this machine: counts connections and datagrams, and sends
+	// every datagram back.
+	struct Relay {
+		ENetHost *host = nullptr;
+		std::atomic<bool> running{false};
+		std::atomic<int> connects{0}, inits{0}, datagrams{0};
+		std::thread thread;
+		void *session = nullptr;
+		bool enabled = false;
+		void Run() {
+			while (running.load()) {
+				ENetEvent event;
+				while (enet_host_service(host, &event, 0) > 0) {
+					if (event.type == ENET_EVENT_TYPE_CONNECT) ++connects;
+					if (event.type != ENET_EVENT_TYPE_RECEIVE) continue;
+					if (event.packet->dataLength == sizeof(aemu_postoffice_init)) {
+						++inits;
+						enet_packet_destroy(event.packet);
+					} else {
+						++datagrams;
+						if (enet_peer_send(event.peer, 0, event.packet) != 0) enet_packet_destroy(event.packet);
+					}
+				}
+				aemu_post_office_pump_enet();
+				sleep_ms(1, "test-relay");
+			}
+		}
+		~Relay() {
+			enet_test_fail_service(0, 0);
+			if (session) pdp_delete(session);
+			running.store(false);
+			if (thread.joinable()) thread.join();
+			if (host) enet_host_destroy(host);
+			if (enabled) aemu_post_office_enable_enet(false);
+			aemu_post_office_set_pdp_revive(false);
+		}
+	} relay;
+	aemu_post_office_init();
+	EXPECT_EQ_INT(aemu_post_office_enable_enet(true), 0);
+	relay.enabled = true;
+	aemu_post_office_set_pdp_revive(true);
+	ENetAddress any{};
+	any.host = ENET_HOST_ANY;
+	relay.host = enet_host_create(&any, 4, 1, 0, 0);
+	EXPECT_TRUE(relay.host != nullptr);
+	EXPECT_EQ_INT(enet_socket_get_address(relay.host->socket, &any), 0);
+	relay.running.store(true);
+	relay.thread = std::thread([&relay] { relay.Run(); });
+	const aemu_post_office_sock_addr server{htonl(INADDR_LOOPBACK), htons(any.port)};
+	const char mac[6] = {2, 4, 6, 8, 10, 18};
+	int state = -1;
+	relay.session = pdp_create_v4_transport(&server, mac, 10007, true, false, &state);
+	EXPECT_TRUE(relay.session != nullptr && state == AEMU_POSTOFFICE_CLIENT_OK && aemu_post_office_pdp_is_enet(relay.session));
+	auto until = [](double seconds, const std::function<bool()> &done) {
+		const double end = time_now_d() + seconds;
+		while (!done()) { if (time_now_d() >= end) return false; sleep_ms(2, "test-until"); }
+		return true;
+	};
+	auto echoed = [&](char tag) {
+		if (pdp_send_ex(relay.session, mac, 10007, &tag, 1, true, false) != AEMU_POSTOFFICE_CLIENT_OK) return false;
+		return until(2.0, [&] {
+			char from[8], data[64]; int port = 0, size = sizeof(data);
+			return pdp_recv(relay.session, from, &port, data, &size, true) == AEMU_POSTOFFICE_CLIENT_OK && size == 1 && data[0] == tag;
+		});
+	};
+	EXPECT_TRUE(until(2.0, [&] { return relay.inits.load() == 1; }));
+	EXPECT_TRUE(echoed('a'));
+
+	const unsigned revives = aemu_post_office_pdp_revives();
+	struct aemu_post_office_link_health before{}, after{};
+	aemu_post_office_link_health(&before);
+	// Bursts of failing calls, as on a Wi-Fi hiccup: same connection, data flows on.
+	for (char tag = 'b'; tag < 'g'; ++tag) {
+		enet_test_fail_service(40, unreachable);
+		EXPECT_TRUE(echoed(tag));
+		EXPECT_FALSE(pdp_is_dead(relay.session));
+	}
+	aemu_post_office_link_health(&after);
+	EXPECT_EQ_INT((int)(after.service_errors - before.service_errors), 200);
+	EXPECT_TRUE(after.last_error == unreachable && after.given_up == before.given_up);
+	EXPECT_TRUE(aemu_post_office_pdp_revives() == revives && relay.connects.load() == 1);
+
+	// Nothing works for three seconds: the connection is given up and the session
+	// reconnects, as before.
+	enet_test_fail_service(INT_MAX, unreachable);
+	EXPECT_TRUE(until(5.0, [&] { aemu_post_office_link_health(&after); return after.given_up > before.given_up; }));
+	enet_test_fail_service(0, 0);
+	EXPECT_FALSE(pdp_is_dead(relay.session));
+	EXPECT_EQ_INT((int)(aemu_post_office_pdp_revives() - revives), 1);
+	// The relay sees the new connection a moment after the client does.
+	EXPECT_TRUE(until(2.0, [&] { return relay.connects.load() == 2; }));
+	aemu_post_office_link_health(&after);
+	EXPECT_EQ_INT((int)(after.revives_receive - before.revives_receive), 1);
+	EXPECT_TRUE(echoed('z'));
+	return true;
+}
+
+// The control channel reconnects in the background, never through the library's
+// blocking revive, and not in a tight loop when the relay keeps closing it.
+bool TestRelayControlBackgroundReconnect() {
+	using HostSocket = decltype(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+	struct Fixture {
+		HostSocket listener = INVALID_SOCKET;
+		bool network = false;
+		~Fixture() {
+			aemu_post_office_set_pdp_revive(false);
+			if (listener != INVALID_SOCKET) closesocket(listener);
+#ifdef _WIN32
+			if (network) WSACleanup();
+#endif
+		}
+	} f;
+#ifdef _WIN32
+	WSADATA data{};
+	EXPECT_EQ_INT(WSAStartup(MAKEWORD(2, 2), &data), 0);
+	f.network = true;
+#endif
+	f.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	EXPECT_EQ_INT(bind(f.listener, (sockaddr *)&address, sizeof(address)), 0);
+	socklen_t length = sizeof(address);
+	EXPECT_EQ_INT(getsockname(f.listener, (sockaddr *)&address, &length), 0);
+	EXPECT_EQ_INT(listen(f.listener, 4), 0);
+	aemu_post_office_init();
+	aemu_post_office_set_pdp_revive(true);
+	const unsigned revives = aemu_post_office_pdp_revives();
+	GGPORollback::RelayControlChannel channel;
+	EXPECT_TRUE(channel.Open(address.sin_addr.s_addr, address.sin_port, {2, 4, 6, 8, 10, 20}, 62982, {2, 4, 6, 8, 10, 22}, 62982, {1, 2, 3}, 7));
+	double lastReconnect = 0.0;
+	for (int round = 0; round < 3; ++round) {
+		const HostSocket conn = accept(f.listener, nullptr, nullptr);
+		EXPECT_TRUE(conn != INVALID_SOCKET);
+		closesocket(conn);  // The relay drops it.
+		const double end = time_now_d() + 4.0;
+		while (channel.IsOpen() && time_now_d() < end) sleep_ms(1, "test-control");
+		EXPECT_FALSE(channel.IsOpen());
+		while (!channel.IsOpen() && time_now_d() < end) {
+			EXPECT_TRUE(channel.MaintainConnection());
+			sleep_ms(1, "test-control");
+		}
+		EXPECT_TRUE(channel.IsOpen());
+		if (round > 0) EXPECT_TRUE(time_now_d() - lastReconnect >= 0.9);
+		lastReconnect = time_now_d();
+	}
+	EXPECT_TRUE(aemu_post_office_pdp_revives() == revives);
+	return true;
+}
+
+// Early inputs: strict wire format, and a two-player run over a 3-frame link. The
+// game's own packet leaves every second frame; early messages (some lost, some
+// twice) must give the same match with clearly fewer and shallower rollbacks.
+bool TestRollbackEarlyInputs() {
+	using namespace GGPORollback;
+	using Tekken6Rollback::Input;
+	EarlyInputMessage message;
+	message.session[0] = 9; message.roundEpoch = 3; message.firstSequence = 60; message.slot = 2;
+	message.batch.tag = 7; message.batch.count = 3; message.batch.sequence = 200;
+	for (uint32_t i = 0; i < 3; ++i) { message.batch.inputs[i].words = {1 + i, 2, 3, 4, 5, 6}; message.batch.inputs[i].auxiliary = i & 1; }
+	EarlyInputMessage::Packet packet;
+	EXPECT_TRUE(message.Encode(&packet));
+	EarlyInputMessage parsed;
+	EXPECT_TRUE(EarlyInputMessage::Decode(packet.data(), packet.size(), &parsed));
+	EXPECT_TRUE(parsed.session == message.session && parsed.roundEpoch == 3 && parsed.firstSequence == 60 && parsed.slot == 2 &&
+		parsed.batch.sequence == 200 && parsed.batch.count == 3 && parsed.batch.tag == 7 && parsed.batch.inputs[2] == message.batch.inputs[2]);
+	EXPECT_FALSE(EarlyInputMessage::Decode(packet.data(), packet.size() - 1, &parsed));
+	for (size_t at : {size_t(0), size_t(4), size_t(5), size_t(6), size_t(33), size_t(35), packet.size() - 1}) {
+		auto bad = packet; bad[at] ^= 0x40;
+		EXPECT_FALSE(EarlyInputMessage::Decode(bad.data(), bad.size(), &parsed));
+	}
+	message.batch.count = 5;
+	EXPECT_FALSE(message.Encode(&packet));
+	for (size_t other : {size_t(RoundTailInputMessage::BYTES), size_t(RelayHandshakeMessage::BYTES), size_t(RelayStartOffer::BYTES),
+		size_t(DelayCompletionMessage::BYTES), Tekken6Rollback::PaceReport::BYTES, Tekken6Rollback::PingMessage::BYTES,
+		Tekken6Rollback::DevicePerfMessage::BYTES}) EXPECT_TRUE(EarlyInputMessage::BYTES != other);
+
+	static constexpr int FRAMES = 900, LINK = 3;
+	const uint32_t first = 0xFFFFFF00U;  // Sequences wrap during the run.
+	auto pressed = [](int player, int frame) {
+		Input input;  // A new button every 3-7 frames.
+		input.words[0] = (uint32_t)((frame + player * 2) / (player ? 7 : 3)) * 0x9E3779B1U;
+		input.words[3] = input.words[0] >> 7; input.auxiliary = (input.words[0] >> 5) & 1;
+		// Like the game: every new button also carries its press and first repeat.
+		if ((frame + player * 2) % (player ? 7 : 3) == 0) {
+			input.words[1] = input.words[2] = input.words[0];
+			input.words[4] = input.words[5] = input.words[3];
+		}
+		return input;
+	};
+	struct Player {
+		std::vector<Inputs> applied = std::vector<Inputs>(FRAMES + 32);
+		int frame = 0;
+		uint64_t replayed = 0;
+		std::unique_ptr<Session> session;
+	};
+	struct Result { uint64_t corrections = 0, replayed = 0; std::vector<Inputs> applied; bool ok = false; };
+	auto play = [&](bool early) {
+		Result result;
+		Player players[2];
+		for (int p = 0; p < 2; ++p) {
+			auto &me = players[p];
+			Callbacks callbacks;
+			callbacks.save = [&me](int frame, std::vector<uint8_t> &token) { token.resize(4); memcpy(token.data(), &frame, 4); return true; };
+			callbacks.load = [&me](const std::vector<uint8_t> &token) { memcpy(&me.frame, token.data(), 4); return true; };
+			callbacks.advance = [&me](const Inputs &inputs, bool replay) { me.applied[me.frame++] = inputs; me.replayed += replay; return true; };
+			me.session = std::make_unique<Session>(GGPORollback::Config{"ULUS10466", first, p + 1, 8, 1}, callbacks);
+			if (!me.session->SeedNativeDelay()) return result;
+		}
+		struct Wire { int at, to; uint32_t sequence; std::vector<Input> inputs; };
+		std::deque<Wire> wires;
+		uint32_t dice = 12345;
+		for (int frame = 0; frame < FRAMES + LINK + 2; ++frame) {
+			for (auto it = wires.begin(); it != wires.end();) {
+				if (it->at > frame) { ++it; continue; }
+				for (size_t i = 0; i < it->inputs.size(); ++i) {
+					Record record;
+					if (!it->inputs[i].ToNormalized(record.data(), record.size())) return result;
+					const auto got = players[it->to].session->ReceiveNativeSample(it->sequence + (uint32_t)i, record);
+					if (got == ReceiveResult::Faulted || got == ReceiveResult::Invalid) return result;
+				}
+				it = wires.erase(it);
+			}
+			for (int p = 0; p < 2; ++p) {
+				if (frame >= FRAMES) { if (!players[p].session->Correct()) return result; continue; }
+				Record local;
+				pressed(p, frame).ToNormalized(local.data(), local.size());
+				if (players[p].session->Step(local) != StepResult::Advanced) return result;
+				auto send = [&](int count, int delay) {
+					Wire wire{frame + delay, 1 - p, 0, {}};
+					const int from = std::max(0, frame - count + 1);
+					wire.sequence = first + (uint32_t)from;
+					for (int f = from; f <= frame; ++f) wire.inputs.push_back(pressed(p, f));
+					wires.push_back(wire);
+				};
+				if ((frame & 1) == p || frame == FRAMES - 1) send(8, LINK);  // The game's own packet.
+				if (early) {
+					dice = dice * 1664525U + 1013904223U;
+					if ((dice >> 24) >= 40) send(4, LINK);       // ~16% lost.
+					if ((dice >> 24) >= 240) send(4, LINK + 2);  // A late duplicate.
+				}
+			}
+		}
+		for (auto &me : players) {
+			if (me.session->GetStats().faulted || me.frame != FRAMES) return result;
+			result.corrections += me.session->GetStats().corrections; result.replayed += me.replayed;
+		}
+		if (players[0].applied != players[1].applied) return result;
+		result.applied = players[0].applied; result.ok = true;
+		return result;
+	};
+	const auto stock = play(false), early = play(true);
+	EXPECT_TRUE(stock.ok && early.ok);
+	EXPECT_TRUE(stock.applied == early.applied);  // Exactly the same match.
+	const bool fewer = stock.corrections > 100 && early.replayed * 100 < stock.replayed * 88;
+	if (!fewer) printf("rollbacks %d -> %d, replayed frames %d -> %d\n", (int)stock.corrections, (int)early.corrections, (int)stock.replayed, (int)early.replayed);
+	EXPECT_TRUE(fewer);
+	return true;
+}
+
+// Held buttons. The inputs come from a copy of the game's own pad update
+// (0x088AB114-0x088AB20C), two real sessions play them over a link, and the
+// opponent may only roll back for real changes, not for the game's repeats.
+bool TestRollbackHeldInputs() {
+	using namespace Tekken6Rollback;
+	struct Pad {  // One group: held, previous held and a signed timer per button.
+		uint32_t previous = 0; int32_t timer[32]{};
+		void Update(uint32_t held, uint32_t *words) {
+			const uint32_t pressed = held & ~previous;
+			uint32_t repeat = 0;
+			previous = held;
+			for (int bit = 0; bit < 32; ++bit) {
+				const uint32_t mask = 1u << bit;
+				if (pressed & mask) { timer[bit] = 20; repeat |= mask; }
+				else if (!(held & mask)) timer[bit] = 20;
+				else if (--timer[bit] <= 0) { timer[bit] = 6; repeat |= mask; }
+			}
+			words[0] = held; words[1] = pressed; words[2] = repeat;
+		}
+	};
+	static constexpr int FRAMES = 1800, LINK = 5;
+	struct Script { std::vector<Input> inputs; int changes = 0, repeats = 0; };
+	// hold: average length in frames; skip: the game now and then loses a sample.
+	auto script = [](uint32_t seed, int hold, bool skip) {
+		Script out;
+		Pad raw, mapped;
+		uint32_t dice = seed, direction = 0, button = 0, last = 0;
+		auto roll = [&](uint32_t n) { dice ^= dice << 13; dice ^= dice >> 17; dice ^= dice << 5; return dice % n; };
+		for (int frame = 0; frame < FRAMES; ++frame) {
+			if (roll(hold) == 0) direction = roll(3) ? 0x10u << roll(4) : 0;
+			if (roll(hold) == 0) button = roll(2) ? 0x1000u << roll(4) : 0;
+			for (int pass = skip && roll(40) == 0 ? 2 : 1; pass > 0; --pass) {
+				Input input;
+				raw.Update(direction | button, &input.words[0]);
+				mapped.Update((button >> 12) | (direction << 16), &input.words[3]);
+				if (pass > 1) continue;
+				const uint32_t held = direction | button;
+				if (held != last) ++out.changes;
+				else if (input.words[2] | input.words[5]) ++out.repeats;
+				last = held;
+				out.inputs.push_back(input);
+			}
+		}
+		return out;
+	};
+	struct Result { bool ok = false; int corrections[2]{}; };
+	auto play = [&](const Script (&scripts)[2]) {
+		Result result;
+		struct Side { std::vector<GGPORollback::Inputs> applied = std::vector<GGPORollback::Inputs>(FRAMES + 16); int frame = 0; std::unique_ptr<GGPORollback::Session> session; } sides[2];
+		for (int p = 0; p < 2; ++p) {
+			auto &me = sides[p];
+			GGPORollback::Callbacks callbacks;
+			callbacks.save = [](int frame, std::vector<uint8_t> &token) { token.resize(4); memcpy(token.data(), &frame, 4); return true; };
+			callbacks.load = [&me](const std::vector<uint8_t> &token) { memcpy(&me.frame, token.data(), 4); return true; };
+			callbacks.advance = [&me](const GGPORollback::Inputs &inputs, bool) { me.applied[me.frame++] = inputs; return true; };
+			me.session = std::make_unique<GGPORollback::Session>(GGPORollback::Config{"ULUS10466", 100, p + 1, 8, 1}, callbacks);
+			if (!me.session->SeedNativeDelay()) return result;
+		}
+		uint32_t dice = 7;
+		int arrived[2] = {-1, -1};
+		for (int frame = 0; frame < FRAMES + LINK + 4; ++frame) for (int p = 0; p < 2; ++p) {
+			// Uneven arrival, always in order: LINK to LINK + 2 frames late.
+			dice = dice * 1664525U + 1013904223U;
+			const int newest = std::min(frame - LINK - (frame < FRAMES ? (int)((dice >> 28) % 3) : 0), FRAMES - 1);
+			while (arrived[p] < newest) {
+				GGPORollback::Record record;
+				if (!scripts[1 - p].inputs[++arrived[p]].ToNormalized(record.data(), record.size())) return result;
+				if (sides[p].session->ReceiveNativeSample(100 + arrived[p], record) != GGPORollback::ReceiveResult::Accepted) return result;
+			}
+			if (frame >= FRAMES) { if (!sides[p].session->Correct()) return result; continue; }
+			GGPORollback::Record local;
+			scripts[p].inputs[frame].ToNormalized(local.data(), local.size());
+			if (sides[p].session->Step(local) != GGPORollback::StepResult::Advanced) return result;
+		}
+		if (sides[0].applied != sides[1].applied) return result;
+		for (int p = 0; p < 2; ++p) {
+			if (sides[p].session->GetStats().faulted || sides[p].frame != FRAMES) return result;
+			result.corrections[p] = (int)sides[p].session->GetStats().corrections;
+		}
+		result.ok = true;
+		return result;
+	};
+	int longChanges = 0, longRepeats = 0;
+	for (uint32_t seed = 1; seed <= 6; ++seed) for (int hold : {4, 30, 200}) for (bool skip : {false, true}) {
+		const Script scripts[2] = {script(seed * 77 + 1, hold, skip), script(seed * 91 + 5, hold, skip)};
+		const auto result = play(scripts);
+		EXPECT_TRUE(result.ok);
+		for (int p = 0; p < 2; ++p) {
+			const Script &other = scripts[1 - p];
+			// A skipped sample shifts the timers: at most two wrong guesses each.
+			const int allowed = other.changes + (skip ? FRAMES / 40 * 2 : 0);
+			if (result.corrections[p] > allowed || getenv("T6_SHOW")) printf("hold %d skip %d: rollbacks %d, changes %d, repeats %d\n",
+				hold, skip, result.corrections[p], other.changes, other.repeats);
+			EXPECT_TRUE(result.corrections[p] <= allowed);
+			if (hold == 200) { longChanges += other.changes; longRepeats += other.repeats; }
+		}
+	}
+	EXPECT_TRUE(longRepeats > longChanges * 10);  // The repeats, each a rollback before, were really there.
+	return true;
+}
+
+// Very high ping. The delay rule, then whole matches between two real GGPO sessions
+// at ~510 ms with uneven arrival and a 200 ms hitch: Fluidity must keep full speed,
+// and at 4F the waits must be spread out instead of stopping and echoing.
+bool TestRollbackHighPing() {
+	using namespace Tekken6Rollback;
+	auto recommend = [](RollbackProfile profile, double rtt, double jitter, int limit, int previous = 0) {
+		DelayControllerInputs in;
+		in.profile = profile; in.netValid = true; in.rttMs = rtt; in.jitterMs = jitter;
+		in.maxFrames = limit; in.previousDelay = previous;
+		return RecommendRelayDelayFrames(in);
+	};
+	for (double rtt = 0.0; rtt <= 600.0; rtt += 5.0) for (double jitter : {0.0, 5.0, 40.0}) {
+		EXPECT_TRUE(recommend(RollbackProfile::RESPONSE, rtt, jitter, 12) <= 2);
+		EXPECT_TRUE(recommend(RollbackProfile::STANDARD, rtt, jitter, 12) == (rtt <= 100 ? 1 : rtt <= 133 ? 2 : rtt <= 200 ? 3 : rtt <= 233 ? 4 : 5));
+		EXPECT_TRUE(recommend(RollbackProfile::STANDARD, rtt, jitter, 4) <= 4);  // Against Response.
+		EXPECT_TRUE(recommend(RollbackProfile::FLUIDITY, rtt, jitter, 4) <= 4);  // Only one side on Fluidity.
+		const int fluidity = recommend(RollbackProfile::FLUIDITY, rtt, jitter, 12);
+		EXPECT_TRUE(fluidity <= 12 && (rtt >= HIGH_PING_MS || fluidity <= 4));
+		if (jitter == 5.0 && rtt >= HIGH_PING_MS && fluidity < 12) EXPECT_TRUE(HighPingPacer::Target(rtt, jitter, fluidity) == 1.0);
+	}
+	// Standard and Response, or only one side on Fluidity: exactly the rules from before.
+	for (int mine = 0; mine < 3; ++mine) for (int peer = -1; peer < 3; ++peer)
+		EXPECT_TRUE(UsesHighPingRules((RollbackProfile)mine, peer) == (mine == 2 && peer == 2));
+	for (RollbackProfile profile : {RollbackProfile::STANDARD, RollbackProfile::RESPONSE})
+		for (double rtt = 0.0; rtt <= 1000.0; rtt += 10.0) for (double jitter : {0.0, 8.0, 60.0}) for (int limit : {3, 4, 12}) {
+			const int before = std::max(1, std::min({limit, ProfileDelayCap(profile), NetworkDelayFrames(profile, rtt, jitter)}));
+			EXPECT_EQ_INT(recommend(profile, rtt, jitter, limit), before);
+			EXPECT_EQ_INT(LocalMaxDelayFrames(profile), profile == RollbackProfile::STANDARD ? 5 : 4);
+		}
+	{
+		HighPingPacer pacer;
+		for (int i = 0; i < 600; ++i) pacer.Update(1.0 + i / 60.0, true, 510.0, 8.0, 3, UsesHighPingRules(RollbackProfile::STANDARD, 2));
+		EXPECT_TRUE(pacer.MaxFactorSeen() == 1.0 && pacer.Seconds() == 0.0);
+		for (int i = 0; i < 600; ++i) pacer.Update(20.0 + i / 60.0, true, 510.0, 8.0, 4, UsesHighPingRules(RollbackProfile::FLUIDITY, 2));
+		EXPECT_TRUE(pacer.MaxFactorSeen() > 1.3);
+	}
+	for (int ms : {66, 67, 100, 101, 133, 134, 200, 201, 233, 234, 900})
+		EXPECT_EQ_INT(recommend(RollbackProfile::STANDARD, ms, 30, 12), ms <= 100 ? 1 : ms <= 133 ? 2 : ms <= 200 ? 3 : ms <= 233 ? 4 : 5);
+	EXPECT_EQ_INT(recommend(RollbackProfile::FLUIDITY, 250, 5, 12), 4);
+	EXPECT_EQ_INT(recommend(RollbackProfile::FLUIDITY, 290, 5, 12), 4);
+	EXPECT_EQ_INT(recommend(RollbackProfile::FLUIDITY, 510, 8, 12), 11);
+	EXPECT_EQ_INT(recommend(RollbackProfile::FLUIDITY, 60, 5, 12, 11), 10);  // Down one frame a round.
+	EXPECT_EQ_INT(recommend(RollbackProfile::FLUIDITY, 510, 8, 4, 11), 4);   // At once when a side leaves Fluidity.
+	DelayCapabilityMessage cap, parsed;
+	DelayCapabilityMessage::Packet packet;
+	cap.maxDelayFrames = 12; cap.profile = 2;
+	EXPECT_TRUE(cap.Encode(&packet) && DelayCapabilityMessage::Decode(packet.data(), packet.size(), &parsed) && parsed.maxDelayFrames == 12);
+	packet[5] = 13;
+	EXPECT_FALSE(DelayCapabilityMessage::Decode(packet.data(), packet.size(), &parsed));
+	GGPORollback::RelayStartOffer offer;
+	offer.room[0] = 1; offer.epoch = 1; offer.slot = 1; offer.startLeadFrames = 60; offer.profile[0] = 1; offer.nonce[0] = 1;
+	GGPORollback::RelayStartOffer::Packet offerPacket;
+	offer.delayFrames = 12; EXPECT_TRUE(offer.Encode(&offerPacket));
+	offer.delayFrames = 13; EXPECT_FALSE(offer.Encode(&offerPacket));
+
+	constexpr double FRAME_MS = 1001.0 / 60.0;
+	constexpr double RTT_MS = 510.0, JITTER_MS = 8.0;
+	static constexpr int UPDATES = 1500;
+	const uint32_t first = 5000;
+	auto pressed = [](int player, uint32_t sample) {
+		Input input;
+		input.words[0] = (sample / (player ? 9 : 13)) * 0x9E3779B1U;
+		return input;
+	};
+	struct Result { bool ok = false; double fps = 0.0, longestMs = 0.0; };
+	auto play = [&](int delay, bool pace) {
+		Result result;
+		struct Side { std::vector<GGPORollback::Inputs> applied = std::vector<GGPORollback::Inputs>(UPDATES + 64); int frame = 0;
+			double nextAt = 0.0, lastRun = 0.0; std::unique_ptr<GGPORollback::Session> session; } sides[2];
+		for (int p = 0; p < 2; ++p) {
+			auto &me = sides[p];
+			GGPORollback::Callbacks callbacks;
+			callbacks.save = [](int frame, std::vector<uint8_t> &token) { token.resize(4); memcpy(token.data(), &frame, 4); return true; };
+			callbacks.load = [&me](const std::vector<uint8_t> &token) { memcpy(&me.frame, token.data(), 4); return true; };
+			callbacks.advance = [&me](const GGPORollback::Inputs &inputs, bool) { me.applied[me.frame++] = inputs; return true; };
+			GGPORollback::Config config{"ULUS10466", first, p + 1, 8, delay};
+			config.nativeSampleLead = (int)NATIVE_SAMPLE_LEAD;
+			me.session = std::make_unique<GGPORollback::Session>(config, callbacks);
+			if (me.session->GetStats().faulted || !me.session->SeedNativeDelay()) return result;
+			me.nextAt = p * 9.0;
+		}
+		struct Wire { double at; int to; uint32_t sample; };
+		std::vector<Wire> wire;
+		uint32_t dice = 99;
+		auto roll = [&](double range) { dice = dice * 1664525U + 1013904223U; return (dice >> 16) / 65536.0 * range; };
+		const double factor = pace ? HighPingPacer::Target(RTT_MS, JITTER_MS, delay) : 1.0;
+		double settledAt = 0.0; int settledFrame = 0; bool hitched = false;
+		for (double now = 0.0; now < 90000.0; now += 0.5) {
+			for (int p = 0; p < 2; ++p) {
+				auto &me = sides[p];
+				if (now < me.nextAt || me.session->GetStats().frame >= UPDATES) continue;
+				me.nextAt += FRAME_MS * factor;
+				if (me.nextAt < now) me.nextAt = now + FRAME_MS * factor;
+				for (size_t i = 0; i < wire.size();) {
+					if (wire[i].to != p || wire[i].at > now) { ++i; continue; }
+					GGPORollback::Record record;
+					pressed(1 - p, wire[i].sample).ToNormalized(record.data(), record.size());
+					const auto got = me.session->ReceiveNativeSample(wire[i].sample, record);
+					if (got == GGPORollback::ReceiveResult::Faulted || got == GGPORollback::ReceiveResult::Invalid) return result;
+					wire[i] = wire.back(); wire.pop_back();
+				}
+				if (p == 1 && !hitched && now > 6000.0) { hitched = true; me.nextAt = now + 200.0; continue; }
+				const uint32_t sample = first + (uint32_t)me.session->GetStats().frame + NATIVE_SAMPLE_LEAD - 1;
+				GGPORollback::Record local;
+				pressed(p, sample).ToNormalized(local.data(), local.size());
+				const auto step = me.session->Step(local);
+				if (step == GGPORollback::StepResult::Waiting) continue;
+				if (step != GGPORollback::StepResult::Advanced) return result;
+				// Half the round trip less the frame polling that is part of the measured ping.
+				wire.push_back({now + RTT_MS / 2.0 - FRAME_MS / 2.0 + roll(JITTER_MS), 1 - p, sample});
+				if (p == 0) {
+					if (now > 9000.0) {
+						if (!settledAt) { settledAt = now; settledFrame = me.session->GetStats().frame; }
+						else result.longestMs = std::max(result.longestMs, now - me.lastRun);
+						result.fps = now > settledAt ? (me.session->GetStats().frame - settledFrame) * 1000.0 / (now - settledAt) : 0.0;
+					}
+					me.lastRun = now;
+				}
+			}
+		}
+		for (auto &me : sides) if (!me.session->Correct() || me.session->GetStats().faulted || me.session->GetStats().frame != UPDATES) return result;
+		// Same match on both sides, apart from the last updates still being predicted.
+		for (int f = 0; f < UPDATES - 20; ++f) if (sides[0].applied[f] != sides[1].applied[f]) return result;
+		result.ok = true;
+		return result;
+	};
+	const int delay = recommend(RollbackProfile::FLUIDITY, RTT_MS, JITTER_MS, 12);
+	const Result old = play(4, false), even = play(4, true), fluidity = play(delay, true);
+	const bool good = old.ok && even.ok && fluidity.ok && fluidity.fps > 59.5 && fluidity.longestMs < 35.0 &&
+		even.fps > 38.0 && even.longestMs < 60.0 && old.fps < 48.0;
+	if (!good || getenv("T6_SHOW")) printf("510 ms: 4F before %.1f fps, longest stop %.0f ms | 4F even %.1f fps, %.0f ms | %dF %.1f fps, %.0f ms (ok %d %d %d)\n",
+		old.fps, old.longestMs, even.fps, even.longestMs, delay, fluidity.fps, fluidity.longestMs, old.ok, even.ok, fluidity.ok);
+	EXPECT_TRUE(good);
+	return true;
+}
+
+// The ping test before round 1: two devices with a real frame loop each, where one
+// may reach the round start later and some echoes are slow. The delay must be the
+// one the true ping and the profile give, every time, within the 0.85 s limit.
+bool TestRollbackRoundOnePing() {
+	using namespace Tekken6Rollback;
+	uint32_t dice = 2463534242U;
+	auto roll = [&](uint32_t n) { dice ^= dice << 13; dice ^= dice >> 17; dice ^= dice << 5; return dice % n; };
+	auto delayFor = [](RollbackProfile profile, const NetConditionMeter &meter) {
+		DelayControllerInputs in;
+		in.profile = profile; in.netValid = meter.HasSamples(); in.maxFrames = MAX_AUTO_DELAY_FRAMES;
+		in.rttMs = meter.RttMs(); in.jitterMs = meter.JitterMs();
+		return RecommendRelayDelayFrames(in);
+	};
+	struct Case { double oneWayMs; int response, standard, fluidity; };
+	int oldWrong = 0, runs = 0;
+	for (const Case &c : {Case{13.0, 1, 1, 1}, Case{70.0, 2, 3, 4}}) {
+		for (int lateMs = 0; lateMs <= 400; lateMs += 50) {
+			for (int seed = 0; seed < 40; ++seed) {
+				struct Message { double at; int to; bool pong; uint64_t nonce; };
+				std::vector<Message> wire;
+				PreProbeTracker tracker[2];
+				NetConditionMeter firstTwo[2];
+				double start[2] = {100.0 + roll(16) / 1000.0, 100.0 + (lateMs + (int)roll(16)) / 1000.0};
+				double pingAt[2] = {}, doneAt[2] = {};
+				uint64_t nonce = 0;
+				for (int ms = 0; ms < 1400; ++ms) {
+					const double now = 100.0 + ms / 1000.0;
+					for (int p = 0; p < 2; ++p) {
+						if (now < start[p]) continue;  // Still loading: nothing is answered.
+						const int age = (int)((now - start[p]) * 1000.0 + 0.5);
+						if (age % 17) continue;  // Once a frame.
+						auto send = [&](bool pong, uint64_t id) {
+							const double slow = roll(20) == 0 ? 0.050 : 0.0;  // 5% hiccups.
+							wire.push_back({now + c.oneWayMs / 1000.0 + slow, 1 - p, pong, id});
+						};
+						if (!doneAt[p] && now >= pingAt[p]) {
+							pingAt[p] = now + PreProbeTracker::SendIntervalSeconds;
+							tracker[p].RecordSent(++nonce, now);
+							send(false, nonce);
+						}
+						for (size_t i = 0; i < wire.size();) {
+							if (wire[i].to != p || wire[i].at > now) { ++i; continue; }
+							const Message got = wire[i];
+							wire.erase(wire.begin() + i);
+							tracker[p].NotePeer(now);
+							double rtt = 0.0;
+							if (!got.pong) send(true, got.nonce);
+							else if (!doneAt[p] && tracker[p].MatchReply(got.nonce, now, &rtt) && firstTwo[p].Samples() < 2) firstTwo[p].AddRtt(rtt);
+						}
+						if (!doneAt[p] && (tracker[p].Counted() >= PreProbeTracker::WantedReplies || now - start[p] >= 0.85)) doneAt[p] = now;
+					}
+				}
+				for (int p = 0; p < 2; ++p) {
+					NetConditionMeter meter;
+					EXPECT_TRUE(doneAt[p] > 0.0 && doneAt[p] - start[p] < 0.88);
+					EXPECT_TRUE(tracker[p].Fill(&meter));
+					EXPECT_EQ_INT(delayFor(RollbackProfile::RESPONSE, meter), c.response);
+					EXPECT_EQ_INT(delayFor(RollbackProfile::STANDARD, meter), c.standard);
+					if (c.oneWayMs > 50.0) EXPECT_EQ_INT(delayFor(RollbackProfile::FLUIDITY, meter), c.fluidity);
+					++runs;
+					oldWrong += delayFor(RollbackProfile::STANDARD, firstTwo[p]) != c.standard;
+				}
+			}
+		}
+	}
+	EXPECT_TRUE(oldWrong > runs / 10);  // The old rule (first two echoes) got many of these wrong.
+	{
+		// 2026-12-23 14:04: 154 samples at 67 ms from the last match, then a new
+		// match with the same phone over a ~475 ms server.
+		EXPECT_FALSE(CanReusePing(false, true, 240.0, 154));
+		EXPECT_FALSE(CanReusePing(false, true, 5.0, 154));  // Also straight after it.
+		EXPECT_TRUE(CanReusePing(true, true, 5.0, 154));    // Rounds 2+ keep it.
+		EXPECT_FALSE(CanReusePing(true, false, 5.0, 154));
+		EXPECT_FALSE(CanReusePing(true, true, 700.0, 154));
+		EXPECT_FALSE(CanReusePing(true, true, 5.0, 4));
+		NetConditionMeter old, fresh;
+		for (int i = 0; i < 32; ++i) old.AddRtt(67.0);
+		PreProbeTracker probe;
+		probe.NotePeer(50.0);
+		for (int i = 0; i < 6; ++i) probe.RecordSent(i + 1, 50.0 + i * 0.05);
+		double ms = 0.0;
+		for (int i = 0; i < 6; ++i) EXPECT_TRUE(probe.MatchReply(i + 1, 50.0 + i * 0.05 + 0.475, &ms));
+		EXPECT_TRUE(probe.Fill(&fresh));
+		EXPECT_EQ_INT(delayFor(RollbackProfile::FLUIDITY, old), 2);
+		EXPECT_EQ_INT(delayFor(RollbackProfile::FLUIDITY, fresh), 4);
+		EXPECT_EQ_INT(delayFor(RollbackProfile::STANDARD, fresh), 4);  // 5F by the table, 4F allowed here.
+		EXPECT_EQ_INT(delayFor(RollbackProfile::RESPONSE, fresh), 2);
+	}
+	// Only slow, uncounted echoes: the fastest is used. None at all: no guess.
+	PreProbeTracker tracker;
+	NetConditionMeter meter;
+	double rtt = 0.0;
+	EXPECT_FALSE(tracker.Fill(&meter));
+	tracker.RecordSent(1, 10.0); tracker.RecordSent(2, 10.05);
+	tracker.NotePeer(10.3);
+	EXPECT_TRUE(tracker.MatchReply(1, 10.3, &rtt) && tracker.MatchReply(2, 10.3, &rtt));
+	EXPECT_EQ_INT((int)tracker.Counted(), 0);
+	EXPECT_TRUE(tracker.Fill(&meter) && meter.Samples() == 1 && std::fabs(meter.RttMs() - 250.0) < 0.1);
+	return true;
+}
+
+// Catch-up after a rollback, through the real FrameTiming: no burst of very short
+// pictures, including the first one after a rollback frame, which has no input
+// sample (the 2026-12-23 build missed exactly that one).
+bool TestRollbackCatchUp() {
+	EXPECT_TRUE(std::fabs(RollbackCatchUp::Interval(0.020) - (RollbackCatchUp::Frame - 0.005)) < 1e-9);
+	EXPECT_TRUE(std::fabs(RollbackCatchUp::Interval(0.001) - (RollbackCatchUp::Frame - 0.0015)) < 1e-9);
+	{
+		RollbackCatchUp rule;
+		EXPECT_TRUE(rule.LateTarget(0.010) == 0.0 && rule.OnTimeTarget(5.0, 5.01) == 5.0);  // Nothing shown yet.
+		rule.OnPresent(10.0, true);
+		EXPECT_TRUE(rule.LateTarget(0.010) > 10.0115 && rule.LateTarget(0.030) == 0.0);  // Near the limit: hurry.
+		EXPECT_TRUE(rule.OnTimeTarget(10.004, 10.006) > 10.0115);  // The last picture was late.
+		EXPECT_TRUE(rule.OnTimeTarget(10.004, 10.017) > 10.0115 && rule.OnTimeTarget(10.004, 10.017) <= 10.017);
+		EXPECT_TRUE(rule.OnTimeTarget(10.020, 10.030) == 10.020);
+		rule.OnPresent(11.0, false);
+		EXPECT_TRUE(rule.LateTarget(0.010) == 0.0);
+	}
+	const bool savedSteady = g_Config.bUltraLowLatencySteadyPresent;
+	struct Restore { bool steady; ~Restore() { g_Config.bUltraLowLatencySteadyPresent = steady; FrameTiming::testLiveRollback = false; } } restore{savedSteady};
+	g_Config.bUltraLowLatencySteadyPresent = true;
+	FrameTiming::testLiveRollback = true;
+	while (time_now_d() < 0.02) sleep_ms(1, "test-clock");
+	const double step = RollbackCatchUp::Frame;
+	// ull, normal work, rollback work: PC and phone, both latency modes.
+	for (bool ull : {true, false}) for (double workMs : {4.0, 9.0}) {
+		FrameTiming timing;
+		double deadline = time_now_d(), shown = 0.0, unused = 0.0, shortest = 1.0, first = 0.0, overslept = 0.0;
+		for (int i = 0; i < 24; ++i) {
+			const bool rollback = i == 8;
+			const double work = (rollback ? 36.0 : workMs) / 1000.0, workStart = time_now_d();
+			sleep_precise(work, "test-work");
+			overslept = std::max(overslept, time_now_d() - workStart - work);
+			if (!rollback) timing.NoteInputSample(time_now_d() - 0.001);
+			deadline += step;
+			const double now = time_now_d();
+			if (now < deadline) timing.DeferWaitUntil(deadline, &unused);
+			else timing.NoteLateFrame(now - deadline);
+			timing.PostSubmit(ull);
+			const double present = time_now_d();
+			timing.PostPresent();
+			if (i == 9) first = present - shown;
+			if (i > 8) shortest = std::min(shortest, present - shown);
+			shown = present;
+		}
+		if (first < 0.0105 || shortest < 0.0105) printf("ull=%d work=%.0f first=%.2f ms shortest=%.2f ms\n", ull, workMs, first * 1000.0, shortest * 1000.0);
+		EXPECT_TRUE(first >= 0.0105 && shortest >= 0.0105);
+		const double behind = time_now_d() - deadline;
+		if (behind >= 0.004) printf("ull=%d work=%.0f behind=%.2f ms, longest oversleep=%.2f ms\n", ull, workMs, behind * 1000.0, overslept * 1000.0);
+		EXPECT_TRUE(behind < 0.004);  // Back on schedule: no time lost.
+	}
 	return true;
 }
 
@@ -13399,6 +14869,8 @@ bool TestUltraLowLatencyFrameTiming() {
 	SummarizeMs(empty, &avg, &p95, &max);
 	EXPECT_TRUE(avg == 0.0 && p95 == 0.0 && max == 0.0);
 
+	// The input samples below are back-dated; run alone, that was before time zero.
+	while (time_now_d() < 0.02) sleep_ms(1, "test-clock");
 	const bool savedMode = g_Config.bUltraLowLatency;
 	auto timed = [](const std::function<void()> &fn) {
 		const double start = time_now_d();
@@ -13512,6 +14984,8 @@ bool TestUltraLowLatencyFrameTiming() {
 		frame(0.0, 1.0);  // sets the first frame start
 		for (int i = 0; i < 30; ++i) frame(11.0, 13.0);
 		const double held = frame(1.0, 20.0);
+		if (steady ? !(held >= 8.0 && held < 16.0 && timing.CurrentCushionMs() >= 11.0) : !(held < 4.0 && timing.CurrentCushionMs() == 0.0))
+			printf("steady=%d held=%.2f ms cushion=%.2f ms\n", steady, held, timing.CurrentCushionMs());
 		EXPECT_TRUE(steady ? (held >= 8.0 && held < 16.0 && timing.CurrentCushionMs() >= 11.0) : (held < 4.0 && timing.CurrentCushionMs() == 0.0));
 		// Never held past the frame's own deadline (1 ms before it).
 		const double start = time_now_d();
@@ -13833,6 +15307,53 @@ bool TestRelayCrowdedLobby() {
 	return true;
 }
 
+// 2026-12-25 (Vivo): the sound of a match with a bad connection spell. The game makes a
+// quarter of the sound during a stop, and afterwards short rollbacks hold it up. The output
+// may go quiet for the stop, once, and must then play on without breaking up again.
+bool TestRollbackAudioStops() {
+	StereoResampler resampler;
+	std::vector<s32> frame(735 * 2, 8000);  // one game frame of a steady sound
+	std::vector<s16> out(256 * 2);          // 5.8 ms device callbacks, as on the phones and the PC
+	double nextFrame = 0.0, now = 0.0;
+	int gaps = 0, gapsAfter = 0, quietAfter = 0;
+	bool sounding = false;
+	auto run = [&](double seconds, double speed, double hiccupEvery, bool after) {
+		const double end = now + seconds;
+		double hiccup = now + hiccupEvery, held = 0.0;
+		nextFrame = std::max(nextFrame, now);
+		for (; now < end; now += 256.0 / 44100.0) {
+			if (hiccupEvery > 0.0 && now >= hiccup) { hiccup += hiccupEvery; held = now + 0.045; }  // a rollback
+			if (now >= held) {
+				for (; nextFrame <= now; nextFrame += 1.0 / (60.0 * speed))
+					resampler.PushSamples(frame.data(), 735, 1.0f);
+			}
+			resampler.SetRollbackState(true, speed < 1.0);
+			resampler.Mix(out.data(), 256, false, 44100);
+			int quiet = 0;
+			for (int i = 0; i < 256; ++i) {
+				const bool sound = out[i * 2] > 4000;
+				if (sounding && !sound) { ++gaps; if (after) ++gapsAfter; }
+				sounding = sound;
+				if (!sound) ++quiet;
+			}
+			if (after) quietAfter += quiet;
+		}
+	};
+	run(6.0, 1.0, 0.0, false);  // a clean match fills the buffer
+	gaps = 0;
+	run(3.0, 1.0, 0.5, false);
+	const int gapsBefore = gaps;
+	run(1.0, 0.25, 0.0, false);
+	const int gapsStop = gaps - gapsBefore;
+	run(5.0, 1.0, 0.5, true);
+	printf("sound breaks: %d in play, %d in the stop, %d after it (%d ms quiet)\n", gapsBefore, gapsStop, gapsAfter, quietAfter * 10 / 441);
+	EXPECT_EQ_INT(gapsBefore, 0);
+	EXPECT_TRUE(gapsStop <= 1);
+	EXPECT_EQ_INT(gapsAfter, 0);
+	EXPECT_TRUE(quietAfter * 10 / 441 <= 120);  // the last bit of the stop, then nothing
+	return true;
+}
+
 bool TestRollbackAudioSplice() {
 	auto maxStep = [](const std::vector<s16> &out) {
 		int step = 0;
@@ -13840,23 +15361,318 @@ bool TestRollbackAudioSplice() {
 			step = std::max(step, std::abs((int)out[i] - (int)out[i - 2]));
 		return step;
 	};
-	auto run = [&](bool spliced) {
+	// Predicted +12000 is queued (~46 ms). The replay's corrected sound for the
+	// newest 256 of those samples is -12000, and live output continues at -12000.
+	auto run = [&](bool replace, bool *changed) {
 		StereoResampler resampler;
-		// Steady +12000 queued (~46 ms), then the "corrected" stream at -12000.
-		std::vector<s32> before(2048 * 2, 12000), after(512 * 2, -12000);
+		std::vector<s32> before(2048 * 2, 12000), tail(256 * 2, -12000), after(512 * 2, -12000);
 		resampler.PushSamples(before.data(), 2048, 1.0f);
-		if (spliced)
-			resampler.PushSplicedSamples(after.data(), 512, 1.0f);
-		else
-			resampler.PushSamples(after.data(), 512, 1.0f);
+		if (replace)
+			*changed = resampler.ReplaceRecentSamples(tail.data(), 256, 1.0f);
+		resampler.PushSamples(after.data(), 512, 1.0f);
 		std::vector<s16> out(2400 * 2);
 		resampler.Mix(out.data(), 2400, false, 44100);
 		return maxStep(out);
 	};
-	const int plain = run(false);
-	const int spliced = run(true);
-	EXPECT_TRUE(plain >= 20000);   // A straight jump of ~24000.
-	EXPECT_TRUE(spliced <= 400);   // Spread over 256 samples: ~94 per sample.
+	bool changed = false;
+	const int plain = run(false, &changed);
+	const int replaced = run(true, &changed);
+	EXPECT_TRUE(plain >= 20000);    // A straight jump of ~24000.
+	EXPECT_TRUE(replaced <= 400);   // Spread over 256 samples: ~94 per sample.
+	EXPECT_TRUE(changed);
+	{
+		// Unchanged sound after a rollback: nothing is touched.
+		StereoResampler resampler;
+		std::vector<s32> before(2048 * 2, 5000), same(256 * 2, 5000);
+		resampler.PushSamples(before.data(), 2048, 1.0f);
+		EXPECT_TRUE(!resampler.ReplaceRecentSamples(same.data(), 256, 1.0f));
+	}
+	{
+		GranularMixer granular;
+		std::vector<s32> before(1000 * 2, 5000), same(256 * 2, 5000), other(256 * 2, -5000);
+		granular.PushSamples(before.data(), 1000, 1.0f);
+		EXPECT_TRUE(!granular.ReplaceRecentSamples(same.data(), 256, 1.0f));
+		EXPECT_TRUE(granular.ReplaceRecentSamples(other.data(), 256, 1.0f));
+		EXPECT_TRUE(!granular.ReplaceRecentSamples(other.data(), 256, 1.0f));
+	}
+	return true;
+}
+
+// v1.0.7 (2026-12-20): frame-advantage balancing from measured arrival lateness.
+// PC vs Vivo: PC saw the Vivo's inputs 4.9 frames late, the Vivo saw the PC's
+// 1.9 frames early: the PC is ~3.4 frames ahead and must slow (capped at 3%);
+// the Vivo must not. Inside the 1-frame dead zone or with a stale peer, nobody slows.
+// 2026-12-22 playability pass: inputs that never change after they were sent,
+// two games pulled back together, no false slow device, even round starts.
+bool TestRollbackPhaseAndInputs() {
+	using namespace Tekken6Rollback;
+	const double step = 1.001 / 60.0;
+	auto inputAt = [](uint32_t sequence) {
+		Input input;
+		input.words[0] = 0x100 + sequence; input.words[3] = sequence & 0xF; input.auxiliary = sequence & 1;
+		return input;
+	};
+	auto datagram = [&](uint32_t first, uint32_t changed, bool privateRoom) {
+		Batch batch; batch.tag = 7; batch.sequence = first; batch.count = 8;
+		for (uint32_t i = 0; i < 8; ++i) {
+			batch.inputs[i] = inputAt(first + i);
+			if (first + i == changed) { batch.inputs[i].words[0] ^= 0x8000; batch.inputs[i].auxiliary ^= 1; }
+		}
+		const size_t body = Batch::MAX_BYTES;
+		std::vector<uint8_t> packet(12 + 12 + body + 2);
+		auto half = [&](size_t at, uint16_t value) { packet[at] = uint8_t(value); packet[at + 1] = uint8_t(value >> 8); };
+		half(4, 0x100); half(10, 1); half(12, uint16_t(12 + body)); half(16, 5); half(22 + body, 0xBEAF); half(24 + body, 0xDEAD);
+		size_t written = 0;
+		batch.Encode(packet.data() + 22, body, &written);
+		WriteWord(packet.data(), uint32_t(packet.size()));
+		if (privateRoom) {
+			std::vector<uint8_t> header(32);
+			WriteWord(header.data(), 0x50473654); WriteWord(header.data() + 4, 0x2001); WriteWord(header.data() + 28, uint32_t(packet.size()));
+			packet.insert(packet.begin(), header.begin(), header.end());
+		}
+		return packet;
+	};
+	// Input ledger: a record re-sampled by a rollback replay goes out unchanged.
+	for (bool privateRoom : {false, true}) {
+		LocalInputLedger ledger;
+		auto sent = datagram(2733, UINT32_MAX, privateRoom);
+		const auto original = sent;
+		EXPECT_EQ_INT((int)ledger.PinPacket(sent.data(), sent.size(), 7, 60), 0);
+		EXPECT_TRUE(sent == original);
+		auto resend = datagram(2734, 2738, privateRoom);
+		EXPECT_FALSE(resend == datagram(2734, UINT32_MAX, privateRoom));
+		EXPECT_EQ_INT((int)ledger.PinPacket(resend.data(), resend.size(), 7, 60), 1);
+		EXPECT_TRUE(resend == datagram(2734, UINT32_MAX, privateRoom));
+		EXPECT_TRUE(ledger.Restored() == 1 && ledger.LastRestored() == 2738);
+		// Another dispatcher tag and start-up records are not ours to change.
+		auto other = datagram(2734, 2738, privateRoom);
+		const auto untouched = other;
+		EXPECT_EQ_INT((int)ledger.PinPacket(other.data(), other.size(), 8, 60), 0);
+		EXPECT_EQ_INT((int)ledger.PinPacket(other.data(), other.size(), 7, 3000), 0);
+		EXPECT_TRUE(other == untouched);
+		// Truncated datagrams are left alone.
+		EXPECT_EQ_INT((int)ledger.PinPacket(other.data(), other.size() - 1, 7, 60), 0);
+	}
+	{
+		// The version this game used first also wins, across the ring and 2^32.
+		LocalInputLedger ledger;
+		for (uint32_t i = 0; i < 2000; ++i) {
+			const uint32_t sequence = 0xFFFFFC00U + i;
+			Input first = inputAt(sequence), again = first;
+			EXPECT_FALSE(ledger.Pin(sequence, &first));
+			again.words[1] = 5;
+			EXPECT_TRUE(ledger.Pin(sequence, &again) && again == first);
+		}
+		// A retransmission older than the ledger cannot evict a newer record.
+		Input old = inputAt(1), newest = inputAt(0xFFFFFC00U + 1999);
+		EXPECT_FALSE(ledger.Pin(0xFFFFFC00U + 1999 - LocalInputLedger::CAPACITY, &old));
+		newest.words[2] = 9;
+		EXPECT_TRUE(ledger.Pin(0xFFFFFC00U + 1999, &newest) && newest == inputAt(0xFFFFFC00U + 1999));
+	}
+	// The 2026-12-21 match end: the opponent refuses a changed resend. With the
+	// ledger the same resend is an ordinary duplicate.
+	for (bool pinned : {false, true}) {
+		GGPORollback::Callbacks callbacks;
+		callbacks.save = [](int, std::vector<uint8_t> &token) { token.assign(4, 1); return true; };
+		callbacks.load = [](const std::vector<uint8_t> &) { return true; };
+		callbacks.advance = [](const GGPORollback::Inputs &, bool) { return true; };
+		GGPORollback::Session receiver({"ULUS10466", 100, 2, 8, 1}, callbacks);
+		EXPECT_TRUE(receiver.SeedNativeDelay());
+		LocalInputLedger sender;
+		auto first = datagram(100, UINT32_MAX, false), second = datagram(101, 104, false);
+		sender.PinPacket(first.data(), first.size(), 7, 100);
+		if (pinned) sender.PinPacket(second.data(), second.size(), 7, 100);
+		GGPORollback::PacketReceiveStats counts;
+		EXPECT_TRUE(receiver.ReceiveNativeSamplePacket(first.data(), first.size(), 7, &counts) == GGPORollback::PacketReceiveResult::Processed);
+		EXPECT_EQ_INT((int)counts.accepted, 8);
+		const auto result = receiver.ReceiveNativeSamplePacket(second.data(), second.size(), 7, &counts);
+		EXPECT_TRUE(result == (pinned ? GGPORollback::PacketReceiveResult::Processed : GGPORollback::PacketReceiveResult::Faulted));
+		EXPECT_TRUE(receiver.GetStats().faulted == !pinned);
+	}
+	// Two games 2.7 frames apart (the split seen on 12-21) meet again; neither
+	// side ever changes speed by more than 1%, and both rest once together.
+	struct Outcome { double gap, slowest, fastest, seconds, behindFastest; };
+	auto converge = [&](double startGap, bool aheadCan, bool behindCan, double drift) {
+		PhaseNudge ahead, behind;
+		double now = 10.0, gap = startGap, smooth = startGap, slowest = 1.0, fastest = 1.0, met = -1.0, behindFastest = 1.0;
+		std::deque<double> wire(24, startGap);  // reports arrive ~0.4 s late
+		for (int i = 0; i < 60 * 25; ++i) {
+			now += step;
+			smooth += (gap - smooth) * std::min(1.0, step);
+			wire.push_back(smooth); const double seen = wire.front(); wire.pop_front();
+			const double a = ahead.Update(now, true, seen, aheadCan, true), b = behind.Update(now, true, -seen, behindCan, true);
+			gap += 1.0 / a - 1.0 / b + drift * step;
+			slowest = std::max({slowest, a, b}); fastest = std::min({fastest, a, b});
+			behindFastest = std::min(behindFastest, b);
+			if (met < 0.0 && std::abs(gap) < 1.0) met = now - 10.0;
+		}
+		return Outcome{gap, slowest, fastest, met, behindFastest};
+	};
+	{
+		const auto pcs = converge(2.7, true, true, 0.0);
+		EXPECT_TRUE(std::abs(pcs.gap) < 0.7 && pcs.seconds > 0.0 && pcs.seconds < 5.0);
+		EXPECT_TRUE(pcs.slowest <= 1.0 + PhaseNudge::MaxChange + 1e-9 && pcs.fastest >= 1.0 - PhaseNudge::MaxChange - 1e-9);
+		// A phone that cannot run faster: the other side does its half alone.
+		const auto phone = converge(2.7, true, false, 0.0);
+		EXPECT_TRUE(std::abs(phone.gap) < 0.7 && phone.seconds > 0.0 && phone.seconds < 8.0 && phone.behindFastest == 1.0);
+		// A slow phone that keeps losing 0.4 frames per second is still held close.
+		const auto slowPhone = converge(2.7, true, false, 0.4);
+		EXPECT_TRUE(slowPhone.gap > 0.0 && slowPhone.gap < 1.6);
+	}
+	{
+		// A phone losing 0.8 frames per second: 1% could not hold it, 2% does, and
+		// two PCs that start apart close the gap without ever going past 1%.
+		const auto struggling = converge(1.3, true, false, 0.8);
+		EXPECT_TRUE(struggling.gap > 0.0 && struggling.gap < 1.5);
+		EXPECT_TRUE(struggling.slowest > 1.0 + PhaseNudge::MaxChange && struggling.slowest <= 1.0 + PhaseNudge::StrongChange + 1e-9);
+		EXPECT_TRUE(converge(1.7, true, true, 0.0).slowest <= 1.0 + PhaseNudge::MaxChange + 1e-9);
+	}
+	{
+		// Small gaps, unknown gaps and menus never change the speed.
+		PhaseNudge nudge; double now = 1.0;
+		for (int i = 0; i < 300; ++i) { now += step; EXPECT_TRUE(nudge.Update(now, true, i & 1 ? 0.5 : -0.5, true, true) == 1.0); }
+		for (int i = 0; i < 300; ++i) { now += step; EXPECT_TRUE(nudge.Update(now, false, 5.0, true, true) == 1.0); }
+		for (int i = 0; i < 120; ++i) { now += step; nudge.Update(now, true, 5.0, true, true); }
+		EXPECT_TRUE(nudge.Factor() > 1.009);
+		EXPECT_TRUE(nudge.Update(now + step, true, 5.0, true, false) == 1.0);
+		for (int i = 0; i < 120; ++i) { now += step; nudge.Update(now, true, -5.0, false, true); }
+		EXPECT_TRUE(nudge.Factor() == 1.0);
+	}
+	// One 150 ms hiccup is not a slow device, and an old reading expires.
+	{
+		LocalPaceMeter meter; DevicePerfMonitor monitor; double now = 1.0;
+		for (int i = 0; i < 240; ++i) {
+			const double work = i == 100 ? 95.0 : 4.5;
+			now += std::max(step, work / 1000.0);
+			meter.OnFrame(true, now, step, false, work);
+			monitor.OnFrame(true, work, now, step, false, 1);
+			EXPECT_TRUE(meter.CapabilityFps() == LocalPaceMeter::FullSpeed);
+			const auto snap = monitor.Read(now);
+			EXPECT_TRUE(!snap.valid || snap.tier == DevicePerfTier::FAST);
+		}
+		// Really slow (22 ms per frame): still reported, then every frame carries
+		// rollback work, no window fills, and the reading is dropped after 5 s.
+		for (int i = 0; i < 130; ++i) { now += 0.022; meter.OnFrame(true, now, step, false, 22.0); }
+		EXPECT_TRUE(meter.CapabilityFps() < 50.0);
+		for (int i = 0; i < 240; ++i) { now += step; meter.OnFrame(true, now, step, true, 0.0); }
+		EXPECT_TRUE(meter.CapabilityFps() < 50.0);
+		for (int i = 0; i < 120; ++i) { now += step; meter.OnFrame(true, now, step, true, 0.0); }
+		EXPECT_TRUE(meter.CapabilityFps() == LocalPaceMeter::FullSpeed);
+	}
+	// Round start: both sides compute the same moment, in the usual order and when
+	// the two ACCEPTs cross on the way (neither side used to align then).
+	{
+		using namespace GGPORollback;
+		for (bool crossing : {false, true}) {
+			const double oneWay = 0.0335;
+			RelayHandshakeMessage left;
+			left.roomToken[0] = 1; left.session[0] = 2; left.roundEpoch = 3; left.firstSequence = 600;
+			left.profileDigest[0] = 4; left.checkpointDigest[0] = 5; left.slot = 1; left.delayFrames = 1;
+			left.kind = RelayHandshakeMessage::HELLO;
+			auto right = left; right.slot = 2;
+			RelayHandshakeAgreement a(left), b(right);
+			RelayHandshakeMessage::Packet fromLeft, fromRight;
+			EXPECT_TRUE(left.Encode(&fromLeft) && right.Encode(&fromRight));
+			EXPECT_TRUE(a.Receive(fromRight.data(), fromRight.size()));
+			if (crossing) EXPECT_TRUE(b.Receive(fromLeft.data(), fromLeft.size()));
+			left.kind = right.kind = RelayHandshakeMessage::ACCEPT;
+			EXPECT_TRUE(left.Encode(&fromLeft) && right.Encode(&fromRight));
+			const double leftSent = 5.000, rightSent = crossing ? 5.020 : leftSent + oneWay + 0.004;
+			const double rightReady = std::max(rightSent, leftSent + oneWay), leftReady = rightSent + oneWay;
+			a.Sent(RelayHandshakeMessage::ACCEPT, leftSent);
+			if (!crossing) EXPECT_TRUE(b.Receive(fromLeft.data(), fromLeft.size()));
+			b.Sent(RelayHandshakeMessage::ACCEPT, rightSent);
+			b.Sent(RelayHandshakeMessage::ACCEPT, rightSent + 0.05);  // A resend does not move the start.
+			if (crossing) EXPECT_TRUE(b.Receive(fromLeft.data(), fromLeft.size()));
+			EXPECT_TRUE(a.Receive(fromRight.data(), fromRight.size()));
+			EXPECT_TRUE(a.Ready() && b.Ready());
+			const double leftStart = std::max(leftReady, a.AcceptSentAt() + oneWay);
+			const double rightStart = std::max(rightReady, b.AcceptSentAt() + oneWay);
+			EXPECT_TRUE(std::abs(leftStart - rightStart) < 1e-9);
+		}
+	}
+	return true;
+}
+
+bool TestRollbackAdvantageSync() {
+	using Tekken6Rollback::FrameAdvantageSync;
+	auto run = [](double localLate, double peerLate, double peerAge, double seconds) {
+		FrameAdvantageSync sync;
+		double now = 100.0, factor = 1.0;
+		for (int i = 0; i < (int)(seconds * 60.0); ++i, now += 1.0 / 60.0)
+			factor = sync.Update(now, true, localLate, true, peerLate, now - peerAge, true);
+		return std::make_pair(factor, sync.LocalSmoothedLead());
+	};
+	const auto ahead = run(4.9, -1.9, 0.1, 5.0);
+	EXPECT_TRUE(ahead.first > 1.029 && ahead.first <= FrameAdvantageSync::MaxSlowdown + 1.0 + 1e-9);
+	const auto behind = run(-1.9, 4.9, 0.1, 5.0);
+	EXPECT_TRUE(behind.first == 1.0 && behind.second < -1.8);  // negative lateness is a valid sample
+	EXPECT_TRUE(run(2.5, 1.0, 0.1, 5.0).first == 1.0);   // 0.75 frame ahead: dead zone
+	EXPECT_TRUE(run(4.9, -1.9, 3.0, 5.0).first == 1.0);  // peer report stale
+	{
+		// Not live (menus, replays): never paced; no samples keeps the old value.
+		FrameAdvantageSync sync;
+		EXPECT_TRUE(sync.Update(1.0, true, 6.0, true, 0.0, 1.0, false) == 1.0 && !sync.HasLocalLead());
+		sync.Update(2.0, true, 3.0, true, 0.0, 2.0, true);
+		sync.Update(2.1, false, 99.0, true, 0.0, 2.1, true);
+		EXPECT_TRUE(std::abs(sync.LocalSmoothedLead() - 3.0) < 1e-9);
+	}
+	return true;
+}
+
+bool TestRollbackAdvantageHold() {
+	using Tekken6Rollback::FrameAdvantageHold;
+	using Tekken6Rollback::DepthReport;
+	// Closed loop, 20 s at 240 Hz: each side corrects 5 times a second with a
+	// depth of base + gap (this side) and base - gap (peer); every hold moves
+	// this side one frame back. The peer reports its average every 0.15 s.
+	auto run = [](double gap, bool live, bool react, double *finalGap) {
+		FrameAdvantageHold hold;
+		double peerAvg = 0.0;
+		bool peerHas = false;
+		int holds = 0;
+		for (int i = 0; i < 4800; ++i) {
+			const double now = 1.0 + i / 240.0;
+			if (i % 48 == 0) {
+				const double local = std::max(0.0, 3.5 + gap), peer = std::max(0.0, 3.5 - gap);
+				hold.NoteCorrection(now, (uint32_t)std::lround(local));
+				peerAvg = peerHas ? peerAvg + (peer - peerAvg) * 0.1 : peer;
+				peerHas = true;
+			}
+			const double peerAt = 1.0 + std::floor((now - 1.0) / 0.15) * 0.15;
+			if (hold.Update(now, true, peerAvg, peerAt, live)) {
+				++holds;
+				if (react) gap -= 1.0;
+			}
+		}
+		if (finalGap) *finalGap = gap;
+		return holds;
+	};
+	double finalGap = 0.0;
+	// PC relay: ~2 frames ahead (depth 5.5 vs 1.5). Two holds close it, no overshoot.
+	const int closing = run(2.0, true, true, &finalGap);
+	EXPECT_TRUE(closing >= 2 && closing <= 3);
+	EXPECT_TRUE(finalGap <= 0.5 && finalGap >= -1.0);
+	// If holds had no effect, they keep coming but are rate limited.
+	const int stuck = run(2.0, true, false, nullptr);
+	EXPECT_TRUE(stuck >= 4 && stuck <= 12);  // About one per 3 s (credit decay).
+	EXPECT_EQ_INT(run(-2.0, true, true, nullptr), 0);  // Behind: never holds.
+	EXPECT_EQ_INT(run(0.5, true, true, nullptr), 0);   // Half a frame: inside the deadzone.
+	EXPECT_EQ_INT(run(2.0, false, true, nullptr), 0);  // Not live.
+	// The report round-trips; a PaceReport-shaped packet is not a DepthReport.
+	DepthReport report; report.sequence = 77; report.depthX100 = 551;
+	DepthReport::Packet packet;
+	EXPECT_TRUE(report.Encode(&packet));
+	DepthReport back;
+	EXPECT_TRUE(DepthReport::Decode(packet.data(), packet.size(), &back));
+	EXPECT_EQ_INT((int)back.depthX100, 551);
+	EXPECT_EQ_INT((int)back.sequence, 77);
+	Tekken6Rollback::PaceReport pace;
+	Tekken6Rollback::PaceReport::Packet pacePacket;
+	EXPECT_TRUE(pace.Encode(&pacePacket));
+	EXPECT_FALSE(DepthReport::Decode(pacePacket.data(), pacePacket.size(), &back));
+	Tekken6Rollback::PaceReport paceBack;
+	EXPECT_FALSE(Tekken6Rollback::PaceReport::Decode(packet.data(), packet.size(), &paceBack));
 	return true;
 }
 
@@ -14282,13 +16098,30 @@ TestItem availableTests[] = {
 	TEST_ITEM(Capture),
 	TEST_ITEM(RollbackRestoreCopy),
 	TEST_ITEM(RollbackAudioSplice),
+	TEST_ITEM(RollbackAudioStops),
+	TEST_ITEM(RollbackAdvantageSync),
+	TEST_ITEM(RollbackPhaseAndInputs),
+	TEST_ITEM(RollbackAdvantageHold),
 	TEST_ITEM(RelayCrowdedLobby),
 	TEST_ITEM(RelayNetSim),
+	TEST_ITEM(RelayEnetSocketErrors),
+	TEST_ITEM(RelayControlBackgroundReconnect),
+	TEST_ITEM(RollbackCatchUp),
+	TEST_ITEM(RollbackEarlyInputs),
+	TEST_ITEM(RollbackRoundOnePing),
+	TEST_ITEM(RollbackHighPing),
+	TEST_ITEM(RollbackHeldInputs),
 	TEST_ITEM(UltraLowLatencyFrameTiming),
 	TEST_ITEM(RollbackSpikeTimeline),
+	TEST_ITEM(RollbackFastCores),
+	TEST_ITEM(RollbackFreezeSide),
 	TEST_ITEM(RollbackSoftPacing),
 	TEST_ITEM(RollbackOpponentSilence),
 	TEST_ITEM(RollbackWriteTracker),
+	TEST_ITEM(RollbackVramTracker),
+	TEST_ITEM(RollbackPinnedBlocks),
+	TEST_ITEM(RollbackStripRanges),
+	TEST_ITEM(RollbackMarkerPageBench),
 	TEST_ITEM(RollbackRamTracking),
 	TEST_ITEM(RollbackCPUThreadHandover),
 	TEST_ITEM(AdhocPdpCheckpoint),
@@ -14319,6 +16152,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(Tekken6ShadowInputs),
 	TEST_ITEM(Tekken6PrivateReceiveFraming),
 	TEST_ITEM(Tekken6RollbackInbox),
+	TEST_ITEM(RollbackNeonHighPing),
 #if PPSSPP_ARCH(ARM64) || PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86)
 	TEST_ITEM(Arm64Emitter),
 #endif

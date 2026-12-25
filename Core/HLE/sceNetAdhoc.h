@@ -134,6 +134,9 @@ void __NetAdhocTekkenServerChat(std::string_view name, std::string_view text);
 // Relay session (postoffice handle) of the native socket that transmits to the
 // bound opponent: the pinned owned sender, else the last witnessed sender.
 void *__NetAdhocTekkenSenderRelaySession();
+// Whether the relay session carrying this match's Tekken input runs over UDP
+// (ENet). A session that fell back to TCP says false.
+bool __NetAdhocTekkenRelayOverEnet();
 // CPU-owner, host-only diagnostics. Counters cover the live round-wire receiver
 // selected by selectedSocket and reset when a new wire epoch is armed. Receive
 // entry records lastReceiveSocket even for another socket, to expose route drift.
@@ -171,6 +174,8 @@ bool __NetAdhocPopTekkenInput(uint64_t token, Tekken6Rollback::OnlineInbox::Pack
 bool __NetAdhocPopTekkenRollbackControl(uint64_t token, Tekken6Rollback::OnlineInbox::ControlPacket *out);
 enum class TekkenRollbackControlSend { Sent, WouldBlock, Unavailable };
 TekkenRollbackControlSend __NetAdhocSendTekkenRollbackControl(uint64_t token, const uint8_t *bytes, size_t size);
+// Early inputs: match session only, and never held back by a lost packet on UDP.
+TekkenRollbackControlSend __NetAdhocSendTekkenEarlyInputs(uint64_t token, const uint8_t *bytes, size_t size);
 Tekken6Rollback::OnlineInbox::State __NetAdhocTekkenInputInboxStatus();
 bool __NetAdhocTekkenInputFailure(uint64_t token, Tekken6Rollback::OnlineInbox::FailureSample *out);
 
@@ -190,9 +195,15 @@ bool __NetAdhocPeerChangeAffectsRollback(const SceNetEtherAddr *mac, bool endpoi
 // Lobby peer changes that left the rollback route alone (reported per round).
 u64 __NetAdhocIgnoredOtherPeerChanges();
 const char *__NetAdhocPdpInvalidationReason();
-// Live Tekken input sends this round: ms after the emulated frame started. Diagnosis only.
+// Live (not replayed) Tekken input sends: how far into the emulated frame the
+// game sent its input, in ms. Per round; reset at round start. Diagnosis only.
 void __NetAdhocResetInputSendTiming();
 void __NetAdhocInputSendTiming(u64 *count, double *avgMs, double *maxMs);
+// Relay over UDP (ENet): asked for, sessions that used it, times it fell back to TCP.
+void __NetAdhocRelayUdpStats(bool *requested, unsigned *sessions, unsigned *fallbacks);
+// Starts ENet and its pump thread for the first holder (relay or lobby), stops them after the last.
+bool __NetAdhocAcquireEnet();
+void __NetAdhocReleaseEnet();
 // Last retired native relay socket: guest ID, local port, guest PC, round-wire ID.
 std::array<u32, 4> __NetAdhocPdpRetirementContext();
 std::array<u64, 5> __NetAdhocOwnedRelaySenderStats();

@@ -248,6 +248,25 @@ public:
 	// (4 = default, 2 = original). Live play stays at 2. The PC saves every
 	// second frame in its own checkpoint mode and does not use this.
 	int iRollbackReplayCheckpointStride = 4;
+	// Diagnostics (Windows): sample the emulation thread during rollback corrections.
+	bool bRollbackReplayProfiler = false;
+	// D6b frame-advantage hold. Off by default: in the 2026-12-19 PC relay match
+	// both copies stayed frame-locked (same live frame count every round), so
+	// 6-9 holds per round left the depth gap unchanged and only added 33 ms frames.
+	bool bRollbackAdvantageHold = false;
+	// v1.0.7 (2026-12-20): frame-advantage balancing from measured input arrival
+	// lateness. The side running ahead in wall-clock phase slows by up to 3%
+	// until the gap is within a frame (timing only; game state is unchanged).
+	// 2026-12-21: on again in narrow form (only vs a slower device tier, > 2 frames
+	// ahead). The first version acted in every match and showed as 57-59 fps dips.
+	// Off again (2026-12-21, PC vs Vivo on TCP): the PC ran 0.5 fps slower than the
+	// Vivo for whole rounds and its depth did not move; the split is a fixed offset
+	// (frame-locked peers, asymmetric delivery), not clock drift. It only cost PC fps.
+	bool bRollbackAdvantageSync = false;
+	// Pulls the two games back together when one runs ahead: each side changes its
+	// speed by at most 1% (Tekken6Rollback::PhaseNudge). Not the old balancer above.
+	bool bRollbackPhaseNudge = true;
+	bool bRollbackEarlyInputs = true;  // GGPORollback::EarlyInputMessage
 	// v1.0.5: checkpoints only while predicting the opponent (Android since
 	// v1.0.3; now the PC too). Off = the PC's old every-second-frame capture.
 	bool bRollbackDemandCheckpoints = true;
@@ -265,7 +284,7 @@ public:
 	bool bRollbackWriteTracking = true;
 	// Write-tracking block size in KiB (rounded up to a power of two, min the OS
 	// page, max 256). 16: one fault per clustered write instead of several.
-	int iRollbackWriteTrackingBlockKB = 16;
+	int iRollbackWriteTrackingBlockKB = 64;
 	// v1.0.6: rollback restores leave PSP code blocks that differ from the
 	// checkpoint only by verified JIT tags untouched, and skip re-proving the
 	// JIT blocks inside them (Core/RollbackRestoreSkip.h).
@@ -637,6 +656,9 @@ public:
 	std::string sProAdhocServer;
 	int iAdhocServerRelayMode;
 	bool bAdhocServerShowPlayerPorts;
+	// PPSSPP v2.0 relay over UDP (ENet) instead of TCP, and whether it resends lost datagrams.
+	bool bAdhocUseUdp;
+	bool bAdhocRelayModeEnetPdpReliable;
 	std::string sInfrastructureDNSServer;
 	std::string sInfrastructureUsername;  // Username used for Infrastructure play. Different restrictions.
 	bool bInfrastructureAutoDNS;
@@ -649,6 +671,7 @@ public:
 
 	bool bEnableWlan;
 	bool bEnableTekken6Rollback = false;
+	bool bEnableTekken6Mods = true;  // Tekken 6 USA enhanced features: automatic lobby, lobby selector, all stages, rank progress, chat bridge.
 	bool bTekken6RollbackVerifyCorrections = false;  // Extra independent replay; normal play uses one correction.
 	std::map<std::string, std::string> mHostToAlias;  // Local DNS database stored in ini file
 	bool bEnableUPnP;
@@ -661,14 +684,16 @@ public:
 	bool bEnableNetworkChat;
 	bool bShowRollbackStats;  // Legacy on/off; migrated once into iRollbackStatsPosition.
 	int iRollbackStatsPosition;  // RollbackStatsPosition: 0 = off.
-	int iRollbackStatsOpacity;  // 0..100 percent opacity for rollback network statistics overlay.
-	bool bEnableTekken6Mods = true;  // Tekken 6 USA enhanced features: lobby system, rank overlay, all stages, chat bridge.
+	int iRollbackStatsOpacity;  // 0..100 percent opacity for rollback network statistics overlay (default 50).
+	int iRollbackStatsSize;  // 50..200 percent size of the same overlay (default 100).
+	bool bRollbackStatsTransparent;  // Only the text of the overlay, without the box behind it.
 	// v1.0.6.2: one switch per enhanced feature (used only while bEnableTekken6Mods is on).
 	bool bTekken6ModLobby = false;  // automatic lobby: off by default, best only on good connections
 	bool bTekken6ModLobbySelector = true;
 	bool bTekken6ModStages = true;
 	bool bTekken6ModRank = true;
 	int iRollbackProfile;  // 0 Standard, 1 Prioritize Response, 2 Prioritize Fluidity.
+	int iRollbackTransport = 0;  // 0 Auto (direct UDP + relay fallback), 1 Off (normal connection, like v1.0.6.2).
 	std::string sTekken6RollbackCoreProbe;  // Explicit launch-only localhost experiment.
 	bool bTekken6RollbackAuditOnly = false;  // Launch-only native baseline, no rollback.
 	bool bTekken6RollbackAuditReset = false;  // Observe a native reset and resumed inputs.
@@ -840,7 +865,6 @@ public:
 	void UnloadGameConfig();
 
 	bool HasGameConfig(std::string_view gameId);
-	bool Tekken6RollbackEnabledAtBoot(std::string_view gameId) const;
 	bool IsGameSpecific() const { return !gameId_.empty(); }
 
 	void SetSearchPath(const Path &path);

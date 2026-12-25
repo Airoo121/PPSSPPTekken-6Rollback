@@ -2810,7 +2810,7 @@ void TextureCacheCommon::CancelRollbackRestore() {
 	rollbackRestoreUnchanged_.clear();
 }
 
-void TextureCacheCommon::InspectRollbackRestoreMemory(const u8 *current, const u8 *incoming, size_t bytes) {
+void TextureCacheCommon::InspectRollbackRestoreMemory(const u8 *current, const u8 *incoming, size_t bytes, const uint8_t *mayDiffer) {
 	if (!rollbackRestoreActive_) return;
 	for (const auto &[key, entry] : cache_) {
 		if (entry->replacedTexture || (entry->status & (TexStatus::VIDEO | TexStatus::IS_3D |
@@ -2822,7 +2822,22 @@ void TextureCacheCommon::InspectRollbackRestoreMemory(const u8 *current, const u
 		for (unsigned level = 0; level < proof.count; ++level) {
 			const auto &source = proof.levels[level];
 			if (!Memory::IsValidRange(source.address, source.bytes)) continue;
-			if (RollbackRangeUnchanged(current, incoming, bytes, Memory::GetPointerUnchecked(source.address), source.bytes)) {
+			const u8 *srcPtr = Memory::GetPointerUnchecked(source.address);
+			// R7: Honor g_restoreMayDiffer to skip single-threaded 10-20 MiB memcmp on untouched RAM pages.
+			bool unchanged = false;
+			if (mayDiffer && srcPtr >= current && srcPtr + source.bytes <= current + bytes) {
+				const size_t firstPage = (size_t)(srcPtr - current) / 4096;
+				const size_t lastPage = (size_t)(srcPtr - current + source.bytes - 1) / 4096;
+				bool anyDiff = false;
+				for (size_t p = firstPage; p <= lastPage; ++p) {
+					if (mayDiffer[p]) { anyDiff = true; break; }
+				}
+				if (!anyDiff) unchanged = true;
+			}
+			if (!unchanged) {
+				unchanged = RollbackRangeUnchanged(current, incoming, bytes, srcPtr, source.bytes);
+			}
+			if (unchanged) {
 				proof.matched |= 1U << level;
 				rollbackRestoreStats_[3] += source.bytes;
 			}
@@ -2855,8 +2870,8 @@ bool TextureCacheCommon::ClearForRollbackRestore() {
 	++rollbackRestoreStats_[0];
 	rollbackRestoreStats_[1] += retained.size();
 	rollbackRestoreStats_[2] += cache_.size() + secondCache_.size();
-	// Keep the usual palette, secondary-cache and backend cleanup. Retained
-	// texture objects are temporarily outside the cache and cannot be freed.
+	// Keep the usual palette, secondary-cache and backend cleanup (including TextureCacheGLES::Clear
+	// and dynamic CLUT FBOs) so paletted stage/floor textures never bind stale CLUTs after restore.
 	Clear(true);
 	cache_.swap(retained);
 	rollbackTextureSources_.swap(retainedSources);

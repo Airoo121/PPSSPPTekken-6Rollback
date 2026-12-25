@@ -35,6 +35,20 @@ default) belongs to neither, so the picker works without the automatic lobby.
                     loader stay: the rank overlay's per-frame hook goes through it)
   8 rank overlay    the rank meter hooks
 The combo display stays off whatever the switches.
+
+Version 4 (2026-12-24, user: "when the new modded iso only adds only the lobby
+features and the map features and dont remove the other features", "if theres a
+multiplayer maps on the iso so leave it") appends u32 zlib size, zlib(add-ons).
+An already modded ISO gets add-ons instead of the runs above. An add-on is one
+feature with its own code, moved from its usual address into the PSP's system
+memory (ADDON_SHIFT). Games never use that memory, so the ISO keeps its own code,
+its load size and its whole memory layout: SOLARIS 6 has its own code where this
+mod's code goes, and DX Tech's code has fixed addresses in the game's heap, which
+a longer program would move. Layout: u32 count, then u32 feature bit, u32 flags,
+u32 address, u32 size, code; u32 spots, (u32 address, u32 length, u32 flags,
+original bytes, new bytes). Everything is final, the app relocates nothing. If the
+ISO changed any spot that is not SPOT_OPTIONAL, it has its own version of that
+feature and the whole add-on is left out.
 """
 import argparse, hashlib, importlib.util, struct, zlib
 from pathlib import Path
@@ -52,6 +66,33 @@ EDITS = [
     # per-frame hook jumps straight to the game's own display-flag check (as retail).
     (0x08C65008, struct.pack("<II", 0x8C420000, 0x10400014),  # lw v0,0(v0); beq v0,zero,+0x14
      struct.pack("<II", 0x08000000 | (0x08C65060 >> 2) & 0x3FFFFFF, 0), "combo display off"),
+]
+
+
+def words(*values):
+    return struct.pack("<%dI" % len(values), *values)
+
+
+# 2026-12-25 (user): Mishima Estate, until now a multiplayer map only, in Practice, and the
+# two Practice stages (wall on, wall off) in the multiplayer stage select. All three are the
+# game's own maps. Stage numbers: 26 wall on, 27 wall off, 30 Mishima Estate, 40 random.
+# The multiplayer list has 8 bytes a line: number, then position twice, previous, next.
+MAP_COUNT_OLD, MAP_COUNT_NEW = 21, 23  # maps in the multiplayer list; random is behind them
+EDITS += [(at, words(0x24020000 | MAP_COUNT_OLD), words(0x24020000 | MAP_COUNT_NEW), "position of RANDOM")
+          for at in (0x08930610, 0x08932498, 0x089324B8, 0x08932594, 0x089334E0, 0x08933F44)]
+EDITS += [
+    (0x08B9C7DC, words(MAP_COUNT_OLD + 1), words(MAP_COUNT_NEW + 1), "lines in the multiplayer list"),
+    (0x08C64800, words(28, 0x01150000), words(28, 0x01170000), "first line: RANDOM is before it"),
+    (0x08C648A0, words(20, 0x15131414, 40, 0x00141515, 0, 0, 0, 0),
+     words(20, 0x15131414, 26, 0x16141515, 27, 0x17151616, 40, 0x00161717), "practice stages in the multiplayer list"),
+    (0x08C6440C, words(0x3C02F01F), words(0x3C02FC1F), "maps multiplayer may load"),
+    (0x08C6582C, words(0x2D4B0013), words(0x2D4B0014), "practice list length (search)"),
+    (0x08C65854, words(0x2D4B0013), words(0x2D4B0014), "practice list length (next)"),
+    (0x08C6587C, words(0x240A0012), words(0x240A0013), "practice list length (previous)"),
+    (0x08C65C48, words(20, 0), words(20, 30), "Mishima Estate in the practice list"),
+    (0x08C64968, words(0, 0, 0, 0, 0), words(0x08C64B10, 0x08C64B28, 0, 0, 0x08C64B40), "their names"),
+    (0x08C64B10, bytes(0x48), b"Practice (Wall On)".ljust(0x18, b"\0") + b"Practice (Wall Off)".ljust(0x18, b"\0") +
+     b"Mishima Estate".ljust(0x18, b"\0"), "name texts"),
 ]
 
 
@@ -279,6 +320,202 @@ def feature_groups(base, target, work):
     return groups
 
 
+SPOT_OPTIONAL, SPOT_ALWAYS, SPOT_WATCH = 1, 2, 4
+RELOC_WORD, RELOC_JUMP, RELOC_LUI = 0, 1, 2
+ADDON_STEP = 0x10000
+ADDON_SHIFT = -0x00A00000            # a multiple of ADDON_STEP: lower address halves stay the same
+ADDON_MOVES_HEAP = 1                 # flag: changes where the game puts its data
+LOBBY_BASE, LOBBY_END = 0x08C70000, 0x08C7F128
+STAGE_BASE, STAGE_END = 0x08C64400, 0x08C66000
+# Call of the game's multiplayer stage selector: an ISO that changed it (SOLARIS 6)
+# has its own selector. Only looked at, never written.
+STAGE_WATCH = (0x08933A54, 4)
+# The stage pools and the main heap that makes room for them.
+STAGE_MEMORY = [(0x08B92658, 12), (0x08BDBC4C, 4)]
+# Practice stage list (not multiplayer): each is added only where the ISO left the game's code.
+PRACTICE_SPOTS = [(0x08933024, 8), (0x08933C80, 8)]
+FRAME_HOOK = (0x0891395C, 8)        # rank overlay / combo display only
+
+
+def word(data, address, base):
+    return struct.unpack_from("<I", data, address - base)[0]
+
+
+def jump_target(w):
+    return 0x08000000 | (w & 0x3FFFFFF) << 2 if w >> 26 in (2, 3) else 0
+
+
+def addresses(blob, base, lo, hi):
+    """(address of the lui, value) for each address built by lui + ori/addiu/load/store
+    within a few instructions, as compilers and hand written code do."""
+    out = []
+    for at in range(lo, hi, 4):
+        w = word(blob, at, base)
+        if w >> 21 != 0x1E0:
+            continue
+        reg, high = w >> 16 & 31, (w & 0xFFFF) << 16
+        for n in range(at + 4, min(hi, at + 68), 4):
+            v = word(blob, n, base)
+            op, low = v >> 26, v & 0xFFFF
+            if (v >> 21 & 31) == reg and (op in (9, 13, 49, 57) or 32 <= op <= 46):
+                out.append((at, high + (low if op == 13 else (low ^ 0x8000) - 0x8000)))
+            if (op == 15 or op == 0 and (v >> 11 & 31) == reg and v) and (op == 0 or (v >> 16 & 31) == reg):
+                break
+    return out
+
+
+def scan_relocations(blob, base, code, pointers):
+    """Position dependent words of hand written code: lui+ori pairs, jumps, pointer tables."""
+    end, out = base + len(blob), []
+    for lo, hi in code:
+        for at in range(lo, hi, 4):
+            w = word(blob, at, base)
+            if base <= jump_target(w) < end:
+                out.append((at, RELOC_JUMP))
+            elif w >> 26 == 15:
+                n = word(blob, at + 4, base)
+                if n >> 26 == 13 and (n >> 21 & 31) == (w >> 16 & 31) and base <= ((w & 0xFFFF) << 16 | n & 0xFFFF) < end:
+                    out.append((at, RELOC_LUI))
+                elif (w & 0xFFFF) << 16 == base & 0xFFFF0000:
+                    raise SystemExit(f"unpaired lui at {at:08X}")
+    for lo, hi in pointers:
+        out += [(at, RELOC_WORD) for at in range(lo, hi, 4) if base <= word(blob, at, base) < end]
+    return out
+
+
+def lobby_relocations(blob, native, linker):
+    """Links the lobby controller at two addresses: the words that differ are the relocations."""
+    import re, subprocess, tempfile
+    script = (native / "native_adapter.ld").read_text()
+    objects = re.search(r"\('native_adapter',\[(.*?)\]\)", (native / "build_target.py").read_text(), re.S).group(1)
+    objects = [str(native / o) for o in re.findall(r"'([^']+)'", objects)]
+    images = []
+    with tempfile.TemporaryDirectory() as folder:
+        for shift in (0, ADDON_STEP):
+            moved = re.sub(r"0x08C7[0-9A-F]{4}", lambda m: f"0x{int(m.group(), 16) + shift:08X}", script)
+            ld, elf = Path(folder) / "link.ld", Path(folder) / "out.elf"
+            ld.write_text(moved)
+            subprocess.run([str(linker), "-m", "elf32ltsmip", "--build-id=none", "-T", str(ld), "-o", str(elf), *objects], check=True)
+            data = elf.read_bytes()
+            image = bytearray(LOBBY_END - LOBBY_BASE)
+            shoff, = struct.unpack_from("<I", data, 32)
+            size, count = struct.unpack_from("<2H", data, 46)
+            for i in range(count):
+                s = struct.unpack_from("<10I", data, shoff + i * size)
+                if s[2] & 2 and s[5] and s[1] != 8:
+                    at = s[3] - LOBBY_BASE - shift
+                    image[at:at + s[5]] = data[s[4]:s[4] + s[5]]
+            images.append(bytes(image))
+    stubs = 0x08C7F000 - LOBBY_BASE  # import stubs and ids: constants, not part of the link
+    if images[0][:stubs] != blob[:stubs]:
+        raise SystemExit("the lobby link does not rebuild the shipped lobby code")
+    out = []
+    for at in range(0, stubs, 4):
+        a, b = struct.unpack_from("<I", images[0], at)[0], struct.unpack_from("<I", images[1], at)[0]
+        if a == b:
+            continue
+        if b - a == ADDON_STEP:
+            kind = RELOC_WORD
+        elif a >> 26 in (2, 3) and b - a == ADDON_STEP >> 2:
+            kind = RELOC_JUMP
+        elif a >> 26 == 15 and b - a == ADDON_STEP >> 16:
+            kind = RELOC_LUI
+        else:
+            raise SystemExit(f"unknown relocation at {LOBBY_BASE + at:08X}")
+        out.append((LOBBY_BASE + at, kind))
+    # The controller calls its import stubs (08C7F000...) by number, which linking elsewhere
+    # does not change: add those, then make sure nothing is left that points at the old place.
+    found = {at for at, _ in out}
+    fixed = {at for at, value in addresses(blob, LOBBY_BASE, LOBBY_BASE, LOBBY_BASE + stubs)
+             if 0x08C7F000 <= value < LOBBY_END and at not in found}
+    out += [(at, RELOC_LUI) for at in fixed]
+    print(f"lobby: {len(fixed)} fixed references to its import stubs")
+    return out
+
+
+def move(data, base, relocations):
+    """Relocates `data` (at `base`) for ADDON_SHIFT."""
+    data = bytearray(data)
+    for at, kind in relocations:
+        w = word(data, at, base)
+        if kind == RELOC_WORD:
+            w += ADDON_SHIFT
+        elif kind == RELOC_JUMP:
+            w = w & 0xFC000000 | w + (ADDON_SHIFT >> 2) & 0x3FFFFFF
+        else:
+            w = w & 0xFFFF0000 | w + (ADDON_SHIFT >> 16) & 0xFFFF
+        struct.pack_into("<I", data, at - base, w)
+    return bytes(data)
+
+
+def check_moved(blob, start, code_end, name):
+    """No address in the moved code may still point at the mod's usual place, its own or another add-on's."""
+    moved, old = start + ADDON_SHIFT, range(SEL_BASE, LOBBY_END)
+    left = [(at, v) for at, v in addresses(blob, moved, moved, code_end + ADDON_SHIFT) if v in old]
+    for at in range(moved, moved + len(blob), 4):
+        w = word(blob, at, moved)
+        if w in old or at < code_end + ADDON_SHIFT and jump_target(w) in old:
+            left.append((at, w))
+    if left:
+        raise SystemExit(f"{name}: still points at its old place: " + ", ".join(f"{a:08X}->{v:08X}" for a, v in left[:8]))
+
+
+def build_addons(base, target, work, linker):
+    D = LOAD_ADDRESS
+    cut = lambda data, lo, hi: bytes(data[lo - D:hi - D])
+    stage_blob = bytearray(cut(target, STAGE_BASE, STAGE_END))
+    # The rank overlay / combo display hook sits in the middle; nothing here uses it.
+    stage_blob[0x08C65000 - STAGE_BASE:0x08C65800 - STAGE_BASE] = bytes(0x800)
+    stage_blob = bytes(stage_blob)
+    lobby_blob = cut(target, LOBBY_BASE, LOBBY_END)
+    selector_blob = cut(target, SEL_BASE, SEL_END)
+    lobby = [(a, n, 0) for a, n in lobby_spots(work)]
+    addons = [
+        (FEATURE_LOBBY, LOBBY_BASE, lobby_blob, lobby_relocations(lobby_blob, work / "lobby-system" / "native", linker), lobby),
+        (FEATURE_SELECTOR, SEL_BASE, selector_blob, scan_relocations(selector_blob, SEL_BASE, [(SEL_BASE, SEL_DATA)], []),
+         # The group getter: every player starts in ROLLBACK LOBBY, with or without the picker.
+         [(a, n, 0) for a, n in SELECTOR_SPOTS] + [(0x08A00774, 12, SPOT_ALWAYS)]),
+        (FEATURE_STAGES, STAGE_BASE, stage_blob,
+         scan_relocations(stage_blob, STAGE_BASE, [(STAGE_BASE, 0x08C64800), (0x08C65800, 0x08C65C00)], [(0x08C64800, 0x08C65000)]),
+         [(a, n, 0) for a, n in STAGE_SPOTS + STAGE_MEMORY] + [(*STAGE_WATCH, SPOT_WATCH)] +
+         [(a, n, SPOT_OPTIONAL) for a, n in PRACTICE_SPOTS]),
+    ]
+    # Every change of the mod belongs to one add-on, or to the rank overlay, which modded ISOs do not get.
+    covered = {i for a, n in RANK_SPOTS + [FRAME_HOOK, (D + 68, 8)] for i in range(a, a + n)}
+    out = struct.pack("<I", len(addons))
+    for feature, start, blob, relocations, spots in addons:
+        end = start + len(blob)
+        body = b""
+        for a, n, flags in sorted(set(spots)):
+            lo, hi = a & ~3, (a + n + 3) & ~3
+            before, after = cut(base, lo, hi), cut(target, lo, hi)
+            if (before == after) != bool(flags & SPOT_WATCH):
+                raise SystemExit(f"feature {feature}: unexpected bytes at {a:08X}")
+            covered.update(range(lo, hi))
+            moved = []
+            for at in range(lo, hi, 4):
+                w = word(after, at, lo)
+                if start <= jump_target(w) < end:
+                    moved.append((at, RELOC_JUMP))
+                elif start <= w < end:
+                    moved.append((at, RELOC_WORD))
+                elif w >> 26 == 15 and (w & 0xFFFF) << 16 == start & 0xFFFF0000:
+                    moved.append((at, RELOC_LUI))
+            body += struct.pack("<III", lo, hi - lo, flags) + before + move(after, lo, moved)
+        moved_blob = move(blob, start, relocations)
+        code_end = {FEATURE_LOBBY: 0x08C7AE20, FEATURE_SELECTOR: SEL_DATA, FEATURE_STAGES: 0x08C65C00}[feature]
+        check_moved(moved_blob, start, code_end, f"feature {feature}")
+        flags = ADDON_MOVES_HEAP if feature == FEATURE_STAGES else 0
+        out += struct.pack("<IIII", feature, flags, start + ADDON_SHIFT, len(blob)) + moved_blob
+        out += struct.pack("<I", len(set(spots))) + body
+        print(f"add-on {feature}: {len(blob)} bytes at {start + ADDON_SHIFT:08X}, {len(relocations)} relocations, {len(set(spots))} spots")
+    for i in range(len(base)):
+        if base[i] != target[i] and i + D not in covered:
+            raise SystemExit(f"change at {i + D:08X} belongs to no add-on")
+    packed = zlib.compress(out, 9)
+    return struct.pack("<I", len(packed)) + packed
+
+
 def pack_features(groups):
     out = struct.pack("<I", len(groups))
     for bit in (FEATURE_SELECTOR, FEATURE_LOBBY, FEATURE_STAGES, FEATURE_RANK):
@@ -311,7 +548,7 @@ def switch_off(asset, executable, disabled):
             p += 8 + 2 * length
             if out[offset:offset + length] == on:
                 out[offset:offset + length] = off
-    assert at == len(asset)
+    assert at <= len(asset)  # version 4 has the add-ons behind the groups
     return bytes(out)
 
 
@@ -421,7 +658,7 @@ def restore(asset, executable):
 
 
 def apply(asset, base):
-    assert asset[:4] == b"T6MD" and struct.unpack_from("<I", asset, 4)[0] in (1, 2, 3)
+    assert asset[:4] == b"T6MD" and struct.unpack_from("<I", asset, 4)[0] in (1, 2, 3, 4)
     base_size, = struct.unpack_from("<I", asset, 8)
     assert len(base) == base_size and hashlib.sha256(base).digest() == asset[12:44]
     target_size, = struct.unpack_from("<I", asset, 44)
@@ -462,7 +699,8 @@ def main():
     p.add_argument("--restore-from", type=Path, nargs="*", default=[],
                    help="modded ISOs (or their EBOOT.BIN) whose changes the app may undo")
     p.add_argument("--upgrade", type=Path,
-                   help="a version 2 asset: keep its runs and restore section, add the feature switches")
+                   help="an older asset: keep its restore section, rebuild the rest")
+    p.add_argument("--linker", type=Path, required=True, help="ld.lld.exe that links the lobby controller")
     a = p.parse_args()
     base = a.base.read_bytes()[:ELF_SIZE]
     if not hashlib.sha256(base).hexdigest().startswith(BASE_SHA):
@@ -476,30 +714,29 @@ def main():
     target = apply_edits(target)
     target = selector_v2(target)  # Update 70
     groups = feature_groups(base, target, a.work)
+    tail = pack_features(groups) + build_addons(base, target, a.work, a.linker)
+    runs = runs_between(base, target)
+    packed = pack_runs(runs)
+    head = (b"T6MD" + struct.pack("<II", 4, len(base)) + hashlib.sha256(base).digest() +
+            struct.pack("<I", len(target)) + hashlib.sha256(target).digest() + struct.pack("<I", len(packed)) + packed)
     if a.upgrade:
         old = a.upgrade.read_bytes()
-        if struct.unpack_from("<I", old, 4)[0] != 2 or apply(old, base) != target:
-            raise SystemExit("--upgrade: not a version 2 asset of this target")
         packed_size, = struct.unpack_from("<I", old, 80)
         rpacked_size, = struct.unpack_from("<I", old, 84 + packed_size)
-        if len(old) != 88 + packed_size + rpacked_size:
-            raise SystemExit("--upgrade: unexpected trailing data")
-        asset = old[:4] + struct.pack("<I", 3) + old[8:] + pack_features(groups)
+        asset = head + old[84 + packed_size:88 + packed_size + rpacked_size] + tail
+        # The old restore section must also undo what is new in this target.
+        if apply(asset, base) != target or restore(asset, target) != base:
+            raise SystemExit("--upgrade: the restore section does not cover this target")
         check_features(asset, base, target, groups)
         a.output.write_bytes(asset)
-        print(f"{a.output}: {len(asset)} bytes, version 3, feature runs " +
+        print(f"{a.output}: {len(asset)} bytes, version 4, feature runs " +
               ", ".join(f"{bit}:{len(r)}" for bit, r in groups.items()))
         return
-    runs = runs_between(base, target)
-    body = struct.pack("<I", len(runs)) + b"".join(struct.pack("<II", o, len(d)) + d for o, d in runs)
-    packed = zlib.compress(body, 9)
     # The app's own result and the user's modded ISOs can all be put back to the original.
     sources = [("this mod", target)] + [(str(p), iso_eboot(p)) for p in a.restore_from]
     rruns = restore_runs(base, [s for _, s in sources])
     rpacked = pack_runs(rruns)
-    asset = (b"T6MD" + struct.pack("<II", 3, len(base)) + hashlib.sha256(base).digest() +
-             struct.pack("<I", len(target)) + hashlib.sha256(target).digest() + struct.pack("<I", len(packed)) + packed +
-             struct.pack("<I", len(rpacked)) + rpacked + pack_features(groups))
+    asset = head + struct.pack("<I", len(rpacked)) + rpacked + tail
     if apply(asset, base) != target:  # self-check: the asset rebuilds the target exactly
         raise SystemExit("self-check failed")
     for name, src in sources:

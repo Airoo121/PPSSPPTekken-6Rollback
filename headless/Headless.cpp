@@ -160,7 +160,7 @@ PermissionStatus System_GetPermissionStatus(SystemPermission permission) { retur
 void System_AudioGetDebugStats(char *buf, size_t bufSize) { if (buf) buf[0] = '\0'; }
 void System_AudioClear() {}
 void System_AudioPushSamples(const s32 *audio, int numSamples, float volume) {}
-void System_AudioPushSplicedSamples(const s32 *audio, int numSamples, float volume) {}
+bool System_AudioReplaceRecentSamples(const s32 *audio, int numSamples, float volume) { return false; }
 bool System_MakeRequest(SystemRequestType type, int requestId, const std::string &param1, const std::string &param2, int64_t param3, int64_t param4) { return false; }
 
 // TODO: To avoid having to define these here, these should probably be turned into system "requests".

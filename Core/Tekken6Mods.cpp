@@ -38,7 +38,6 @@ std::string g_noticeReason;
 
 // Shown to players as is, so plain words only.
 constexpr char NOT_ORIGINAL[] = "This copy of Tekken 6 isn't the original USA game. Use the original Tekken 6 USA game.";
-constexpr char MERGED[] = "This Tekken 6 was already modded. All its own features were kept, and RollbackPSPTekken added the features it was missing.";
 constexpr char DAMAGED[] = "A RollbackPSPTekken file is damaged. Reinstall the app.";
 
 }  // namespace
@@ -63,126 +62,206 @@ static bool ApplyRuns(const std::string &body, uint8_t *buffer, size_t size) {
 	return at == end;
 }
 
-struct Run { uint32_t offset, length; const uint8_t *data; };
-static bool ParseRuns(const std::string &body, std::vector<Run> *runs) {
-	if (body.size() < 4) return false;
-	const uint8_t *p = (const uint8_t *)body.data();
-	const size_t end = body.size();
-	const uint32_t count = Read32(p);
-	size_t at = 4;
-	for (uint32_t i = 0; i < count; ++i) {
-		if (end - at < 8) return false;
-		const uint32_t offset = Read32(p + at), length = Read32(p + at + 4);
-		at += 8;
-		if (length > end - at) return false;
-		runs->push_back({offset, length, p + at});
-		at += length;
+// Version 4 add-ons (2026-12-24): what an already modded ISO gets. Each is one
+// feature with its own code, built for system memory (see make_ulus10466_mods.py).
+// Until 2026-12-24 the mod's code went to its usual address in the file. SOLARIS 6
+// keeps its own code and its ELF program headers there, so they were overwritten and
+// the game could not load.
+namespace {
+
+constexpr uint32_t KERNEL_MEMORY = 0x08000000, KERNEL_MEMORY_END = 0x08400000;
+constexpr uint32_t USER_MEMORY_END = 0x0A000000;
+constexpr uint32_t PHDR_BYTES = 32;
+
+struct AddonSpot { uint32_t address, length, flags; const uint8_t *before, *after; };
+constexpr uint32_t ADDON_MOVES_HEAP = 1;  // changes where the game puts its data (the stage pools)
+struct Addon {
+	uint32_t feature, flags, address, size;
+	const uint8_t *code;
+	std::vector<AddonSpot> spots;
+};
+enum AddonSpotFlags : uint32_t {
+	SPOT_OPTIONAL = 1,  // left out alone when the ISO changed it
+	SPOT_ALWAYS = 2,    // added even with the feature switched off
+	SPOT_WATCH = 4,     // only tells whether the ISO has its own version; never written
+};
+
+// Bounds-checked reader of little endian data.
+struct Reader {
+	const uint8_t *p;
+	size_t left;
+	bool ok = true;
+	const uint8_t *Bytes(size_t n) {
+		if (!ok || n > left) { ok = false; return nullptr; }
+		const uint8_t *at = p;
+		p += n; left -= n;
+		return at;
 	}
-	return at == end;
+	uint32_t U32() { const uint8_t *at = Bytes(4); return at ? Read32(at) : 0; }
+};
+
+bool ParseAddons(const std::string &body, std::vector<Addon> *addons) {
+	Reader r{(const uint8_t *)body.data(), body.size()};
+	const uint32_t count = r.U32();
+	for (uint32_t i = 0; i < count && r.ok; ++i) {
+		Addon a{};
+		a.feature = r.U32(); a.flags = r.U32(); a.address = r.U32(); a.size = r.U32();
+		a.code = r.Bytes(a.size);
+		if (a.address < KERNEL_MEMORY || a.address > KERNEL_MEMORY_END || a.size > KERNEL_MEMORY_END - a.address) return false;
+		for (uint32_t n = r.U32(); n && r.ok; --n) {
+			AddonSpot s{};
+			s.address = r.U32(); s.length = r.U32(); s.flags = r.U32();
+			s.before = r.Bytes(s.length); s.after = r.Bytes(s.length);
+			a.spots.push_back(s);
+		}
+		addons->push_back(std::move(a));
+	}
+	return r.ok && r.left == 0;
 }
 
-// Update 72 (2026-11-23, user: "the iso should not remove or hide the other
-// features"): an already modded executable keeps everything it has. Each change
-// of this mod is added only where the executable still holds the original game
-// code (known from the restore section) or, past the original, empty space; a
-// change already present is skipped. Anything else means the ISO has its own
-// version of these features: then nothing is added and it runs exactly as is.
-// The PSP load size (ELF program header, file offsets 68..75) becomes the larger
-// of the two. Returns false with KEPT_AS_IS on any conflict.
-// Update 73 (2026-11-24, user: "TPPSSPP6 [DX Tech Android]" has no lobby or rank
-// but was kept as is): decided per hook spot, word by word. A spot where the ISO
-// has its own code (e.g. DX Tech's own stage select at 08933C84, where this mod's
-// all-stages hook also sits) keeps the ISO's version and that one change is
-// skipped; every other spot gets this mod. Bytes past the ISO's loaded ELF
-// segment (DX Tech carries 336 unloaded bytes after the original end) count as
-// empty. More than MAX_KEPT_SPOTS clashes, or the ISO's own loaded code where
-// this mod's code goes, means it has its own versions of these features: kept as is.
-static constexpr int MAX_KEPT_SPOTS = 3;
-static constexpr uint32_t NEIGHBOR_BYTES = 32;
-static int g_lastKeptSpots = 0;
-enum class MergeResult { Merged, Conflict, Damaged };
-static MergeResult MergeIntoModded(const std::vector<Run> &runs, const std::vector<Run> &original, uint32_t expectedBase,
-	uint32_t targetSize, const uint8_t *exe, size_t exeSize, std::vector<uint8_t> *out) {
-	g_lastKeptSpots = 0;
-	// End of what the PSP loads from the ISO's executable (first program header).
-	size_t loadedEnd = exeSize;
-	if (exeSize >= 52 + 32 && memcmp(exe, "\x7f" "ELF", 4) == 0) {
-		const uint64_t end = (uint64_t)Read32(exe + 52 + 4) + Read32(exe + 52 + 16);
-		if (end <= exeSize) loadedEnd = (size_t)end;
+// The program the PSP loads, by address.
+struct LoadedElf {
+	struct Segment { uint32_t offset, address, fileSize, memorySize; };
+	std::vector<Segment> segments;
+
+	bool Parse(const uint8_t *exe, size_t size) {
+		if (size < 52 || memcmp(exe, "\x7f" "ELF\x01\x01", 6) != 0) return false;
+		const uint32_t type = Read32(exe + 16) & 0xFFFF, headerBytes = Read32(exe + 40) >> 16;
+		const uint32_t headers = Read32(exe + 28), headerCount = Read32(exe + 44) & 0xFFFF;
+		if (type != 2 || headerBytes != PHDR_BYTES || !headerCount || headerCount > 64 ||
+			headers > size || (size_t)headerCount * PHDR_BYTES > size - headers) return false;
+		for (uint32_t i = 0; i < headerCount; ++i) {
+			const uint8_t *h = exe + headers + i * PHDR_BYTES;
+			if (Read32(h) != 1) continue;  // PT_LOAD
+			const Segment s{Read32(h + 4), Read32(h + 8), Read32(h + 16), Read32(h + 20)};
+			if (s.offset > size || s.fileSize > size - s.offset || s.fileSize > s.memorySize ||
+				s.address >= USER_MEMORY_END || s.memorySize > USER_MEMORY_END - s.address) return false;
+			segments.push_back(s);
+		}
+		return !segments.empty();
 	}
-	auto originalAt = [&](uint32_t offset, uint32_t length) -> const uint8_t * {
-		for (const Run &r : original)
-			if (offset >= r.offset && length <= r.length && offset - r.offset <= r.length - length) return r.data + (offset - r.offset);
-		return nullptr;
-	};
-	constexpr uint32_t HEADER_LO = 68, HEADER_HI = 76;
-	const size_t size = std::max<size_t>(exeSize, targetSize);
-	if (size > 24 * 1024 * 1024) return MergeResult::Damaged;
+	// File offset of `length` loaded bytes at `address`, or -1.
+	int64_t Find(uint32_t address, uint32_t length) const {
+		for (const Segment &s : segments)
+			if (address >= s.address && length <= s.fileSize && address - s.address <= s.fileSize - length)
+				return (int64_t)s.offset + (address - s.address);
+		return -1;
+	}
+	// Code with fixed addresses behind the program, in the game's heap (DX Tech: 08D48494,
+	// 09BD4120...). It only works while the heap stays laid out as the ISO's author had it.
+	bool HasFixedHeapAddresses(const uint8_t *exe) const {
+		constexpr uint32_t GAME_CONSTANT = 0x094F2095;  // a number in the original game, not an address
+		constexpr uint32_t STACKS = 0x09F00000;         // threads' stacks at the top, not the heap
+		uint32_t end = 0;
+		for (const Segment &s : segments) end = std::max(end, s.address + s.memorySize);
+		for (const Segment &s : segments) {
+			const uint8_t *words = exe + s.offset;
+			const uint32_t count = s.fileSize / 4;
+			for (uint32_t i = 0; i < count; ++i) {
+				const uint32_t lui = Read32(words + i * 4), reg = (lui >> 16) & 31;
+				if (lui >> 21 != 0x1E0) continue;
+				for (uint32_t n = i + 1; n < count && n <= i + 8; ++n) {
+					const uint32_t w = Read32(words + n * 4), op = w >> 26;
+					const bool load = (op >= 32 && op <= 46) || op == 49 || op == 57;
+					if (((w >> 21) & 31) == reg && (op == 9 || op == 13 || load)) {
+						const uint32_t low = w & 0xFFFF;
+						const uint32_t address = (lui << 16) + (op == 13 ? low : (uint32_t)(int32_t)(int16_t)low);
+						if (address >= end && address < STACKS && address != GAME_CONSTANT) return true;
+						break;
+					}
+					if (op == 15 && ((w >> 16) & 31) == reg) break;
+				}
+			}
+		}
+		return false;
+	}
+};
+
+const char *FeatureName(uint32_t feature) {
+	switch (feature) {
+	case FEATURE_LOBBY: return "automatic lobby";
+	case FEATURE_LOBBY_SELECTOR: return "lobby selector";
+	case FEATURE_STAGES: return "multiplayer stages";
+	default: return "feature";
+	}
+}
+
+}  // namespace
+
+// Where a version 4 patch keeps its add-ons (behind the runs, the restore section
+// and the feature groups), or 0.
+static size_t AddonOffset(const uint8_t *patch, size_t patchSize) {
+	if (!patch || patchSize < HEADER_BYTES || memcmp(patch, "T6MD", 4) != 0 || Read32(patch + 4) != 4) return 0;
+	Reader r{patch + 80, patchSize - 80};
+	r.Bytes(r.U32());
+	r.Bytes(r.U32());
+	for (uint32_t groups = r.U32(); groups && r.ok; --groups) {
+		r.U32();
+		r.Bytes(r.U32());
+	}
+	return r.ok ? (size_t)(r.p - patch) : 0;
+}
+
+bool AddToModded(const uint8_t *patch, size_t patchSize, uint32_t enabled, const uint8_t *exe, size_t exeSize,
+	std::vector<uint8_t> *out, std::vector<CodeBlock> *code, std::string *reason, uint32_t *isoFeatures) {
+	auto fail = [&](const char *why) { out->clear(); code->clear(); if (reason) *reason = why; return false; };
+	if (isoFeatures) *isoFeatures = 0;
+	out->clear();
+	code->clear();
+	const size_t at = AddonOffset(patch, patchSize);
+	if (!at) return fail(DAMAGED);
+	Reader section{patch + at, patchSize - at};
+	const uint32_t packedSize = section.U32();
+	const uint8_t *packed = section.Bytes(packedSize);
+	std::string body;
+	std::vector<Addon> addons;
+	if (!packed || section.left || !decompress_string(std::string((const char *)packed, packedSize), &body) || !ParseAddons(body, &addons))
+		return fail(DAMAGED);
+	LoadedElf elf;
+	if (!elf.Parse(exe, exeSize)) return fail(KEPT_AS_IS);
+
+	std::string added, leftOut;
 	out->assign(exe, exe + exeSize);
-	out->resize(size, 0);
-	uint8_t header[HEADER_HI - HEADER_LO];
-	const uint8_t *headerOriginal = originalAt(HEADER_LO, HEADER_HI - HEADER_LO);
-	if (!headerOriginal) return MergeResult::Damaged;
-	memcpy(header, headerOriginal, sizeof(header));
-	for (const Run &r : runs) {
-		if ((size_t)r.offset + r.length > targetSize) return MergeResult::Damaged;
-		if (r.offset >= HEADER_LO && r.offset + r.length <= HEADER_HI) {
-			memcpy(header + (r.offset - HEADER_LO), r.data, r.length);  // the mod's load size
+	for (const Addon &a : addons) {
+		auto original = [&](const AddonSpot &s) {
+			const int64_t file = elf.Find(s.address, s.length);
+			return file >= 0 && memcmp(exe + file, s.before, s.length) == 0;
+		};
+		// A feature is added whole or not at all: the ISO must still have the game's
+		// own code at every spot. Otherwise it brings its own version, which stays.
+		if (!std::all_of(a.spots.begin(), a.spots.end(), [&](const AddonSpot &s) { return (s.flags & SPOT_OPTIONAL) || original(s); })) {
+			if (isoFeatures) *isoFeatures |= a.feature;
 			continue;
 		}
-		const size_t have = r.offset < exeSize ? std::min<size_t>(r.length, exeSize - r.offset) : 0;
-		if (have == r.length && memcmp(exe + r.offset, r.data, r.length) == 0) continue;  // already there
-		if ((size_t)r.offset + r.length <= expectedBase) {
-			// Inside the original: every word must be the original or already this mod's.
-			const uint32_t lo = r.offset & ~3u, hi = (r.offset + r.length + 3) & ~3u;
-			const uint8_t *orig = hi <= expectedBase && hi <= exeSize ? originalAt(lo, hi - lo) : nullptr;
-			if (!orig) return MergeResult::Conflict;
-			uint8_t word[4];
-			bool keepTheirs = false;
-			for (uint32_t w = lo; w < hi && !keepTheirs; w += 4) {
-				memcpy(word, orig + (w - lo), 4);
-				for (uint32_t b = 0; b < 4; ++b)
-					if (w + b >= r.offset && w + b < r.offset + r.length) word[b] = r.data[w + b - r.offset];
-				if (memcmp(exe + w, word, 4) != 0 && memcmp(exe + w, orig + (w - lo), 4) != 0) keepTheirs = true;
-			}
-			// The ISO's own change right next to this hook (e.g. DX Tech's stage
-			// select code just after the all-stages hook) is its own feature at this
-			// spot: keep it. Only words whose original is known can be compared.
-			for (uint32_t w = lo >= NEIGHBOR_BYTES ? lo - NEIGHBOR_BYTES : 0; w < hi + NEIGHBOR_BYTES && !keepTheirs; w += 4) {
-				if (w >= lo && w < hi) continue;
-				if (w + 4 > expectedBase || w + 4 > exeSize) break;
-				const uint8_t *known = originalAt(w, 4);
-				if (known && memcmp(exe + w, known, 4) != 0) keepTheirs = true;
-			}
-			if (keepTheirs) {
-				if (++g_lastKeptSpots > MAX_KEPT_SPOTS) return MergeResult::Conflict;
-				continue;  // the ISO's own feature at this spot stays
-			}
-		} else {
-			if (r.offset < expectedBase) return MergeResult::Conflict;  // straddles the original's end
-			for (size_t i = 0; i < have; ++i)
-				if (r.offset + i < loadedEnd && exe[r.offset + i] != 0) return MergeResult::Conflict;  // the ISO's own code
+		const bool on = (enabled & a.feature) != 0;
+		if (on && (a.flags & ADDON_MOVES_HEAP) && elf.HasFixedHeapAddresses(exe)) {
+			leftOut += (leftOut.empty() ? "" : ", ") + std::string(FeatureName(a.feature));
+			continue;
 		}
-		memcpy(out->data() + r.offset, r.data, r.length);
+		bool used = false;
+		for (const AddonSpot &s : a.spots) {
+			if ((s.flags & SPOT_WATCH) || (!on && !(s.flags & SPOT_ALWAYS)) || !original(s)) continue;
+			memcpy(out->data() + elf.Find(s.address, s.length), s.after, s.length);
+			used = true;
+		}
+		if (!used) continue;
+		code->push_back({a.address, std::vector<uint8_t>(a.code, a.code + a.size)});
+		if (on) added += (added.empty() ? "" : ", ") + std::string(FeatureName(a.feature));
 	}
-	if (exeSize < HEADER_HI) return MergeResult::Damaged;
-	for (uint32_t at = HEADER_LO; at < HEADER_HI; at += 4) {
-		const uint32_t mine = Read32(header + (at - HEADER_LO)), theirs = Read32(exe + at);
-		const uint32_t value = std::max(mine, theirs);
-		for (int b = 0; b < 4; ++b) (*out)[at + b] = (uint8_t)(value >> (8 * b));
-	}
-	return MergeResult::Merged;
+	if (code->empty()) return fail(KEPT_AS_IS);
+	if (reason) *reason = "This Tekken 6 is modded, and all its own features were kept." + (added.empty() ? std::string() : " Added: " + added + ".") +
+		(leftOut.empty() ? std::string() : " Not added, because they would break its own features: " + leftOut + ".");
+	return true;
 }
 
 bool ApplyPatch(const uint8_t *patch, size_t patchSize, const uint8_t *base, size_t baseSize,
-	std::vector<uint8_t> *out, std::string *reason, bool *restored) {
+	std::vector<uint8_t> *out, std::string *reason) {
 	auto fail = [&](const char *why) { if (reason) *reason = why; return false; };
-	if (restored) *restored = false;
 	if (!patch || !base || !out) return fail("missing data");
 	if (patchSize < HEADER_BYTES || memcmp(patch, "T6MD", 4) != 0)
 		return fail(DAMAGED);
 	const uint32_t version = Read32(patch + 4);
-	if (version < 1 || version > 3)
+	if (version < 1 || version > 4)
 		return fail(DAMAGED);
 	const uint32_t expectedBase = Read32(patch + 8);
 	const uint32_t targetSize = Read32(patch + 44);
@@ -194,29 +273,7 @@ bool ApplyPatch(const uint8_t *patch, size_t patchSize, const uint8_t *base, siz
 	std::string body;
 	if (!decompress_string(std::string((const char *)patch + HEADER_BYTES, packedSize), &body) || body.size() < 4)
 		return fail(DAMAGED);
-	if (Sha256(base, expectedBase) != baseSha) {
-		// An already modded executable: keep it, add only what it lacks (Update 72).
-		const size_t restoreAt = HEADER_BYTES + packedSize;
-		if (version < 2 || patchSize - restoreAt < 4) return fail(NOT_ORIGINAL);
-		const uint32_t restorePacked = Read32(patch + restoreAt);
-		if (restorePacked > patchSize - restoreAt - 4) return fail(DAMAGED);
-		std::string restoreBody;
-		if (!decompress_string(std::string((const char *)patch + restoreAt + 4, restorePacked), &restoreBody))
-			return fail(DAMAGED);
-		std::vector<Run> runs, original;
-		if (!ParseRuns(body, &runs) || !ParseRuns(restoreBody, &original)) return fail(DAMAGED);
-		switch (MergeIntoModded(runs, original, expectedBase, targetSize, base, baseSize, out)) {
-		case MergeResult::Merged:
-			if (restored) *restored = true;
-			return true;
-		case MergeResult::Conflict:
-			out->clear();
-			return fail(KEPT_AS_IS);
-		default:
-			out->clear();
-			return fail(DAMAGED);
-		}
-	}
+	if (Sha256(base, expectedBase) != baseSha) return fail(NOT_ORIGINAL);
 
 	out->assign(targetSize, 0);
 	memcpy(out->data(), base, expectedBase);
@@ -229,7 +286,7 @@ bool ApplyPatch(const uint8_t *patch, size_t patchSize, const uint8_t *base, siz
 }
 
 bool SwitchOffFeatures(const uint8_t *patch, size_t patchSize, uint32_t enabled, std::vector<uint8_t> *exe) {
-	if (!patch || !exe || patchSize < HEADER_BYTES || memcmp(patch, "T6MD", 4) != 0 || Read32(patch + 4) != 3) return false;
+	if (!patch || !exe || patchSize < HEADER_BYTES || memcmp(patch, "T6MD", 4) != 0 || (Read32(patch + 4) != 3 && Read32(patch + 4) != 4)) return false;
 	// Skip the runs and the restore section to the feature groups.
 	size_t at = HEADER_BYTES;
 	const uint32_t packedSize = Read32(patch + 80);
@@ -270,7 +327,7 @@ bool SwitchOffFeatures(const uint8_t *patch, size_t patchSize, uint32_t enabled,
 		}
 		if (q != end) return false;
 	}
-	return at == patchSize;
+	return Read32(patch + 4) == 3 ? at == patchSize : at < patchSize;  // version 4: the add-ons follow
 }
 
 void SetActiveFeatures(uint32_t features) {
@@ -282,8 +339,10 @@ uint32_t ActiveFeatures() {
 }
 
 bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elfSize,
-	std::vector<uint8_t> *out, std::string *reason, uint32_t enabled) {
+	std::vector<uint8_t> *out, std::vector<CodeBlock> *code, std::string *reason, uint32_t enabled, uint32_t *active) {
+	code->clear();
 	if (reason) reason->clear();
+	if (active) *active = 0;
 	if (discID != "ULUS10466") return false;
 	size_t size = 0;
 	std::unique_ptr<uint8_t[]> patch(g_VFS.ReadFile(ASSET_PATH, &size));
@@ -291,15 +350,27 @@ bool PatchBootExecutable(std::string_view discID, const uint8_t *elf, size_t elf
 		if (reason) *reason = "A RollbackPSPTekken file is missing. Reinstall the app.";
 		return false;
 	}
-	bool restored = false;
-	const bool applied = ApplyPatch(patch.get(), size, elf, elfSize, out, reason, &restored);
-	if (applied && (enabled & FEATURE_ALL) != FEATURE_ALL && !SwitchOffFeatures(patch.get(), size, enabled, out)) {
-		out->clear();
-		if (reason) *reason = DAMAGED;
+	std::string why;
+	if (ApplyPatch(patch.get(), size, elf, elfSize, out, &why)) {
+		if ((enabled & FEATURE_ALL) != FEATURE_ALL && !SwitchOffFeatures(patch.get(), size, enabled, out)) {
+			out->clear();
+			if (reason) *reason = DAMAGED;
+			return false;
+		}
+		if (active) *active = enabled & FEATURE_ALL;
+		return true;
+	}
+	if (why != NOT_ORIGINAL) {
+		if (reason) *reason = why;
 		return false;
 	}
-	if (applied && restored && reason) *reason = MERGED;
-	return applied;
+	uint32_t isoFeatures = 0;
+	if (!AddToModded(patch.get(), size, enabled, elf, elfSize, out, code, reason, &isoFeatures)) return false;
+	// Rollback pairs players by their match features. The rank overlay only reads the
+	// match and draws, and a modded ISO never gets it: it counts as a full game, as
+	// modded ISOs always have. Its own stages count as the stage feature.
+	if (active) *active = (enabled & (FEATURE_LOBBY | FEATURE_LOBBY_SELECTOR | FEATURE_STAGES)) | FEATURE_RANK | (isoFeatures & FEATURE_STAGES);
+	return true;
 }
 
 void SetBootExecutableDigest(const uint8_t *elf, size_t size) {

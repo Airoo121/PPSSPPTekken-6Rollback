@@ -471,7 +471,7 @@ void DoState(PointerWrap &p, bool useParallelCopy, const StateMemoryCopy *stateC
 void Shutdown() {
 	CoreShutdownLock coreLock = Core_LockAgainstShutdown();
 	// Never leave RAM pages read-only (or a view pointer) behind an unmap.
-	RollbackWriteTracker::Global().Detach();
+	RollbackWriteTracker::DetachAll();
 	u32 flags = 0;
 	MemoryMap_Shutdown();
 	base = nullptr;

@@ -377,6 +377,14 @@ void UIContext::DrawTextShadowRect(std::string_view str, const Bounds &bounds, u
 	DrawTextRect(str, bounds, color, align);
 }
 
+void UIContext::FillRoundRect(const UI::Drawable &drawable, const Bounds &bounds, float radius, RoundCorners corners) {
+	if (drawable.type != UI::DRAW_SOLID_COLOR || corners == RoundCorners::None) {
+		FillRect(drawable, bounds);
+	} else if (drawable.color & 0xFF000000) {
+		uidrawbuffer_->DrawRoundRect(bounds, radius, drawable.color, corners);
+	}
+}
+
 void UIContext::FillRect(const UI::Drawable &drawable, const Bounds &bounds) {
 	// Only draw if alpha is non-zero.
 	if ((drawable.color & 0xFF000000) == 0)

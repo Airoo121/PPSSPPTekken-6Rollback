@@ -149,6 +149,7 @@ static void UnexportFuncSymbol(const FuncSymbolExport &func);
 // Custom-firmware "SystemControl" (SystemCtrlForKernel) start-module handler, registered by
 // Chinese-patch loaders (see sctrlHENSetStartModuleHandler below).
 static u32 g_startModuleHandler = 0;
+static const std::map<u32, u32> *g_rollbackReplacements = nullptr;
 
 static bool KernelImportModuleFuncs(PSPModule *module, u32 *firstImportStubAddr, bool reimporting = false);
 
@@ -296,8 +297,7 @@ void PSPModule::DoState(PointerWrap &p) {
 	if (p.mode == p.MODE_READ) {
 		// On load state, we re-examine in case our syscall ids changed.
 		if (libstub != 0) {
-			importedFuncs.clear();
-			// Imports reloaded in KernelModuleDoState.
+			if (!g_rollbackReplacements) importedFuncs.clear();
 		} else {
 			// Older save state.  Let's still reload, but this may not pick up new flags, etc.
 			bool foundBroken = false;
@@ -486,10 +486,16 @@ static void __KernelModuleInit() {
 	actionAfterModule = __KernelRegisterActionType(AfterModuleEntryCall::Create);
 }
 
+void __KernelModuleSetRollbackRestore(const std::map<u32, u32> *replacements) {
+	g_rollbackReplacements = replacements;
+}
+
 void __KernelModuleDoState(PointerWrap &p, const std::function<void(const char *)> *stageMarker) {
 	auto s = p.Section("sceKernelModule", 1, 4);
 	if (!s)
 		return;
+	const bool rollback = p.mode == p.MODE_READ && g_rollbackReplacements;
+	const std::set<SceUID> liveModules = rollback ? loadedModules : std::set<SceUID>();
 
 	Do(p, actionAfterModule);
 
@@ -519,8 +525,19 @@ void __KernelModuleDoState(PointerWrap &p, const std::function<void(const char *
 		g_startModuleHandler = 0;
 	}
 
+	if (rollback && s >= 2 && loadedModules == liveModules) {
+		RestoreSavedReplacements(*g_rollbackReplacements);
+		if (stageMarker) (*stageMarker)("module_kept");
+		return;
+	}
 	if (p.mode == p.MODE_READ) {
 		u32 error;
+		if (rollback) {
+			for (SceUID moduleId : loadedModules) {
+				PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+				if (module && module->libstub != 0) module->importedFuncs.clear();
+			}
+		}
 		// We process these late, since they depend on loadedModules for interlinking.
 		for (SceUID moduleId : loadedModules) {
 			PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
@@ -1548,12 +1565,20 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 		std::vector<u8> modded;
 		std::string reason;
 		// v1.0.6.2: each Enhanced Feature has its own switch.
-		uint32_t features = 0;
+		uint32_t features = 0, active = 0;
 		if (g_Config.bTekken6ModLobby) features |= Tekken6Mods::FEATURE_LOBBY;
 		if (g_Config.bTekken6ModLobbySelector) features |= Tekken6Mods::FEATURE_LOBBY_SELECTOR;
 		if (g_Config.bTekken6ModStages) features |= Tekken6Mods::FEATURE_STAGES;
 		if (g_Config.bTekken6ModRank) features |= Tekken6Mods::FEATURE_RANK;
-		if (Tekken6Mods::PatchBootExecutable(g_paramSFO.GetDiscID(), ptr, elfSize, &modded, &reason, features)) {
+		std::vector<Tekken6Mods::CodeBlock> blocks;
+		if (Tekken6Mods::PatchBootExecutable(g_paramSFO.GetDiscID(), ptr, elfSize, &modded, &blocks, &reason, features, &active)) {
+			for (const auto &block : blocks) {
+				// Nothing else is this high in system memory at boot.
+				const u32 at = kernelMemory.AllocAt(block.address, (u32)block.bytes.size(), "Tekken6Mods");
+				_assert_msg_(at == block.address, "No system memory for the Tekken 6 features at %08x", block.address);
+				Memory::MemcpyUnchecked(at, block.bytes.data(), (u32)block.bytes.size());
+				NotifyMemInfo(MemBlockFlags::WRITE, at, (u32)block.bytes.size(), "Tekken6Mods");
+			}
 			u8 *buffer = new u8[modded.size()];
 			memcpy(buffer, modded.data(), modded.size());
 			delete [] newptr;
@@ -1563,8 +1588,8 @@ static PSPModule *__KernelLoadELFFromPtr(const u8 *ptr, size_t elfSize, u32 load
 			NOTICE_LOG(Log::sceModule, "Tekken 6 mods applied (%d bytes): automatic lobby %s, lobby selector %s, all stages %s, rank progress %s%s", (int)elfSize,
 				features & Tekken6Mods::FEATURE_LOBBY ? "on" : "off", features & Tekken6Mods::FEATURE_LOBBY_SELECTOR ? "on" : "off",
 				features & Tekken6Mods::FEATURE_STAGES ? "on" : "off", features & Tekken6Mods::FEATURE_RANK ? "on" : "off",
-				reason.empty() ? "" : " - merged into an already modded ISO, its own features kept");
-			Tekken6Mods::SetActiveFeatures(features | 0x80000000u);  // high bit: mods applied, even with every switch off
+				reason.empty() ? "" : (" - " + reason).c_str());
+			Tekken6Mods::SetActiveFeatures(active | 0x80000000u);  // high bit: mods applied, even with every switch off
 			Tekken6Mods::SetBootNotice(true, reason);
 		} else if (!reason.empty()) {
 			WARN_LOG(Log::sceModule, "Tekken 6 mods not applied: %s", reason.c_str());

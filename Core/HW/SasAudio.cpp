@@ -24,6 +24,7 @@
 #include "Core/HLE/sceAtrac.h"
 #include "Core/HLE/scePower.h"
 #include "Core/Config.h"
+#include "Core/SaveState.h"
 #include "Core/Reporting.h"
 #include "Core/Util/AudioFormat.h"
 #include "Core/System.h"
@@ -433,6 +434,10 @@ void SasInstance::ClearGrainSize() {
 }
 
 void SasInstance::SetGrainSize(int newGrainSize) {
+	// R19: Skip delete[]/new[] churn when grainSize is unchanged (every rollback restore).
+	if (grainSize == newGrainSize && mixBuffer != nullptr && sendBuffer != nullptr && sendBufferDownsampled != nullptr) {
+		return;
+	}
 	grainSize = newGrainSize;
 
 	// If you change the sizes here, don't forget DoState().
@@ -798,10 +803,9 @@ void SasInstance::DoState(PointerWrap &p) {
 		DoArray(p, sendBuffer, grainSize * 2);
 	}
 	if (sendBuffer != NULL && grainSize > 0) {
-		// Backwards compat
-		int16_t *resampleBuf = new int16_t[grainSize * 4 + 3]();
+		// Backwards compat (R19: stack buffer instead of per-capture/restore heap new[]/delete[])
+		int16_t resampleBuf[PSP_SAS_MAX_GRAIN * 4 + 3]{};
 		DoArray(p, resampleBuf, grainSize * 4 + 3);
-		delete[] resampleBuf;
 	}
 
 	int n = PSP_SAS_VOICES_MAX;
@@ -812,9 +816,13 @@ void SasInstance::DoState(PointerWrap &p) {
 		return;
 	}
 	DoArray(p, voices, ARRAY_SIZE(voices));
+	const int prevReverbType = waveformEffect.type;
 	Do(p, waveformEffect);
 	if (p.mode == p.MODE_READ) {
-		reverb_.SetPreset(waveformEffect.type);
+		// R19: Avoid 256 KiB reverb workspace memset when preset type did not change during rollback restore.
+		if (!SaveState::RollbackCompactLayout() || waveformEffect.type != prevReverbType) {
+			reverb_.SetPreset(waveformEffect.type);
+		}
 		// SetPreset() alone would leave Echo/Delay at their defaults, since those two compute
 		// their parameters from the delay/feedback we just restored.
 		reverb_.SetParams(waveformEffect.delay, waveformEffect.feedback);

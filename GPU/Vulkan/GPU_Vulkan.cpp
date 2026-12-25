@@ -29,10 +29,10 @@
 
 #include "Core/Config.h"
 #include "Core/Core.h"
-#include "Core/Tekken6RollbackSession.h"
 #include "Core/Reporting.h"
 #include "Core/System.h"
 #include "Core/ELF/ParamSFO.h"
+#include "Core/Tekken6RollbackSession.h"
 
 #include "GPU/GPUState.h"
 #include "GPU/Common/FramebufferManagerCommon.h"

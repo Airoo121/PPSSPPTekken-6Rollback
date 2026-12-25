@@ -144,6 +144,9 @@ private:
 	bool autoLoadFailed_ = false;  // to prevent repeat reloads
 	bool readyToFinishBoot_ = false;
 	bool skipBufferEffects_ = false;  // cached state, fetched once per frame.
+	// OpenChat() was called while the chat menu didn't exist yet (PPSSPP v2.0 062dbf0c).
+	bool openChatAfterCreate_ = false;
+	bool openChatFocus_ = false;
 
 	uint32_t clearColor_ = 0;
 };

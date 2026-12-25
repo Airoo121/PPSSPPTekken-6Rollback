@@ -932,6 +932,12 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 		return;
 	}
 
+	// Rollback draw discard (replay frames, and live frames adaptive drawing won't
+	// present) happens only at the draw engine's Flush (DiscardRollbackReplayFlush).
+	// Every command still runs this normal path, so prim merging, queue state and
+	// therefore the emulated GE cycle charge are identical to a drawn frame. An
+	// early-return fast path here could not match that: merged commands skip the
+	// 2-cycle charge and merging depends on queue fullness (2026-12-16 desync).
 	CheckDepthUsage(vfb);
 
 	const void *verts = Memory::GetPointerUnchecked(gstate_c.vertexAddr);

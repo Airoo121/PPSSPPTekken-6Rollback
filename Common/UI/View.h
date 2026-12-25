@@ -116,6 +116,8 @@ struct Theme {
 	uint32_t scrollbarColor;
 	uint32_t popupSliderColor;
 	uint32_t popupSliderFocusedColor;
+
+	float choiceRoundRadius = 12.0f;
 };
 
 // The four cardinal directions should be enough, plus Prev/Next in "element order".
@@ -489,6 +491,10 @@ public:
 		autoResult_ = result;
 	}
 
+	// Square unless asked for, so only screens that set it get the rounded v2.0 look.
+	virtual void SetRoundCorners(RoundCorners corners = RoundCorners::All) { roundCorners_ = corners; }
+	RoundCorners GetRoundCorners() const { return roundCorners_; }
+
 	void SetAlwaysVisibleInSearch(bool alwaysVisible) {
 		alwaysVisibleInSearch_ = alwaysVisible;
 	}
@@ -514,6 +520,7 @@ protected:
 
 	// Whether to use popup colors for styling.
 	bool popupStyle_ = false;
+	RoundCorners roundCorners_ = RoundCorners::None;
 	bool hasAutoResult_ = false;
 	DialogResult autoResult_ = DR_OK;
 
@@ -556,7 +563,7 @@ protected:
 	// the event.
 	// Use it for checking/unchecking checkboxes, etc.
 	virtual void ClickInternal();
-	void DrawBG(UIContext &dc, const Style &style);
+	void DrawBG(UIContext &dc, const Style &style, float radiusFactor = 1.0f);
 
 	CallbackColorTween *bgColor_ = nullptr;
 	float bgColorLast_ = 0.0f;

@@ -170,7 +170,7 @@ void Init() {
 	// A memory expansion imported with the PSP folder must not displace the
 	// 32 MiB layout used by the Tekken 6 rollback profile.
 	const bool keepRollbackMemory = gameID == "ULUS10466" && Memory::g_MemorySize == Memory::RAM_NORMAL_SIZE &&
-		g_Config.Tekken6RollbackEnabledAtBoot(gameID);
+		g_Config.bEnableTekken6Rollback;
 	std::vector<PluginInfo> plugins = FindPlugins(gameID, g_Config.sLanguageIni);
 	prxPlugins.clear();
 	for (auto &plugin : plugins) {

@@ -24,6 +24,7 @@
 #include "Common/Thread/ParallelLoop.h"
 #include "Common/Thread/ThreadManager.h"
 #include "Core/CoreTiming.h"
+#include "Core/SaveState.h"
 #include "Core/Debugger/MemBlockInfo.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/ErrorCodes.h"
@@ -378,7 +379,10 @@ void __KernelMemoryDoState(PointerWrap &p)
 		__KernelRestoreOldWaitTimeoutEvent(oldTimeoutEvent, "TlsplTimeout");
 	}
 
-	MemBlockInfoDoState(p);
+	// R6: Skip pure debugger MemBlockInfo map (2 MiB cache thrash) during rollback snapshots.
+	if (!SaveState::RollbackCompactLayout()) {
+		MemBlockInfoDoState(p);
+	}
 }
 
 void __KernelMemoryShutdown()

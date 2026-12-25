@@ -21,6 +21,7 @@
 #include <limits>
 #include <algorithm>
 
+#include "ppsspp_config.h"
 #include "Common/Data/Convert/SmallDataConvert.h"
 #include "Common/Math/math_util.h"
 
@@ -510,6 +511,35 @@ namespace MIPSInt
 
 		// TODO: Always use the more accurate path in interpreter?
 		bool useAccurateDot = USE_VFPU_DOT || PSP_CoreParameter().compat.flags().MoreAccurateVMMUL;
+#if PPSSPP_ARCH(ARM64_NEON)
+		// R4: Fast bit-exact 4-lane NEON multi-dot path when no prefix is active (Tekken 6 VMMUL).
+		// v1.0.7 fix (2026-12-19): this tested S/T prefix == 0, but "no prefix" is 0xE4
+		// (passthru, EatPrefixes), so it never ran: Vivo reports had vfpuMultiDotNeon 0
+		// and the profile showed vfpu_dot 7.3% + Int_Vmmul 1.9% of the emulation thread.
+		// With default prefixes the loop below applies no swizzle and no D prefix, and
+		// each element is vfpu_dot over the n terms (zero padding adds nothing), which
+		// vfpu_multi_dot gives bit for bit (checked at first use against
+		// vfpu_dot_reference; scalar on Inf/NaN or a failed check). x86 has no
+		// multi-dot and keeps the loop below.
+		if (useAccurateDot && mips->HasDefaultPrefix()) {
+			for (int a = 0; a < n; a++) {
+				vfpu_multi_dot(&d[a * 4], s, &t[a * 4], n, true);
+				for (int b = 0; b < n; b++) {
+					union { float f; uint32_t u; } sum = { d[a * 4 + b] };
+					if (my_isnan(sum.f)) {
+						sum.u = 0x7f800001;
+					} else if ((sum.u & 0x7F800000) == 0) {
+						sum.u &= 0xFF800000;
+					}
+					d[a * 4 + b] = sum.f;
+				}
+			}
+			WriteMatrix(mips, d, sz, vd);
+			PC += 4;
+			EatPrefixes(mips);
+			return;
+		}
+#endif
 		for (int a = 0; a < n; a++) {
 			for (int b = 0; b < n; b++) {
 				union { float f; uint32_t u; } sum = { 0.0f };

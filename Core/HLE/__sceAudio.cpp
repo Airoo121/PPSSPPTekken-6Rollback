@@ -68,41 +68,53 @@ static int audioHostIntervalCycles;
 static u64 rollbackSuppressedHostBlocks = 0;
 u64 __AudioRollbackSuppressedHostBlocks() { return rollbackSuppressedHostBlocks; }
 
-// Rollback splice. After a correction, host audio resumes from the corrected
-// game state, which does not continue the predicted audio already queued, so
-// the waveform jumps: a pop on every rollback. The first few blocks after a
-// correction are collected and pushed as one splice; the audio backend then
-// crossfades from the queued sound into them (System_AudioPushSplicedSamples).
-static constexpr int ROLLBACK_SPLICE_BLOCKS = 4;  // 256 samples, ~5.8 ms
+// Rollback audio. Replayed (corrected) frames are mixed but not played: their
+// predicted version is already queued. The corrected sound of those same frames
+// usually matches; where it does not, the queued sound would jump into the next
+// live block (a click on every rollback). The newest REPLAY_TAIL_SAMPLES of the
+// replay are kept and, when live output resumes, handed to the backend as the
+// corrected version of the newest queued samples: the same moment in time, so
+// nothing is skipped or repeated (System_AudioReplaceRecentSamples).
+static constexpr int REPLAY_TAIL_SAMPLES = 256;  // ~5.8 ms, 4 blocks
 static bool hostOutputWasSuppressed = false;
-static std::vector<s32> spliceBuffer;
-static int spliceBlocks = 0;
+static s32 replayTail[REPLAY_TAIL_SAMPLES * 2];
+static int replayTailWrite = 0;  // next sample slot in the ring
+static int replayTailFill = 0;
 static u64 rollbackDeclicks = 0;
 u64 __AudioRollbackDeclicks() { return rollbackDeclicks; }
 
 static void ResetRollbackDeclick() {
 	hostOutputWasSuppressed = false;
-	spliceBuffer.clear();
-	spliceBlocks = 0;
+	replayTailWrite = 0;
+	replayTailFill = 0;
 	rollbackDeclicks = 0;
 }
 
-// Returns true when the block was taken for (or completed) a splice.
-static bool PushRollbackSplice(const s32 *block, int frames, float multiplier) {
-	if (hostOutputWasSuppressed) {
-		hostOutputWasSuppressed = false;
-		spliceBuffer.clear();
-		spliceBlocks = ROLLBACK_SPLICE_BLOCKS;
+static void KeepReplayTail(const s32 *block, int frames) {
+	for (int i = 0; i < frames; ++i) {
+		replayTail[replayTailWrite * 2] = block[i * 2];
+		replayTail[replayTailWrite * 2 + 1] = block[i * 2 + 1];
+		replayTailWrite = (replayTailWrite + 1) % REPLAY_TAIL_SAMPLES;
+	}
+	replayTailFill = std::min(REPLAY_TAIL_SAMPLES, replayTailFill + frames);
+}
+
+// First live block after a replay: correct the newest queued samples.
+static void FinishRollbackAudio(float multiplier) {
+	hostOutputWasSuppressed = false;
+	if (replayTailFill <= 0)
+		return;
+	s32 ordered[REPLAY_TAIL_SAMPLES * 2];
+	const int first = (replayTailWrite - replayTailFill + REPLAY_TAIL_SAMPLES) % REPLAY_TAIL_SAMPLES;
+	for (int i = 0; i < replayTailFill; ++i) {
+		const int src = (first + i) % REPLAY_TAIL_SAMPLES;
+		ordered[i * 2] = replayTail[src * 2];
+		ordered[i * 2 + 1] = replayTail[src * 2 + 1];
+	}
+	// Counts only rollbacks whose sound actually changed.
+	if (System_AudioReplaceRecentSamples(ordered, replayTailFill, multiplier))
 		rollbackDeclicks++;
-	}
-	if (spliceBlocks <= 0)
-		return false;
-	spliceBuffer.insert(spliceBuffer.end(), block, block + frames * 2);
-	if (--spliceBlocks == 0) {
-		System_AudioPushSplicedSamples(spliceBuffer.data(), (int)spliceBuffer.size() / 2, multiplier);
-		spliceBuffer.clear();
-	}
-	return true;
+	replayTailFill = 0;
 }
 
 static s32 *mixBuffer;
@@ -693,14 +705,9 @@ void __AudioUpdate(bool resetRecording) {
 	const bool suppressHostOutput = Tekken6Rollback::CoreExperimentReplaying();
 	if (suppressHostOutput) {
 		++rollbackSuppressedHostBlocks;
-		// A splice still being collected is pushed as it is: a new correction
-		// started before it filled.
-		if (spliceBlocks > 0 && !spliceBuffer.empty()) {
-			System_AudioPushSplicedSamples(spliceBuffer.data(), (int)spliceBuffer.size() / 2,
-				Volume100ToMultiplier(std::clamp(g_Config.iGameVolume, 0, VOLUMEHI_FULL)));
-			spliceBuffer.clear();
-			spliceBlocks = 0;
-		}
+		if (!hostOutputWasSuppressed)
+			replayTailFill = 0;
+		KeepReplayTail(mixBuffer, hwBlockSize);
 		hostOutputWasSuppressed = true;
 	}
 	if (g_Config.bEnableSound && !suppressHostOutput) {
@@ -712,8 +719,9 @@ void __AudioUpdate(bool resetRecording) {
 			}
 		}
 
-		if (!PushRollbackSplice(mixBuffer, hwBlockSize, multiplier))
-			System_AudioPushSamples(mixBuffer, hwBlockSize, multiplier);
+		if (hostOutputWasSuppressed)
+			FinishRollbackAudio(multiplier);
+		System_AudioPushSamples(mixBuffer, hwBlockSize, multiplier);
 
 #ifndef MOBILE_DEVICE
 		if (g_Config.bSaveLoadResetsAVdumping && resetRecording) {

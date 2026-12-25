@@ -14,6 +14,7 @@ import android.util.Log;
 public class PowerSaveModeReceiver extends BroadcastReceiver {
 	private static final String TAG = PowerSaveModeReceiver.class.getSimpleName();
 	private static boolean isBatteryLow = false;
+	private ContentObserver mContentObserver;
 
 	@Override
 	public void onReceive(final Context context, final Intent intent) {
@@ -36,7 +37,7 @@ public class PowerSaveModeReceiver extends BroadcastReceiver {
 		filter.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
 		activity.registerReceiver(this, filter);
 
-		activity.getContentResolver().registerContentObserver(Settings.System.CONTENT_URI, true, new ContentObserver(null) {
+		mContentObserver = new ContentObserver(null) {
 			@Override
 			public void onChange(boolean selfChange, Uri uri) {
 				super.onChange(selfChange, uri);
@@ -50,11 +51,16 @@ public class PowerSaveModeReceiver extends BroadcastReceiver {
 					sendPowerSaving(activity);
 				}
 			}
-		});
+		};
+		activity.getContentResolver().registerContentObserver(Settings.System.CONTENT_URI, true, mContentObserver);
 		sendPowerSaving(activity);
 	}
 
 	public void destroy(final Context context) {
+		if (mContentObserver != null) {
+			context.getContentResolver().unregisterContentObserver(mContentObserver);
+			mContentObserver = null;
+		}
 		context.unregisterReceiver(this);
 	}
 

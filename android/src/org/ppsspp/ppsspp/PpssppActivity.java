@@ -843,13 +843,49 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		updateSystemUiVisibility();
 	}
 
+	// U5 (2026-12-18): setFrameRate() is only a hint and many skins (ColorOS, some
+	// MIUI) keep 90/144 Hz, where 60 fps frames judder. Ask the window for the
+	// panel's 120 Hz or 60 Hz mode (same resolution) instead; the system may still
+	// refuse (battery saver), which leaves things as they were.
+	private void applyPreferredDisplayMode() {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+		runOnUiThread(() -> {
+			try {
+				android.view.Display display = getWindowManager().getDefaultDisplay();
+				if (display == null) return;
+				android.view.Display.Mode current = display.getMode();
+				android.view.Display.Mode best = null;
+				for (android.view.Display.Mode mode : display.getSupportedModes()) {
+					if (mode.getPhysicalWidth() != current.getPhysicalWidth() || mode.getPhysicalHeight() != current.getPhysicalHeight()) continue;
+					float hz = mode.getRefreshRate();
+					float multiple = Math.round(hz / 60.0f);
+					if (multiple < 1 || multiple > 2 || Math.abs(hz - multiple * 60.0f) >= 1.0f) continue;
+					if (best == null || hz > best.getRefreshRate()) best = mode;
+				}
+				if (best == null) return;
+				android.view.WindowManager.LayoutParams params = getWindow().getAttributes();
+				if (params.preferredDisplayModeId == best.getModeId()) return;
+				params.preferredDisplayModeId = best.getModeId();
+				getWindow().setAttributes(params);
+				Log.i(TAG, "Preferred display mode " + best.getModeId() + " (" + best.getRefreshRate() + " Hz, panel was " + current.getRefreshRate() + " Hz)");
+			} catch (Exception e) {
+				Log.w(TAG, "Preferred display mode unavailable: " + e);
+			}
+		});
+	}
+
 	private void applyFrameRate(Surface surface, float frameRateHz) {
 		Log.i(TAG, "applyFramerate");
+		if (NativeApp.getDisplayFramerateMode() > 0)
+			applyPreferredDisplayMode();
 		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
 			return;
 		if (surface != null) {
 			try {
 				int method = NativeApp.getDisplayFramerateMode();
+				// Method 1 is "Request 60 Hz" in the menu: ask for the game's own 60 Hz
+				// (the system may still pick a 120 Hz mode that divides evenly). It used
+				// to request the panel's highest multiple of 60, i.e. 120 Hz.
 				if (method > 0) {
 					Log.i(TAG, "Setting desired framerate to " + frameRateHz + " Hz method=" + method);
 					switch (method) {
@@ -1101,7 +1137,10 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 
 		updateAudioFocus(this.audioManager, this.audioFocusChangeListener);
 		NativeApp.resume();
-		mSensorManager.registerListener(this, mAccelerometer, SensorManager.SENSOR_DELAY_GAME);
+		// R29: Avoid 50 Hz unconditional accelerometer JNI wakeups when tilt input is disabled.
+		if (mSensorManager != null && mAccelerometer != null && !NativeApp.queryConfig("tiltInputType").equals("0")) {
+			mSensorManager.registerListener(this, mAccelerometer, SensorManager.SENSOR_DELAY_GAME);
+		}
 
 		InputManager inputManager =
 			(InputManager)getSystemService(Context.INPUT_SERVICE);

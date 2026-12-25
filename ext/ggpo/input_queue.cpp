@@ -24,7 +24,9 @@ InputQueue::~InputQueue()
 void
 InputQueue::Init(int id, int input_size)
 {
-   _prediction_filter = nullptr;
+   _predictor = InputPredictor{};
+   memset(_observed_state, 0, sizeof _observed_state);
+   memset(_predicted_state, 0, sizeof _predicted_state);
    _id = id;
    _head = 0;
    _tail = 0;
@@ -46,6 +48,13 @@ InputQueue::Init(int id, int input_size)
    for (int i = 0; i < ARRAY_SIZE(_inputs); i++) {
       _inputs[i].size = input_size;
    }
+}
+
+void
+InputQueue::PredictNext(GameInput &input, unsigned char *state)
+{
+   if (_predictor.predict) _predictor.predict(state, input.bits, input.size);
+   input.frame++;
 }
 
 int
@@ -168,8 +177,8 @@ InputQueue::GetInput(int requested_frame, GameInput *input)
               PREVIOUS_FRAME(_head), _inputs[PREVIOUS_FRAME(_head)].frame);
          _prediction = _inputs[PREVIOUS_FRAME(_head)];
       }
-      if (_prediction_filter) _prediction_filter(_prediction.bits, _prediction.size);
-      _prediction.frame++;
+      memcpy(_predicted_state, _observed_state, sizeof _predicted_state);
+      PredictNext(_prediction, _predicted_state);
    }
 
    ASSERT(_prediction.frame >= 0);
@@ -180,6 +189,15 @@ InputQueue::GetInput(int requested_frame, GameInput *input)
     * frame number requested by the client, though.
     */
    *input = _prediction;
+   if (_predictor.predict) {
+      /*
+       * _prediction is for the oldest unconfirmed frame.  Walk on to the one
+       * asked for; AddInput() walks the same way, so both see the same values.
+       */
+      unsigned char state[InputPredictor::STATE_SIZE];
+      memcpy(state, _predicted_state, sizeof state);
+      while (input->frame < requested_frame) PredictNext(*input, state);
+   }
    input->frame = requested_frame;
    Log("returning prediction frame number %d (%d).\n", input->frame, _prediction.frame);
 
@@ -239,6 +257,7 @@ InputQueue::AddDelayedInputToQueue(GameInput &input, int frame_number)
    _first_frame = false;
 
    _last_added_frame = frame_number;
+   if (_predictor.observe) _predictor.observe(_observed_state, input.bits, input.size);
 
    if (_prediction.frame != GameInput::NullFrame) {
       ASSERT(frame_number == _prediction.frame);
@@ -264,7 +283,7 @@ InputQueue::AddDelayedInputToQueue(GameInput &input, int frame_number)
          Log("prediction is correct!  dumping out of prediction mode.\n");
          _prediction.frame = GameInput::NullFrame;
       } else {
-         _prediction.frame++;
+         PredictNext(_prediction, _predicted_state);
       }
    }
    ASSERT(_length <= INPUT_QUEUE_LENGTH);

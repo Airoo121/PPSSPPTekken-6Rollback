@@ -1050,7 +1050,7 @@ void MIPSCompileOp(MIPSOpcode op, MIPSComp::MIPSFrontendInterface *jit) {
 	// Ordinary calls emit register updates and jumps. HLE/replacement/trap
 	// compilation may use metadata outside the recorded instruction reads.
 	const u32 major = op.encoding >> 26;
-	if (MIPS_IS_EMUHACK(op.encoding) || (major == 0 && ((op.encoding & 63) == 12 || (op.encoding & 63) == 13))) Memory::RejectInstructionReadProof();
+	if (MIPS_IS_EMUHACK(op.encoding) || (major == 0 && (op.encoding & 63) == 13)) Memory::RejectInstructionReadProof();
 	if (op == 0)
 		return;
 	const MIPSInstruction *instr = MIPSGetInstruction(op);

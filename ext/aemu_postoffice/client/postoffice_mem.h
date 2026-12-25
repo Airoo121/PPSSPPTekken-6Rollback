@@ -17,6 +17,16 @@ struct pdp_session{
 	char *pdp_mac[6];
 	int16_t pdp_port;
 	int sock;
+	// UDP relay (ENet, PPSSPP v2.0). An ENet session has no native socket:
+	// `sock` holds a placeholder >= 0 (slot in use; also its identity) and
+	// the TCP-only features (keepalive, tx progress) are skipped. A revive
+	// reconnects to enet_addr with a new ENet connection, same identity.
+	void *enet_handle;
+	bool is_enet;
+	bool enet_reliable;
+	bool enet_init_acked;
+	bool enet_addr_set;
+	struct aemu_post_office_sock_addr enet_addr;
 	bool dead;
 	bool abort;
 	char recv_ring_buf[AEMU_POSTOFFICE_PDP_RECV_BUF];
@@ -31,6 +41,7 @@ struct pdp_session{
 	char server_addr[sizeof(native_sock6_addr) > sizeof(native_sock_addr) ? sizeof(native_sock6_addr) : sizeof(native_sock_addr)];
 	int server_addrlen;
 	int revives_since_data;
+	bool never_revive; // the owner reconnects by itself
 	int sends_since_revive;
 	// The first native socket number. Stays fixed across revives, so callers
 	// can identify the session even where a socket cannot be renumbered.

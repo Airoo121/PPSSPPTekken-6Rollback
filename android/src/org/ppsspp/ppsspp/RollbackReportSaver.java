@@ -114,7 +114,7 @@ public class RollbackReportSaver {
 			intent.setType("application/zip");
 			intent.putExtra(Intent.EXTRA_EMAIL, new String[] { REPORT_EMAIL });
 			intent.putExtra(Intent.EXTRA_SUBJECT, "RollbackPSPTekken problem report " + report.getName());
-			intent.putExtra(Intent.EXTRA_TEXT, "What happened:\n\n");
+			intent.putExtra(Intent.EXTRA_TEXT, "What happened:\n\nWhen (time, round):\n\nWi-Fi, mobile data or cable:\n\n");
 			intent.putExtra(Intent.EXTRA_STREAM, uri);
 			intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
 			Intent chooser = Intent.createChooser(intent, "Email report to " + REPORT_EMAIL);

@@ -47,7 +47,21 @@ static double frequencyMult;
 static LARGE_INTEGER startTime;
 static LARGE_INTEGER startFileTime;
 
-HANDLE Timer;
+// R14: Thread-local high-resolution waitable timer (ported from PPSSPP v2.0) to eliminate
+// global HANDLE Timer race and cut sleep_precise() busy-spin on weak Windows CPUs.
+static HANDLE GetSleepTimer() {
+	struct LocalTimer {
+		HANDLE h = nullptr;
+		LocalTimer() {
+			h = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+		}
+		~LocalTimer() {
+			if (h) CloseHandle(h);
+		}
+	};
+	static thread_local LocalTimer tlTimer;
+	return tlTimer.h;
+}
 int SchedulerPeriodMs = 10;
 INT64 QpcPerSecond;
 
@@ -63,8 +77,8 @@ void TimeInit() {
 	QpcPerSecond = frequency.QuadPart;
 	frequencyMult = 1.0 / frequency.QuadPart;
 
-	// The timer will be automatically deleted on process destruction. Don't need to CloseHandle.
-	Timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	// Warm up main thread's waitable timer.
+	(void)GetSleepTimer();
 
 	// TODO: We probably don't need this anymore if we are using the high res waitable timers?
 #if !PPSSPP_PLATFORM(UWP)
@@ -350,24 +364,18 @@ void sleep_precise(double seconds, const char *reason) {
 	QueryPerformanceCounter(&qpc);
 	INT64 targetQpc = (INT64)(qpc.QuadPart + seconds * QpcPerSecond);
 
-	if (Timer) { // Try using a high resolution timer first.
-		const double TOLERANCE = 0.001'02;
-		INT64 maxTicks = (INT64)SchedulerPeriodMs * 9'500;
-		for (;;) // Break sleep up into parts that are lower than scheduler period.
-		{
-			double remainingSeconds = (targetQpc - qpc.QuadPart) / (double)QpcPerSecond;
-			INT64 sleepTicks = (INT64)((remainingSeconds - TOLERANCE) * 10'000'000);
-			if (sleepTicks <= 0)
-				break;
+	HANDLE timer = GetSleepTimer();
+	if (timer) { // R14: Single coarse high-resolution waitable timer wait with 0.35 ms spin guard.
+		const double TOLERANCE = 0.000'35;
+		double remainingSeconds = (targetQpc - qpc.QuadPart) / (double)QpcPerSecond;
+		INT64 sleepTicks = (INT64)((remainingSeconds - TOLERANCE) * 10'000'000);
+		if (sleepTicks > 0) {
 			LARGE_INTEGER due;
-			due.QuadPart = -(sleepTicks > maxTicks ? maxTicks : sleepTicks);
-			// Note: SetWaitableTimerEx is not available on Vista.
-			if (!SetWaitableTimer(Timer, &due, 0, NULL, NULL, FALSE)) {
-				_dbg_assert_(false);
-				break;
+			due.QuadPart = -sleepTicks;
+			if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+				WaitForSingleObject(timer, INFINITE);
+				QueryPerformanceCounter(&qpc);
 			}
-			WaitForSingleObject(Timer, INFINITE);
-			QueryPerformanceCounter(&qpc);
 		}
 	} else { // Fallback to Sleep.
 		const double TOLERANCE = 0.000'02;

@@ -21,6 +21,53 @@
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 
+#if PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)
+#include "Common/CommonWindows.h"
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
+static void ApplyWindowsGameProcessPolicy() {
+	// R14: Opt out of Windows 11 EcoQoS throttling & 15.6 ms unfocused timer throttling
+	// via dynamic GetProcAddress so Windows 7/8 compatibility is 100% preserved.
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+	using SetProcessInformationFn = BOOL(WINAPI *)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+	if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+		if (auto fn = reinterpret_cast<SetProcessInformationFn>(GetProcAddress(k32, "SetProcessInformation"))) {
+			PROCESS_POWER_THROTTLING_STATE state{};
+			state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+			state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+			state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+			state.StateMask = 0;
+			fn(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+		}
+	}
+#endif
+}
+struct ScopedGameThreadPriority {
+	HANDLE mmcss = nullptr;
+	ScopedGameThreadPriority() {
+		DWORD taskIdx = 0;
+		mmcss = AvSetMmThreadCharacteristicsW(L"Games", &taskIdx);
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+	}
+	~ScopedGameThreadPriority() {
+		if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+	}
+};
+#elif PPSSPP_PLATFORM(ANDROID)
+#include <sys/resource.h>
+#include "android/jni/PerformanceHint.h"
+struct ScopedGameThreadPriority {
+	ScopedGameThreadPriority() {
+		// R10: Raise EmuThread/RenderThread scheduling priority on Android big.LITTLE SoCs.
+		setpriority(PRIO_PROCESS, 0, -4);
+	}
+};
+#else
+struct ScopedGameThreadPriority {};
+#endif
+
 enum class EmuThreadState {
 	RUNNING,
 	QUIT_REQUESTED,
@@ -39,6 +86,10 @@ bool MainThread_Ready() {
 static void EmuThreadFunc(GraphicsContext *graphicsContext, Application *application, std::function<bool (GraphicsContext *)> frame) {
 	INFO_LOG(Log::G3D, "Entering separate emu thread");
 	SetCurrentThreadName("EmuThread");
+#if PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)
+	ApplyWindowsGameProcessPolicy();
+#endif
+	ScopedGameThreadPriority threadPrioGuard;
 
 	g_emuThreadState = EmuThreadState::RUNNING;
 
@@ -53,6 +104,9 @@ static void EmuThreadFunc(GraphicsContext *graphicsContext, Application *applica
 		INFO_LOG(Log::G3D, "EmuThread: Entering loop");
 	}
 
+#if PPSSPP_PLATFORM(ANDROID)
+	PerformanceHintSession adpfSession;
+#endif
 	while (g_emuThreadState != EmuThreadState::QUIT_REQUESTED) {
 		// We're here again, so the game quit.  Restart Run() which controls the UI.
 		// This way they can load a new game.
@@ -60,6 +114,9 @@ static void EmuThreadFunc(GraphicsContext *graphicsContext, Application *applica
 		if (!frame(graphicsContext)) {
 			g_emuThreadState = EmuThreadState::QUIT_REQUESTED;
 		}
+#if PPSSPP_PLATFORM(ANDROID)
+		adpfSession.ReportFrame();
+#endif
 	}
 
 	INFO_LOG(Log::System, "emuThreadState was set to QUIT_REQUESTED, left EmuThreadFunc loop. Setting state to STOPPED.");
@@ -135,6 +192,10 @@ bool MainThreadFunc(GraphicsContext *graphicsContext, Application *application, 
 	}
 	if (graphicsContext->NeedsSeparateEmuThread()) {
 		SetCurrentThreadName("RenderThread");
+#if PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)
+		ApplyWindowsGameProcessPolicy();
+#endif
+		ScopedGameThreadPriority renderPrioGuard;
 
 		g_inLoop = true;
 		std::thread emuThread = EmuThread_Start(graphicsContext, application, frame);

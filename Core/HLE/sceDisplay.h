@@ -46,14 +46,25 @@ u64 __DisplayRollbackDiscardedFlushes();
 // Adaptive drawing during live rollback (slow device): activations, frames not
 // drawn or presented, current level + 10 x escalations to level 2, hold in ms.
 std::array<u64, 4> __DisplayRollbackAdaptiveDrawStats();
-// Time sync: live-rollback frame-time factor (1.0..1.5), applied only while
+// Time sync: live-rollback frame-time factor (0.98..1.5), applied only while
 // rollback is active. CPU owner only.
 void __DisplaySetRollbackSpeedFactor(double factor);
+// Since launch: host time live fights lost by falling too far behind, and
+// vblanks run inside rollback replays (kept out of host pacing).
+double __DisplayRollbackDroppedMs();
+u64 __DisplayRollbackReplayVblanks();
+// D6: the next live rollback frame lasts one frame longer (frame-advantage wait).
+void __DisplayRequestRollbackHoldFrame();
 // The rollback session marks a frame that included a wait for the opponent's input.
 void __DisplayNoteRollbackWait();
 // This device's own achievable game FPS (frames without waits), reported to the opponent.
 double __DisplayRollbackCapabilityFps();
 u64 __DisplayRollbackSkippedWaitFrames();
+// Lightweight ~0.5 s (30-frame) device performance probe (valid when samples >= 30).
+bool __DisplayGetDevicePerf(int *tier, double *capFps, double *p90WorkMs, int *unstablePct, int *samples);
+// Wall time (time_now_d) when this frame's emulation started: right after the
+// previous flip's frame-timing sleep. Diagnosis only (input send offset).
+double __DisplayRollbackFrameStart();
 
 // Wall time (time_now_d) when this frame's emulation started. Diagnosis only (input send timing).
 double __DisplayRollbackFrameStart();

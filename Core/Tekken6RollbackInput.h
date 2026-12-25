@@ -35,6 +35,44 @@ inline void WriteWord(uint8_t *p, uint32_t word) {
 	}
 }
 
+// Tekken 6's own button repeat (0x088AB0B0), used to predict a held input. A record
+// has two groups, raw and mapped buttons, of three words: held, just pressed and
+// repeat. A press sets all three bits; while the button stays down the repeat bit
+// comes back 20 updates later and then every 6. Predicting no repeat made a held
+// button cost the opponent ten rollbacks a second (2026-12-23: 265 for 12 changes).
+struct HoldRepeat {
+	static constexpr uint8_t FIRST = 20, NEXT = 6;
+	static constexpr size_t STATE_BYTES = 64;  // Updates until the next repeat, per button and group.
+	static void Observe(uint8_t *state, const uint8_t *record) {
+		for (size_t group = 0; group < 2; ++group) {
+			const uint32_t held = ReadWord(record + 12 * group), pressed = ReadWord(record + 12 * group + 4), repeat = ReadWord(record + 12 * group + 8);
+			for (size_t bit = 0; bit < 32; ++bit) {
+				uint8_t &left = state[group * 32 + bit];
+				const uint32_t mask = 1u << bit;
+				if (!(held & mask) || (pressed & mask)) left = FIRST;
+				else if (repeat & mask) left = NEXT;
+				// Due but not seen: the game skipped a sample, and its timer went on.
+				else left = left > 1 ? left - 1 : NEXT - 1;
+			}
+		}
+	}
+	// The held buttons stay down: this update's record becomes the next one's.
+	static void Predict(uint8_t *state, uint8_t *record) {
+		for (size_t group = 0; group < 2; ++group) {
+			const uint32_t held = ReadWord(record + 12 * group);
+			uint32_t repeat = 0;
+			for (size_t bit = 0; bit < 32; ++bit) {
+				uint8_t &left = state[group * 32 + bit];
+				if (!((held >> bit) & 1)) left = FIRST;
+				else if (left > 1) --left;
+				else { left = NEXT; repeat |= 1u << bit; }
+			}
+			WriteWord(record + 12 * group + 4, 0);
+			WriteWord(record + 12 * group + 8, repeat);
+		}
+	}
+};
+
 struct Input {
 	std::array<uint32_t, 6> words{};
 	uint32_t auxiliary = 0;
@@ -187,6 +225,70 @@ struct WirePacket {
 		*out = packet;
 		return true;
 	}
+};
+
+// First version of every local input this round, by native sequence. A rollback
+// replay samples the pad again on slightly different guest timing, so the ring
+// can end up with another record for a sequence that was already sent or already
+// used here. The opponent keeps what it received first, so a later resend of the
+// changed record ended the match ("Conflicting confirmed remote input", 160 ms
+// ENet, 2026-12-21). Host memory only: the guest ring is never written.
+class LocalInputLedger {
+public:
+	static constexpr size_t CAPACITY = 512;  // More than the game's 300-record ring.
+	// Keeps the first version. Returns true if `input` differed and was put back.
+	bool Pin(uint32_t sequence, Input *input) {
+		if (!input) return false;
+		Entry &entry = entries_[sequence % CAPACITY];
+		if (!entry.valid || entry.sequence != sequence) {
+			// Never let a very old retransmission evict a newer record.
+			if (entry.valid && int32_t(sequence - entry.sequence) < 0) return false;
+			entry = {*input, sequence, true};
+			return false;
+		}
+		if (entry.input == *input) return false;
+		*input = entry.input;
+		++restored_;
+		lastRestored_ = sequence;
+		return true;
+	}
+	// Pins every input of one outgoing game datagram (with or without the 32-byte
+	// private-room header) and rewrites changed ones in place. The format has no
+	// checksum. Returns the number of inputs put back.
+	// Sequences before `first` belong to the round's start-up and are left alone.
+	size_t PinPacket(uint8_t *bytes, size_t size, uint8_t tag, uint32_t first) {
+		if (!bytes) return 0;
+		if (size >= 32 && ReadWord(bytes) == 0x50473654 && ReadWord(bytes + 4) == 0x2001 && ReadWord(bytes + 28) == size - 32) {
+			bytes += 32; size -= 32;
+		}
+		WirePacket packet;
+		if (!WirePacket::Decode(bytes, size, &packet)) return 0;
+		size_t changed = 0;
+		for (size_t m = 0; m < packet.count; ++m) {
+			const auto &message = packet.messages[m];
+			Batch batch;
+			if (message.type != 5 || !Batch::Decode(bytes + message.bodyOffset, message.bodyBytes, &batch) || batch.tag != tag) continue;
+			size_t batchChanged = 0;
+			for (uint32_t i = 0; i < batch.count; ++i) {
+				if (batch.sequence + i - first < 0x40000000U && Pin(batch.sequence + i, &batch.inputs[i])) ++batchChanged;
+			}
+			size_t written = 0;
+			if (batchChanged && batch.Encode(bytes + message.bodyOffset, message.bodyBytes, &written)) changed += batchChanged;
+		}
+		return changed;
+	}
+	// The first version of `sequence`, or null when it was never used or sent.
+	const Input *Find(uint32_t sequence) const {
+		const Entry &entry = entries_[sequence % CAPACITY];
+		return entry.valid && entry.sequence == sequence ? &entry.input : nullptr;
+	}
+	uint64_t Restored() const { return restored_; }
+	uint32_t LastRestored() const { return lastRestored_; }
+private:
+	struct Entry { Input input; uint32_t sequence = 0; bool valid = false; };
+	std::array<Entry, CAPACITY> entries_{};
+	uint64_t restored_ = 0;
+	uint32_t lastRestored_ = 0;
 };
 
 // Single simulation owner. Host confirmations survive guest rewind. The caller

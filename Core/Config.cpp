@@ -137,9 +137,10 @@ int DefaultDepthRaster() {
 #if PPSSPP_ARCH(ARM64_NEON) || PPSSPP_ARCH(SSE2)
 
 #if PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(IOS)
-	return (int)DepthRasterMode::LOW_QUALITY;
+	// R9: Default DepthRaster OFF on mobile to save CPU/bandwidth on Mali/Adreno low-end SoCs.
+	return (int)DepthRasterMode::OFF;
 #else
-	return (int)DepthRasterMode::DEFAULT;
+	return cpu_info.num_cores <= 2 ? (int)DepthRasterMode::OFF : (int)DepthRasterMode::LOW_QUALITY;
 #endif
 
 #else
@@ -231,7 +232,11 @@ static int DefaultScreenRotation() {
 static const ConfigSetting generalSettings[] = {
 	ConfigSetting("FirstRun", SETTING(g_Config, bFirstRun), true, CfgFlag::DEFAULT),
 	ConfigSetting("RunCount", SETTING(g_Config, iRunCount), 0, CfgFlag::DEFAULT),
+#ifdef _DEBUG
 	ConfigSetting("Enable Logging", SETTING(g_Config, bEnableLogging), true, CfgFlag::PER_GAME),
+#else
+	ConfigSetting("Enable Logging", SETTING(g_Config, bEnableLogging), false, CfgFlag::PER_GAME),
+#endif
 	ConfigSetting("FileLogging", SETTING(g_Config, bEnableFileLogging), false, CfgFlag::PER_GAME),
 	ConfigSetting("AutoRun", SETTING(g_Config, bAutoRun), true, CfgFlag::DEFAULT),
 	ConfigSetting("IgnoreBadMemAccess", SETTING(g_Config, bIgnoreBadMemAccess), true, CfgFlag::DEFAULT),
@@ -243,12 +248,18 @@ static const ConfigSetting generalSettings[] = {
 	ConfigSetting("UltraLowLatency", SETTING(g_Config, bUltraLowLatency), true, CfgFlag::DEFAULT),
 	ConfigSetting("UltraLowLatencySteadyPresent", SETTING(g_Config, bUltraLowLatencySteadyPresent), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackSoftPacing", SETTING(g_Config, bRollbackSoftPacing), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackTransport", SETTING(g_Config, iRollbackTransport), 1, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackReplayCheckpointStride", SETTING(g_Config, iRollbackReplayCheckpointStride), 4, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackReplayProfiler", SETTING(g_Config, bRollbackReplayProfiler), false, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackAdvantageHold", SETTING(g_Config, bRollbackAdvantageHold), false, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackAdvantageSync", SETTING(g_Config, bRollbackAdvantageSync), false, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackPhaseNudge", SETTING(g_Config, bRollbackPhaseNudge), true, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackEarlyInputs", SETTING(g_Config, bRollbackEarlyInputs), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackDemandCheckpoints", SETTING(g_Config, bRollbackDemandCheckpoints), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackEndMatchOnFailure", SETTING(g_Config, bRollbackEndMatchOnFailure), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackMeasureDirtyPages", SETTING(g_Config, bRollbackMeasureDirtyPages), false, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackWriteTracking", SETTING(g_Config, bRollbackWriteTracking), true, CfgFlag::DEFAULT),
-	ConfigSetting("RollbackWriteTrackingBlockKB", SETTING(g_Config, iRollbackWriteTrackingBlockKB), 16, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackWriteTrackingBlockKB", SETTING(g_Config, iRollbackWriteTrackingBlockKB), 64, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackKeepUnchangedCode", SETTING(g_Config, bRollbackKeepUnchangedCode), true, CfgFlag::DEFAULT),
 #if PPSSPP_PLATFORM(WINDOWS) && PPSSPP_ARCH(X86)
 	ConfigSetting("Wow64WarningDismissed", SETTING(g_Config, bWow64WarningDismissed), false, CfgFlag::DEFAULT),
@@ -383,7 +394,8 @@ static const ConfigSetting generalSettings[] = {
 };
 
 static bool DefaultSasThread() {
-	return cpu_info.num_cores > 1;
+	// R33: Disable separate SAS thread on <=2-core CPUs to prevent thread oversubscription.
+	return cpu_info.num_cores > 2;
 }
 
 static const ConfigSetting achievementSettings[] = {
@@ -434,14 +446,13 @@ static int DefaultInternalResolution() {
 	if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_VR) {
 		return 4;
 	}
-	int longestDisplaySide = std::max(System_GetPropertyInt(SYSPROP_DISPLAY_XRES), System_GetPropertyInt(SYSPROP_DISPLAY_YRES));
-	int scale = longestDisplaySide >= 1000 ? 2 : 1;
-	INFO_LOG(Log::Config, "Longest display side: %d pixels. Choosing scale %d", longestDisplaySide, scale);
-	return scale;
+	// R9: Default to 1x PSP on Android so low-end Mali-G52/G57 & Adreno 610 devices hold 60 FPS out-of-box.
+	return 1;
 #elif PPSSPP_PLATFORM(IOS)
 	return 2;
 #else
-	return 0;
+	// R9: Default to 2x PSP on desktop instead of Auto (which jumps to 4x = 16x pixels on 1080p Intel iGPUs).
+	return 2;
 #endif
 }
 
@@ -703,6 +714,8 @@ static const ConfigSetting graphicsSettings[] = {
 #endif
 	ConfigSetting("CameraDevice", SETTING(g_Config, sCameraDevice), "", CfgFlag::DEFAULT),
 	ConfigSetting("CameraMirrorHorizontal", SETTING(g_Config, bCameraMirrorHorizontal), false, CfgFlag::DEFAULT),
+	// R9: Default Android display mode to 60 Hz instead of 120 Hz to save GPU/thermal headroom.
+	// 1 = "Request 60 Hz" (a setFrameRate hint); 0 made no request at all, so the OEM chose.
 	ConfigSetting("AndroidFramerateMode", SETTING(g_Config, iDisplayFramerateMode), 1, CfgFlag::DEFAULT),
 	ConfigSetting("VendorBugChecksEnabled", SETTING(g_Config, bVendorBugChecksEnabled), true, CfgFlag::DONT_SAVE),
 	ConfigSetting("SkipBufferEffects", SETTING(g_Config, bSkipBufferEffects), false, CfgFlag::PER_GAME | CfgFlag::REPORT),
@@ -727,8 +740,12 @@ static const ConfigSetting graphicsSettings[] = {
 	ConfigSetting("RestartRequired", SETTING(g_Config, bRestartRequired), false, CfgFlag::DONT_SAVE),
 #endif
 
-	// Most low-performance (and many high performance) mobile GPUs do not support aniso anyway so defaulting to 4 is fine.
-	ConfigSetting("AnisotropyLevel", SETTING(g_Config, iAnisotropyLevel), 4, CfgFlag::PER_GAME),
+	// R9: Default AF to Off on mobile (saves Mali/Adreno bandwidth) and 2x on desktop instead of 16x.
+#if PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(IOS)
+	ConfigSetting("AnisotropyLevel", SETTING(g_Config, iAnisotropyLevel), 0, CfgFlag::PER_GAME),
+#else
+	ConfigSetting("AnisotropyLevel", SETTING(g_Config, iAnisotropyLevel), 2, CfgFlag::PER_GAME),
+#endif
 	ConfigSetting("MultiSampleLevel", SETTING(g_Config, iMultiSampleLevel), 0, CfgFlag::PER_GAME),  // Number of samples is 1 << iMultiSampleLevel
 
 	ConfigSetting("VertexDecJit", SETTING(g_Config, bVertexDecoderJit), &DefaultCodeGen, CfgFlag::DONT_SAVE | CfgFlag::REPORT),
@@ -757,11 +774,16 @@ static const ConfigSetting graphicsSettings[] = {
 	ConfigSetting("TexDeposterize", SETTING(g_Config, bTexDeposterize), false, CfgFlag::PER_GAME | CfgFlag::REPORT),
 	ConfigSetting("TexHardwareScaling", SETTING(g_Config, bTexHardwareScaling), false, CfgFlag::PER_GAME | CfgFlag::REPORT),
 	ConfigSetting("VerticalSync", SETTING(g_Config, bVSync), true, CfgFlag::PER_GAME),
-	ConfigSetting("LowLatencyPresent", SETTING(g_Config, bLowLatencyPresent), false, CfgFlag::PER_GAME),
+	// R25: Prefer low-latency MAILBOX / FIFO_LATEST_READY when supported to avoid 60->30 Hz FIFO cliffs.
+	ConfigSetting("LowLatencyPresent", SETTING(g_Config, bLowLatencyPresent), true, CfgFlag::PER_GAME),
 	ConfigSetting("BloomHack", SETTING(g_Config, iBloomHack), 0, CfgFlag::PER_GAME | CfgFlag::REPORT),
 
 	// Not really a graphics setting...
+#if PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(IOS)
+	ConfigSetting("SplineBezierQuality", SETTING(g_Config, iSplineBezierQuality), 0, CfgFlag::PER_GAME | CfgFlag::REPORT),
+#else
 	ConfigSetting("SplineBezierQuality", SETTING(g_Config, iSplineBezierQuality), 2, CfgFlag::PER_GAME | CfgFlag::REPORT),
+#endif
 	ConfigSetting("TextureShader", SETTING(g_Config, sTextureShaderName), "Off", CfgFlag::PER_GAME),
 	ConfigSetting("ShaderChainRequires60FPS", SETTING(g_Config, bShaderChainRequires60FPS), false, CfgFlag::PER_GAME),
 
@@ -1058,7 +1080,10 @@ static const ConfigSetting networkSettings[] = {
 	// On by default in this rollback build: settings copied from a regular
 	// PPSSPP install lack the key, which silently disabled rollback (Test 73).
 	// It only acts for the verified Tekken 6 profile on a relay server.
-	ConfigSetting("EnableTekken6Rollback", SETTING(g_Config, bEnableTekken6Rollback), true, CfgFlag::PER_GAME),
+	// Shared, not per game (like the Enhanced Features below): the settings are locked
+	// while Tekken 6 runs, so the main menu has to be able to change them.
+	ConfigSetting("EnableTekken6Rollback", SETTING(g_Config, bEnableTekken6Rollback), true, CfgFlag::DEFAULT),
+	ConfigSetting("EnableTekken6Mods", SETTING(g_Config, bEnableTekken6Mods), true, CfgFlag::DEFAULT),
 	ConfigSetting("Tekken6RollbackVerifyCorrections", SETTING(g_Config, bTekken6RollbackVerifyCorrections), false, CfgFlag::PER_GAME),
 	ConfigSetting("EnableAdhocServer", SETTING(g_Config, bEnableAdhocServer), false, CfgFlag::PER_GAME),
 	ConfigSetting("NetSimBaseMs", SETTING(g_Config, iNetSimBaseMs), 0, CfgFlag::DEFAULT),
@@ -1069,6 +1094,8 @@ static const ConfigSetting networkSettings[] = {
 	ConfigSetting("proAdhocServer", SETTING(g_Config, sProAdhocServer), &DefaultProAdhocServer, CfgFlag::PER_GAME),
 	ConfigSetting("AdhocServerRelayMode", SETTING(g_Config, iAdhocServerRelayMode), (int)AdhocServerRelayMode::Auto, CfgFlag::PER_GAME),
 	ConfigSetting("AdhocServerShowPlayerPorts", SETTING(g_Config, bAdhocServerShowPlayerPorts), false, CfgFlag::PER_GAME),
+	ConfigSetting("AdhocUseUdp", SETTING(g_Config, bAdhocUseUdp), false, CfgFlag::PER_GAME),
+	ConfigSetting("AdhocRelayModeEnetPdpReliable", SETTING(g_Config, bAdhocRelayModeEnetPdpReliable), true, CfgFlag::PER_GAME),
 	ConfigSetting("PortOffset", SETTING(g_Config, iPortOffset), 10000, CfgFlag::PER_GAME),
 	ConfigSetting("PrimaryDNSServer", SETTING(g_Config, sInfrastructureDNSServer), "67.222.156.250", CfgFlag::PER_GAME),
 	ConfigSetting("MinTimeout", SETTING(g_Config, iMinTimeout), 0, CfgFlag::PER_GAME),
@@ -1086,12 +1113,13 @@ static const ConfigSetting networkSettings[] = {
 	ConfigSetting("EnableNetworkChat", SETTING(g_Config, bEnableNetworkChat), false, CfgFlag::PER_GAME),
 	ConfigSetting("ShowRollbackStats", SETTING(g_Config, bShowRollbackStats), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackStatsPosition", SETTING(g_Config, iRollbackStatsPosition), (int)RollbackStatsPosition::TOP_CENTER, CfgFlag::DEFAULT),
-	ConfigSetting("RollbackStatsOpacity", SETTING(g_Config, iRollbackStatsOpacity), 72, CfgFlag::DEFAULT),
-	ConfigSetting("EnableTekken6Mods", SETTING(g_Config, bEnableTekken6Mods), true, CfgFlag::PER_GAME),
-	ConfigSetting("Tekken6ModLobby", SETTING(g_Config, bTekken6ModLobby), false, CfgFlag::PER_GAME),
-	ConfigSetting("Tekken6ModLobbySelector", SETTING(g_Config, bTekken6ModLobbySelector), true, CfgFlag::PER_GAME),
-	ConfigSetting("Tekken6ModStages", SETTING(g_Config, bTekken6ModStages), true, CfgFlag::PER_GAME),
-	ConfigSetting("Tekken6ModRank", SETTING(g_Config, bTekken6ModRank), true, CfgFlag::PER_GAME),
+	ConfigSetting("RollbackStatsOpacity", SETTING(g_Config, iRollbackStatsOpacity), 50, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackStatsSize", SETTING(g_Config, iRollbackStatsSize), 100, CfgFlag::DEFAULT),
+	ConfigSetting("RollbackStatsTransparent", SETTING(g_Config, bRollbackStatsTransparent), false, CfgFlag::DEFAULT),
+	ConfigSetting("Tekken6ModLobby", SETTING(g_Config, bTekken6ModLobby), false, CfgFlag::DEFAULT),
+	ConfigSetting("Tekken6ModLobbySelector", SETTING(g_Config, bTekken6ModLobbySelector), true, CfgFlag::DEFAULT),
+	ConfigSetting("Tekken6ModStages", SETTING(g_Config, bTekken6ModStages), true, CfgFlag::DEFAULT),
+	ConfigSetting("Tekken6ModRank", SETTING(g_Config, bTekken6ModRank), true, CfgFlag::DEFAULT),
 	ConfigSetting("RollbackProfile", SETTING(g_Config, iRollbackProfile), 0, CfgFlag::DEFAULT),
 	ConfigSetting("ChatButtonPosition", SETTING(g_Config, iChatButtonPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
 	ConfigSetting("ChatScreenPosition", SETTING(g_Config, iChatScreenPosition), (int)ScreenEdgePosition::BOTTOM_LEFT, CfgFlag::PER_GAME),
@@ -1674,7 +1702,8 @@ void Config::PostLoadCleanup() {
 	if (iRollbackStatsPosition < (int)RollbackStatsPosition::OFF || iRollbackStatsPosition > (int)RollbackStatsPosition::BOTTOM_RIGHT)
 		iRollbackStatsPosition = (int)RollbackStatsPosition::TOP_CENTER;
 	if (iRollbackStatsOpacity < 0 || iRollbackStatsOpacity > 100)
-		iRollbackStatsOpacity = 72;
+		iRollbackStatsOpacity = 50;
+	iRollbackStatsSize = std::clamp(iRollbackStatsSize, 50, 200);
 	// Rollback profile: Standard for a missing or invalid value.
 	if (iRollbackProfile < 0 || iRollbackProfile > 2)
 		iRollbackProfile = 0;
@@ -1927,19 +1956,12 @@ bool Config::HasGameConfig(std::string_view gameId) {
 	return exists;
 }
 
-bool Config::Tekken6RollbackEnabledAtBoot(std::string_view gameId) const {
-	// Plugins choose the memory layout before LoadGameConfig applies overrides.
-	bool exists = false;
-	const Path path = GetGameConfigFilePath(searchPath_, gameId, &exists);
-	IniFile ini;
-	if (exists && ini.Load(path)) {
-		const Section *network = ini.GetSection("Network");
-		bool enabled;
-		if (network && network->Get("EnableTekken6Rollback", &enabled)) {
-			return enabled;
-		}
-	}
-	return bEnableTekken6Rollback;
+// These used to be per game. Game inis written by older versions still hold the keys;
+// an old value there must not override the shared setting.
+static bool IsFormerPerGameSetting(std::string_view key) {
+	static const std::string_view keys[] = { "EnableTekken6Rollback", "EnableTekken6Mods", "Tekken6ModLobby",
+		"Tekken6ModLobbySelector", "Tekken6ModStages", "Tekken6ModRank" };
+	return std::find(std::begin(keys), std::end(keys), key) != std::end(keys);
 }
 
 bool Config::CreateGameConfig(std::string_view gameId) {
@@ -2002,7 +2024,9 @@ bool Config::SaveGameConfig(const std::string &gameId, std::string_view titleFor
 		Section *section = iniFile.GetOrCreateSection(meta.section);
 		ConfigBlock *configBlock = meta.configBlock;
 		for (size_t j = 0; j < meta.settingsCount; j++) {
-			if (meta.settings[j].PerGame()) {
+			// Like Save(): a setting held for this session only keeps the game ini's value,
+			// and a setting held for a rollback match is written with the player's own value.
+			if (meta.settings[j].PerGame() && ShouldSaveSetting(meta.settings[j].GetVoidPtr(configBlock))) {
 				WriteSettingKeepingPlayerValue(*this, meta.settings[j], configBlock, section);
 			}
 		}
@@ -2078,6 +2102,8 @@ bool Config::LoadGameConfig(const std::string &gameId) {
 			// the same configBlock.
 		}
 		for (size_t j = 0; j < meta.settingsCount; j++) {
+			if (IsFormerPerGameSetting(meta.settings[j].IniKey()))
+				continue;
 			meta.settings[j].ReadFromIniSection(configBlock, section, false);
 		}
 	}

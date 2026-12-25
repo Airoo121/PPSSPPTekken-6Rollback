@@ -290,12 +290,15 @@ bool WASAPIContext::TryInitAudioClient3(IMMDevice *device, LatencyMode latencyMo
 			return false;
 		}
 
+		// R28: Use defaultPeriodFrames_ (~10 ms / 100 Hz) instead of minPeriodFrames_ (375 Hz)
+		// outside Aggressive mode to cut audio wakeup overhead on low-end Windows CPUs.
+		const UINT32 chosenPeriod = (latencyMode_ == LatencyMode::Aggressive) ? minPeriodFrames_ : defaultPeriodFrames_;
 		INFO_LOG(Log::Audio, "AudioClient3: default: %d fundamental: %d min: %d max: %d\n", (int)defaultPeriodFrames_, (int)fundamentalPeriodFrames_, (int)minPeriodFrames_, (int)maxPeriodFrames_);
-		INFO_LOG(Log::Audio, "initializing with %d frame period at %d Hz, meaning %0.1fms\n", (int)minPeriodFrames_, (int)format_->nSamplesPerSec, FramesToMs(minPeriodFrames_, format_->nSamplesPerSec));
+		INFO_LOG(Log::Audio, "initializing with %d frame period at %d Hz, meaning %0.1fms\n", (int)chosenPeriod, (int)format_->nSamplesPerSec, FramesToMs(chosenPeriod, format_->nSamplesPerSec));
 
 		hr = audioClient3_->InitializeSharedAudioStream(
 			AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-			minPeriodFrames_,
+			chosenPeriod,
 			format_,
 			nullptr
 		);
@@ -307,7 +310,7 @@ bool WASAPIContext::TryInitAudioClient3(IMMDevice *device, LatencyMode latencyMo
 			SetErrorString("AudioClient3 init failed", hr);
 			return false;
 		}
-		actualPeriodFrames_ = minPeriodFrames_;
+		actualPeriodFrames_ = chosenPeriod;
 
 		UINT32 bufSize = 0;
 		hr = audioClient3_->GetBufferSize(&bufSize);
@@ -648,6 +651,16 @@ void WASAPIContext::AudioLoop() {
 	if (latencyMode_ == LatencyMode::Aggressive) {
 		mmcssHandle = AvSetMmThreadCharacteristics(L"Pro Audio", &taskID);
 	}
+	// R28: Ensure MMCSS handle is always reverted even on early error returns.
+	struct MmcssGuard {
+		HANDLE &h;
+		~MmcssGuard() {
+			if (h) {
+				AvRevertMmThreadCharacteristics(h);
+				h = nullptr;
+			}
+		}
+	} mmcssGuard{mmcssHandle};
 
 	UINT32 available;
 	HRESULT hr;

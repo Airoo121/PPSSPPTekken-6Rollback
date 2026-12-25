@@ -49,6 +49,10 @@ void *pdp_create_v6(const struct aemu_post_office_sock6_addr *addr, const char *
 void *pdp_create_v4(const struct aemu_post_office_sock_addr *addr, const char *pdp_mac, int pdp_port, int *state);
 void pdp_delete(void *pdp_handle);
 int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *buf, int len, bool non_block);
+// Per-packet ENet reliability override: when the session uses ENet, sends this
+// datagram reliably (true, e.g. control/lobby) or unreliably/unsequenced (false,
+// e.g. redundant rollback input batches). Ignored on TCP sessions.
+int pdp_send_ex(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *buf, int len, bool non_block, bool enet_reliable);
 int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len, bool non_block);
 int pdp_peek_packet(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len);
 int pdp_peek_next_size(void *pdp_handle);
@@ -76,6 +80,9 @@ int ptp_is_dead(void *ptp_handle);
 // keepalive on PDP connections so a silently closed connection is detected.
 void aemu_post_office_set_pdp_revive(bool enabled);
 unsigned int aemu_post_office_pdp_revives(void);
+// This session dies when its connection does. For owners that reconnect without
+// blocking: a revive connects on the calling thread.
+void aemu_post_office_pdp_disable_revive(void *pdp_handle);
 // Bytes received on a PDP session's relay stream so far (wraps).
 unsigned int aemu_post_office_pdp_bytes_received(void *pdp_handle);
 // Reconnect a PDP session that stays silent although its peer is sending.
@@ -83,6 +90,8 @@ unsigned int aemu_post_office_pdp_bytes_received(void *pdp_handle);
 bool aemu_post_office_pdp_force_revive(void *pdp_handle);
 // Upload progress of a PDP session's relay stream (see native_tcp_tx_progress).
 bool aemu_post_office_pdp_tx_progress(void *pdp_handle, uint64_t *acked, uint32_t *inflight);
+// Milliseconds since the server last sent anything on a UDP relay session, -1 over TCP.
+int aemu_post_office_pdp_server_silent_ms(void *pdp_handle);
 // Take the first complete buffered datagram whose payload starts with the 4
 // bytes at `magic`, wherever it is queued; other datagrams keep their order.
 int aemu_post_office_pdp_take_marked(void *pdp_handle, const char *magic, char *pdp_mac, int *pdp_port, char *buf, int *len);
@@ -128,6 +137,30 @@ void aemu_post_office_set_send_netsim(int delay_ms, int retransmit_per_mille);
 // Sends held datagrams that are due on every session. Call every few ms (the
 // relay pump does) so a datagram goes out on time even if nothing follows it.
 void aemu_post_office_netsim_tick(void);
+
+// UDP relay (PPSSPP v2.0 "Connect to adhoc server using UDP (ENet) instead of
+// TCP"), PDP sessions only. enable_enet starts or stops ENet; while it runs,
+// aemu_post_office_pump_enet must be called every millisecond or so (it
+// services the connection). pdp_create_v4_transport with enet tries UDP
+// first; if the relay does not answer, it uses TCP, and so do later sessions
+// until ENet is enabled again. enet_reliable resends lost datagrams.
+int aemu_post_office_enable_enet(bool enabled);
+bool aemu_post_office_enet_available(void);
+int aemu_post_office_pump_enet(void); // 0 worked, 1 idle, -1 error
+void *pdp_create_v4_transport(const struct aemu_post_office_sock_addr *addr, const char *pdp_mac, int pdp_port, bool enet, bool enet_reliable, int *state);
+bool aemu_post_office_pdp_is_enet(void *pdp_handle);
+unsigned int aemu_post_office_enet_sessions(void);
+unsigned int aemu_post_office_enet_fallbacks(void);
+// ENet connections (relay and lobby) the remote side ended, and that timed out.
+void aemu_post_office_enet_drops(unsigned int *remote, unsigned int *timeouts);
+// Since launch: failed ENet socket calls (tolerated / ended the connection) with
+// the latest system error, and why PDP sessions were reconnected.
+struct aemu_post_office_link_health{
+	unsigned int service_errors, send_errors, given_up;
+	int last_error;
+	unsigned int revives_send, revives_receive, revives_forced, bad_headers;
+};
+void aemu_post_office_link_health(struct aemu_post_office_link_health *out);
 
 int pdp_get_native_sock(void *pdp_handle);
 int ptp_get_native_sock(void *ptp_handle);

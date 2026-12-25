@@ -1999,8 +1999,8 @@ inline int16_t Clamp16(int32_t sample) {
    return sample;
 }
 
-void System_AudioPushSplicedSamples(const int32_t *audio, int numSamples, float volume) {
-   System_AudioPushSamples(audio, numSamples, volume);
+bool System_AudioReplaceRecentSamples(const int32_t *audio, int numSamples, float volume) {
+   return false;  // Pushed audio is handed to the frontend at once; nothing to replace.
 }
 
 void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume) {

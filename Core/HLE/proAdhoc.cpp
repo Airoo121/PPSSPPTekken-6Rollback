@@ -53,12 +53,14 @@
 #include "Core/HLE/sceKernelMemory.h"
 #include "Core/HLE/sceNetAdhoc.h"
 #include "Core/Tekken6Chat.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "Core/Instance.h"
 #include "proAdhoc.h"
 
 #include "Core/HLE/NetAdhocCommon.h"
 
 #include "ext/aemu_postoffice/client/postoffice_client.h"
+#include "ext/aemu_postoffice/adhocctl/client/adhocctl.h"
 
 #ifdef _WIN32
 #undef errno
@@ -108,6 +110,173 @@ uint8_t broadcastMAC[ETHER_ADDR_LEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 // NOTE: This does not need to be managed by the socket manager - not exposed to the game.
 std::atomic<int> metasocket((int)INVALID_SOCKET);
 
+// Lobby over UDP (ENet) ------------------------------------------------------
+// v1.0.7 (2026-12-21): PPSSPP v2.0 talks to the adhoc server through
+// aemu_postoffice's adhocctl client; with "Connect to adhoc server using UDP
+// (ENet) instead of TCP" that is an ENet session. This fork keeps its TCP lobby
+// as it was and uses the same client only for the ENet one. Like PPSSPP v2.0,
+// a server without ENet means no lobby: there is no fallback to TCP.
+// Leaf lock: guards the session (the client is single-threaded); nothing else is locked under it.
+static std::mutex adhocctlUdpMutex;
+static void *adhocctlUdpSession = nullptr;
+static std::atomic<bool> adhocctlUdpLinked{false};
+static int adhocctlUdpLinkId = (int)INVALID_SOCKET;
+static int adhocctlUdpSerial = 0;
+static in_addr adhocctlUdpLocalIp{};
+// Session ids sit far above real socket numbers, so a pin taken on one never matches another.
+static constexpr int ADHOCCTL_UDP_LINK_BASE = 0x40000000;
+
+bool AdhocServerUdpLinked() {
+	return adhocctlUdpLinked.load();
+}
+
+int AdhocServerLinkId() {
+	const int sock = metasocket.load();
+	if (sock != (int)INVALID_SOCKET) return sock;
+	std::lock_guard<std::mutex> guard(adhocctlUdpMutex);
+	return adhocctlUdpSession ? adhocctlUdpLinkId : (int)INVALID_SOCKET;
+}
+
+int AdhocServerUdpSend(const void *packet, int len, int *error) {
+	const u8 *bytes = static_cast<const u8 *>(packet);
+	std::lock_guard<std::mutex> guard(adhocctlUdpMutex);
+	if (!adhocctlUdpSession) {
+		*error = ENOTCONN;
+		return SOCKET_ERROR;
+	}
+	adhocctl_call_status status;
+	switch (len >= 1 ? bytes[0] : -1) {
+	case OPCODE_PING:
+		status = adhocctl_ping(adhocctlUdpSession);
+		break;
+	case OPCODE_CONNECT:
+		if (len < (int)sizeof(SceNetAdhocctlConnectPacketC2S)) {
+			*error = EINVAL;
+			return SOCKET_ERROR;
+		}
+		status = adhocctl_connect(adhocctlUdpSession, (const char *)static_cast<const SceNetAdhocctlConnectPacketC2S *>(packet)->group.data);
+		break;
+	case OPCODE_DISCONNECT:
+		status = adhocctl_disconnect(adhocctlUdpSession);
+		break;
+	case OPCODE_SCAN:
+		status = adhocctl_scan(adhocctlUdpSession);
+		break;
+	case OPCODE_CHAT: {
+		if (len < (int)sizeof(SceNetAdhocctlChatPacketC2S)) {
+			*error = EINVAL;
+			return SOCKET_ERROR;
+		}
+		char message[ADHOCCTL_MESSAGE_LEN + 1]{};
+		memcpy(message, static_cast<const SceNetAdhocctlChatPacketC2S *>(packet)->message, ADHOCCTL_MESSAGE_LEN);
+		status = adhocctl_chat(adhocctlUdpSession, message);
+		break;
+	}
+	default:
+		*error = EINVAL;
+		return SOCKET_ERROR;
+	}
+	if (status == ADHOCCTL_CALL_SUCCESS) return len;
+	*error = status == ADHOCCTL_CALL_WOULDBLOCK ? EAGAIN : ECONNRESET;
+	return SOCKET_ERROR;
+}
+
+void CloseAdhocServerUdp() {
+	{
+		std::lock_guard<std::mutex> guard(adhocctlUdpMutex);
+		if (!adhocctlUdpSession) return;
+		destroy_adhocctl_session(adhocctlUdpSession);
+		adhocctlUdpSession = nullptr;
+		adhocctlUdpLinked = false;
+		adhocctlUdpLinkId = (int)INVALID_SOCKET;
+		adhocctlUdpLocalIp = {};
+	}
+	__NetAdhocReleaseEnet();
+}
+
+// Appends what the server sent to rx as the TCP lobby's packets. *lost when the session broke.
+static int ReceiveAdhocServerUdp(uint8_t *rx, int space, bool *lost) {
+	std::lock_guard<std::mutex> guard(adhocctlUdpMutex);
+	if (!adhocctlUdpSession) return 0;
+	int used = 0;
+	// Room for the largest packet, the chat one.
+	while (space - used >= (int)sizeof(SceNetAdhocctlChatPacketS2C)) {
+		adhocctl_event event;
+		adhocctl_get_event(adhocctlUdpSession, &event);
+		uint8_t *out = rx + used;
+		switch (event.type) {
+		case ADHOCCTL_CLIENT_EVENT_SCAN: {
+			SceNetAdhocctlScanPacketS2C packet{};
+			packet.base.opcode = OPCODE_SCAN;
+			memcpy(packet.group.data, event.scan.group_name, ADHOCCTL_GROUPNAME_LEN);
+			memcpy(packet.mac.data, event.scan.leader_mac, ETHER_ADDR_LEN);
+			memcpy(out, &packet, sizeof(packet));
+			used += (int)sizeof(packet);
+			break;
+		}
+		case ADHOCCTL_CLIENT_EVENT_SCAN_COMPLETE:
+			out[0] = OPCODE_SCAN_COMPLETE;
+			used += 1;
+			break;
+		case ADHOCCTL_CLIENT_EVENT_CONNECT: {
+			SceNetAdhocctlConnectPacketS2C packet{};
+			packet.base.opcode = OPCODE_CONNECT;
+			memcpy(packet.name.data, event.connect.nickname, ADHOCCTL_NICKNAME_LEN);
+			memcpy(packet.mac.data, event.connect.mac, ETHER_ADDR_LEN);
+			packet.ip = event.connect.id;
+			memcpy(out, &packet, sizeof(packet));
+			used += (int)sizeof(packet);
+			break;
+		}
+		case ADHOCCTL_CLIENT_EVENT_LEADER_MAC: {
+			SceNetAdhocctlConnectBSSIDPacketS2C packet{};
+			packet.base.opcode = OPCODE_CONNECT_BSSID;
+			memcpy(packet.mac.data, event.leader_mac.mac, ETHER_ADDR_LEN);
+			memcpy(out, &packet, sizeof(packet));
+			used += (int)sizeof(packet);
+			break;
+		}
+		case ADHOCCTL_CLIENT_EVENT_DISCONNECT: {
+			SceNetAdhocctlDisconnectPacketS2C packet{};
+			packet.base.opcode = OPCODE_DISCONNECT;
+			packet.ip = event.disconnect.id;
+			memcpy(out, &packet, sizeof(packet));
+			used += (int)sizeof(packet);
+			break;
+		}
+		case ADHOCCTL_CLIENT_EVENT_CHAT: {
+			SceNetAdhocctlChatPacketS2C packet{};
+			packet.base.base.opcode = OPCODE_CHAT;
+			memcpy(packet.base.message, event.chat.message, ADHOCCTL_MESSAGE_LEN);
+			memcpy(packet.name.data, event.chat.nickname, ADHOCCTL_NICKNAME_LEN);
+			memcpy(out, &packet, sizeof(packet));
+			used += (int)sizeof(packet);
+			break;
+		}
+		case ADHOCCTL_CLIENT_EVENT_WOULD_BLOCK:
+			return used;
+		default:
+			*lost = true;
+			return used;
+		}
+	}
+	return used;
+}
+
+// The same as the TCP lobby does when its socket breaks.
+static void LoseAdhocServerUdp(const char *during) {
+	auto n = GetI18NCategory(I18NCat::NETWORKING);
+	ERROR_LOG(Log::sceNet, "FriendFinder: UDP (ENet) lobby connection lost when %s", during);
+	g_adhocServerConnected = false;
+	CloseAdhocServerUdp();
+	g_OSD.Show(OSDType::MESSAGE_ERROR, std::string(n->T("Disconnected from AdhocServer")));
+	// Mark all friends as timedout since we won't be able to detects disconnected friends anymore without being connected to Adhoc Server
+	peerlock.lock();
+	timeoutFriendsRecursive(friends);
+	peerlock.unlock();
+}
+
+
 SceNetAdhocctlParameter parameter;
 SceNetAdhocctlAdhocId product_code;
 std::thread friendFinderThread;
@@ -127,17 +296,22 @@ static std::atomic<u64> controlReplayPings{0}, controlReplayPingFailures{0};
 static void PollRetainedControlHeartbeat() {
 	std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
 	if (!controlHeartbeatOwner || controlHeartbeatFailed) return;
-	if (metasocket.load() != controlHeartbeatSocket) {
+	if (AdhocServerLinkId() != controlHeartbeatSocket) {
 		controlHeartbeatFailed = true; ++controlReplayPingFailures; return;
 	}
 	const double now = time_now_d();
 	if (now < controlHeartbeatNext) return;
-	const int ready = IsSocketReady(controlHeartbeatSocket, false, true);
-	if (ready < 0) { controlHeartbeatFailed = true; ++controlReplayPingFailures; return; }
-	if (!ready) return;
 	const u8 opcode = OPCODE_PING;
-	const int sent = (int)send(controlHeartbeatSocket, reinterpret_cast<const char *>(&opcode), 1, MSG_NOSIGNAL);
-	const int error = socket_errno;
+	int sent, error;
+	if (AdhocServerUdpLinked()) {
+		sent = AdhocServerUdpSend(&opcode, 1, &error);
+	} else {
+		const int ready = IsSocketReady(controlHeartbeatSocket, false, true);
+		if (ready < 0) { controlHeartbeatFailed = true; ++controlReplayPingFailures; return; }
+		if (!ready) return;
+		sent = (int)send(controlHeartbeatSocket, reinterpret_cast<const char *>(&opcode), 1, MSG_NOSIGNAL);
+		error = socket_errno;
+	}
 	if (sent == 1) {
 		++controlReplayPings;
 		controlHeartbeatNext = now + PSP_ADHOCCTL_PING_TIMEOUT / 1000000.0;
@@ -149,7 +323,7 @@ static void PollRetainedControlHeartbeat() {
 bool AdhocControlLease::RetainServerHeartbeat() {
 	if (!Held() || heartbeat_) return false;
 	std::lock_guard<std::mutex> guard(controlHeartbeatMutex);
-	const int socket = metasocket.load();
+	const int socket = AdhocServerLinkId();
 	if (controlHeartbeatOwner || socket == (int)INVALID_SOCKET) return false;
 	controlHeartbeatOwner = this; controlHeartbeatSocket = socket;
 	controlHeartbeatFailed = false; controlHeartbeatNext = 0.0; heartbeat_ = true;
@@ -1665,8 +1839,12 @@ void sendChat(std::string_view chatString) {
 			std::string message(chatString.substr(0, 60)); // 64 return chat variable corrupted is it out of memory?
 			strcpy(chat.message, message.c_str());
 			//Send Chat Messages
-			if (IsSocketReady((int)metasocket, false, true) > 0) {
-				int chatResult = (int)send((int)metasocket, (const char*)&chat, sizeof(chat), MSG_NOSIGNAL);
+			const bool udp = AdhocServerUdpLinked();
+			int udpError = 0;
+			if (udp ? AdhocServerUdpSend(&chat, sizeof(chat), &udpError) == (int)sizeof(chat) : IsSocketReady((int)metasocket, false, true) > 0) {
+				if (!udp) {
+					int chatResult = (int)send((int)metasocket, (const char*)&chat, sizeof(chat), MSG_NOSIGNAL);
+				}
 				NOTICE_LOG(Log::sceNet, "Send Chat %s to Adhoc Server", chat.message);
 				std::string name = g_Config.sNickName;
 
@@ -1741,8 +1919,10 @@ bool sendTekkenLobbyChat(std::string_view chatString) {
 	SceNetAdhocctlChatPacketC2S chat{};
 	chat.base.opcode = OPCODE_CHAT;
 	strncpy(chat.message, message.c_str(), ADHOCCTL_MESSAGE_LEN - 1);
-	if (IsSocketReady((int)metasocket, false, true) <= 0 ||
-		send((int)metasocket, (const char *)&chat, sizeof(chat), MSG_NOSIGNAL) != (int)sizeof(chat)) {
+	int udpError = 0;
+	if (AdhocServerUdpLinked() ? AdhocServerUdpSend(&chat, sizeof(chat), &udpError) != (int)sizeof(chat) :
+		(IsSocketReady((int)metasocket, false, true) <= 0 ||
+		send((int)metasocket, (const char *)&chat, sizeof(chat), MSG_NOSIGNAL) != (int)sizeof(chat))) {
 		AddLobbyLogEntry("Not sent: the server connection is busy, try again.");
 		return false;
 	}
@@ -1865,7 +2045,7 @@ int friendFinder() {
 		//_acquireNetworkLock();
 
 		// Reconnect when disconnected while Adhocctl is still inited
-		if (metasocket == (int)INVALID_SOCKET && netAdhocctlInited && isAdhocctlNeedLogin) {
+		if (metasocket == (int)INVALID_SOCKET && !AdhocServerUdpLinked() && netAdhocctlInited && isAdhocctlNeedLogin) {
 			if (g_Config.bEnableWlan) {
 				// Not really initNetwork.
 				if (initNetwork(&product_code) == 0) {
@@ -1898,7 +2078,16 @@ int friendFinder() {
 				uint8_t opcode = OPCODE_PING;
 
 				// Send Ping to Server, may failed with socket error 10054/10053 if someone else with the same IP already connected to AdHoc Server (the server might need to be modified to differentiate MAC instead of IP)
-				if (IsSocketReady((int)metasocket, false, true) > 0) {
+				if (AdhocServerUdpLinked()) {
+					int error = 0;
+					if (AdhocServerUdpSend(&opcode, 1, &error) == 1) {
+						lastping = now;
+						VERBOSE_LOG(Log::sceNet, "FriendFinder: Sending OPCODE_PING over UDP (%llu)", static_cast<unsigned long long>(now));
+					} else if (error != EAGAIN && error != EWOULDBLOCK) {
+						LoseAdhocServerUdp("OPCODE_PING");
+					}
+				}
+				else if (IsSocketReady((int)metasocket, false, true) > 0) {
 					int iResult = (int)send((int)metasocket, (const char*)&opcode, 1, MSG_NOSIGNAL);
 					int error = socket_errno;
 					// KHBBS seems to be getting error 10053 often
@@ -1925,7 +2114,17 @@ int friendFinder() {
 			}
 
 			// Check for Incoming Data
-			if (IsSocketReady((int)metasocket, true, false) > 0) {
+			if (AdhocServerUdpLinked()) {
+				// The server's events, as the packets the TCP lobby reads, so both are handled alike below.
+				bool lost = false;
+				const int received = ReceiveAdhocServerUdp(rx + rxpos, (int)sizeof(rx) - rxpos, &lost);
+				if (received > 0) {
+					rxpos += received;
+					INFO_LOG(Log::sceNet, "Received %d Bytes of Data from Adhoc Server over UDP", received);
+				}
+				if (lost) LoseAdhocServerUdp("receiving");
+			}
+			else if (IsSocketReady((int)metasocket, true, false) > 0) {
 				int received = (int)recv((int)metasocket, (char*)(rx + rxpos), sizeof(rx) - rxpos, MSG_NOSIGNAL);
 
 				// Free Network Lock
@@ -2308,6 +2507,14 @@ int getLocalIp(sockaddr_in* SocketAddress) {
 		return 0;
 	}
 
+	if (AdhocServerUdpLinked()) {
+		std::lock_guard<std::mutex> guard(adhocctlUdpMutex);
+		if (adhocctlUdpLocalIp.s_addr != 0) {
+			SocketAddress->sin_addr = adhocctlUdpLocalIp;
+			return 0;
+		}
+	}
+
 #if !PPSSPP_PLATFORM(SWITCH)
 	if (metasocket != (int)INVALID_SOCKET) {
 		struct sockaddr_in localAddr {};
@@ -2677,7 +2884,89 @@ int getPTPSocketCount() {
 	return counter;
 }
 
+static bool AbortAdhocServerUdpConnect(void *) {
+	return !friendFinderRunning || coreState == CORE_POWERDOWN;
+}
+
+static void ResetAdhocctlParameters(SceNetAdhocctlAdhocId *adhoc_id) {
+	// Default/Initial Network Parameters
+	memset(&parameter, 0, sizeof(parameter));
+	strncpy((char *)&parameter.nickname.data, g_Config.sNickName.c_str(), ADHOCCTL_NICKNAME_LEN);
+	parameter.nickname.data[ADHOCCTL_NICKNAME_LEN - 1] = 0;
+	parameter.channel = g_Config.iWlanAdhocChannel;
+	// Assign a Valid Channel when connected to AP/Adhoc if it's Auto. JPCSP use 11 as default for Auto (Commonly for Auto: 1, 6, 11)
+	if (parameter.channel == PSP_SYSTEMPARAM_ADHOC_CHANNEL_AUTOMATIC) parameter.channel = defaultWlanChannel; // Faked Active channel to default channel
+	//getLocalMac(&parameter.bssid.mac_addr);
+	
+	// Default ProductId
+	product_code.type = adhoc_id->type;
+	memcpy(product_code.data, adhoc_id->data, ADHOCCTL_ADHOCID_LEN);
+}
+
+static int InitNetworkUdp(SceNetAdhocctlAdhocId *adhoc_id) {
+	auto n = GetI18NCategory(I18NCat::NETWORKING);
+	CloseAdhocServerUdp();
+	ResetAdhocctlParameters(adhoc_id);
+
+	// Don't need to connect if AdhocServer DNS was not resolved
+	if (g_adhocServerIP.in.sin_addr.s_addr == INADDR_NONE)
+		return SOCKET_ERROR;
+
+	if (!__NetAdhocAcquireEnet()) {
+		ERROR_LOG(Log::sceNet, "InitNetwork: could not start UDP (ENet)");
+		g_OSD.Show(OSDType::MESSAGE_ERROR, std::string(n->T("Failed to connect to Adhoc Server")));
+		return SOCKET_ERROR;
+	}
+
+	adhocctl_addr_v4 address{};
+	address.ip = g_adhocServerIP.in.sin_addr.s_addr;
+	address.port = g_adhocServerIP.in.sin_port;
+	char gameCode[ADHOCCTL_ADHOCID_LEN];
+	memcpy(gameCode, adhoc_id->data, ADHOCCTL_ADHOCID_LEN);
+	char nickname[ADHOCCTL_NICKNAME_LEN]{};
+	strncpy(nickname, g_Config.sNickName.c_str(), ADHOCCTL_NICKNAME_LEN - 1);
+	SceNetEtherAddr mac;
+	getLocalMac(&mac);
+
+	DEBUG_LOG(Log::sceNet, "InitNetwork: Connecting to AdhocServer over UDP (ENet)");
+	void *session = create_adhocctl_v1_session_v4(&address, nullptr, gameCode, nickname, (const char *)mac.data, true, AbortAdhocServerUdpConnect, nullptr);
+	if (!session) {
+		__NetAdhocReleaseEnet();
+		ERROR_LOG(Log::sceNet, "Failed connecting to AdhocServer over UDP (ENet) [%s/%s:%u]", g_Config.sProAdhocServer.c_str(), ip2str(g_adhocServerIP.in.sin_addr).c_str(), ntohs(g_adhocServerIP.in.sin_port));
+		g_OSD.Show(OSDType::MESSAGE_ERROR, std::string(n->T("Failed to connect to Adhoc Server")) + " (UDP)");
+		return SOCKET_ERROR;
+	}
+
+	// The adapter that routes to the server, as getsockname on the TCP lobby socket gives.
+	in_addr localIp{};
+	const int probe = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (probe != (int)INVALID_SOCKET) {
+		if (connect(probe, &g_adhocServerIP.addr, sizeof(g_adhocServerIP.addr)) == 0) {
+			sockaddr_in local{};
+			socklen_t localLen = sizeof(local);
+			if (getsockname(probe, (sockaddr *)&local, &localLen) == 0) localIp = local.sin_addr;
+		}
+		closesocket(probe);
+	}
+	{
+		std::lock_guard<std::mutex> guard(adhocctlUdpMutex);
+		adhocctlUdpSession = session;
+		adhocctlUdpLinkId = ADHOCCTL_UDP_LINK_BASE + (++adhocctlUdpSerial & 0xFFFF);
+		adhocctlUdpLocalIp = localIp;
+		adhocctlUdpLinked = true;
+	}
+	memset(&LocalIP, 0, sizeof(LocalIP));
+	((sockaddr_in *)&LocalIP)->sin_family = AF_INET;
+	((sockaddr_in *)&LocalIP)->sin_addr = localIp;
+	INFO_LOG(Log::sceNet, "InitNetwork: Logged in to AdhocServer over UDP (ENet)");
+	return 0;
+}
+
 int initNetwork(SceNetAdhocctlAdhocId *adhoc_id){
+	if (g_Config.bAdhocUseUdp) {
+		PdpRouteChange change(__func__);
+		return InitNetworkUdp(adhoc_id);
+	}
 	PdpRouteChange change(__func__);
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
 	int iResult = 0;
@@ -2712,18 +3001,7 @@ int initNetwork(SceNetAdhocctlAdhocId *adhoc_id){
 		}
 	}
 	
-	// Default/Initial Network Parameters
-	memset(&parameter, 0, sizeof(parameter));
-	strncpy((char *)&parameter.nickname.data, g_Config.sNickName.c_str(), ADHOCCTL_NICKNAME_LEN);
-	parameter.nickname.data[ADHOCCTL_NICKNAME_LEN - 1] = 0;
-	parameter.channel = g_Config.iWlanAdhocChannel;
-	// Assign a Valid Channel when connected to AP/Adhoc if it's Auto. JPCSP use 11 as default for Auto (Commonly for Auto: 1, 6, 11)
-	if (parameter.channel == PSP_SYSTEMPARAM_ADHOC_CHANNEL_AUTOMATIC) parameter.channel = defaultWlanChannel; // Faked Active channel to default channel
-	//getLocalMac(&parameter.bssid.mac_addr);
-	
-	// Default ProductId
-	product_code.type = adhoc_id->type;
-	memcpy(product_code.data, adhoc_id->data, ADHOCCTL_ADHOCID_LEN);
+	ResetAdhocctlParameters(adhoc_id);
 
 	// Don't need to connect if AdhocServer DNS was not resolved
 	if (g_adhocServerIP.in.sin_addr.s_addr == INADDR_NONE)

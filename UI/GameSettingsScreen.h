@@ -136,6 +136,27 @@ struct Tekken6FeatureSwitches {
 	}
 };
 
+// Opacity and size of the rollback network statistics, together in one pop-up.
+class RollbackStatsLookScreen : public UI::PopupScreen {
+public:
+	RollbackStatsLookScreen(std::string_view title)
+		: PopupScreen(title, T(I18NCat::DIALOG, "OK"), T(I18NCat::DIALOG, "Cancel")),
+		opacity_{g_Config.iRollbackStatsOpacity, 0, 100, 50, 1}, size_{g_Config.iRollbackStatsSize, 50, 200, 100, 5} {}
+	void CreatePopupContents(UI::ViewGroup *parent) override;
+	const char *tag() const override { return "RollbackStatsLook"; }
+private:
+	struct Row {
+		int value, minValue, maxValue, defaultValue, step;
+		UI::TextEdit *edit = nullptr;
+		bool updating = false;
+	};
+	void AddRow(UI::ViewGroup *parent, Row &row, std::string_view label);
+	void OnCompleted(DialogResult result) override;
+	Row opacity_;
+	Row size_;
+	bool transparent_ = g_Config.bRollbackStatsTransparent;
+};
+
 class Tekken6FeaturesScreen : public UI::PopupScreen {
 public:
 	Tekken6FeaturesScreen(std::string_view title, std::function<void(const Tekken6FeatureSwitches &)> onOK);

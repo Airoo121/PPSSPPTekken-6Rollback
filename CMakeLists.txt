@@ -433,6 +433,11 @@ if(NOT MSVC)
 	# NEON optimizations in libpng17 seem to cause PNG load errors, see #14485.
 	add_compile_definitions(PNG_ARM_NEON_OPT=0)
 
+	# Rollback determinism: never fuse a*b+c into one FMA, in any build type, so
+	# ARM phones and x86 PCs round identically. (The Android release flags also
+	# pass this; debug and RelWithDebInfo test builds previously did not.)
+	add_compile_options(-ffp-contract=off)
+
 	add_compile_options(-Wall -Werror=return-type -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable "$<$<COMPILE_LANGUAGE:CXX>:-Wno-reorder>" -Wno-unknown-pragmas -Wno-unused-value -Wno-unused-variable -Wno-error=incompatible-pointer-types)
 	if(NOT CLANG)
 		# This one is very useful but has many false positives.
@@ -923,6 +928,8 @@ endif()
 if(ANDROID)
 	list(APPEND AndroidJniSource
 		android/jni/app-android.cpp
+		android/jni/PerformanceHint.cpp
+		android/jni/PerformanceHint.h
 		android/jni/AndroidAudio.cpp
 		android/jni/AndroidAudio.h
 		android/jni/OpenSLContext.cpp

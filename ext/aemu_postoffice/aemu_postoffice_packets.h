@@ -13,7 +13,9 @@ typedef enum{
 	AEMU_POSTOFFICE_INIT_PDP = 0,
 	AEMU_POSTOFFICE_INIT_PTP_LISTEN = 1,
 	AEMU_POSTOFFICE_INIT_PTP_CONNECT = 2,
-	AEMU_POSTOFFICE_INIT_PTP_ACCEPT = 3
+	AEMU_POSTOFFICE_INIT_PTP_ACCEPT = 3,
+	// PPSSPP v2.0 relay over UDP (ENet): datagrams the relay may drop, like UDP.
+	AEMU_POSTOFFICE_INIT_PDP_UNRELIABLE = 4
 } aemu_postoffice_init_type;
 
 #pragma pack(push, 1)

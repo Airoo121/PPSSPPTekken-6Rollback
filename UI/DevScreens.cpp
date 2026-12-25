@@ -664,7 +664,9 @@ void FrameDumpTestScreen::update() {
 		listing_ = g_DownloadManager.StartDownload(framedumpsBaseUrl, Path(), http::RequestFlags::ProgressBar | http::RequestFlags::ProgressBarDelayed, acceptMime);
 	}
 
-	if (listing_ && listing_->Done() && files_.empty()) {
+	// Once: an empty or failed listing would otherwise come back here every frame.
+	if (listing_ && listing_->Done() && !listingHandled_) {
+		listingHandled_ = true;
 		if (listing_->ResultCode() == 200) {
 			std::string listingHtml;
 			listing_->buffer().TakeAll(&listingHtml);
@@ -898,6 +900,10 @@ void TouchTestScreen::OnImmersiveModeChange(UI::EventParams &e) {
 }
 
 void TouchTestScreen::OnRenderingBackend(UI::EventParams &e) {
+	// Picking the one that's running comes here too.
+	if (g_Config.iGPUBackend == (int)GetGPUBackend()) {
+		return;
+	}
 	g_Config.Save("GameSettingsScreen::RenderingBackend");
 	System_RestartApp("--start-screen=touchscreentest");
 }

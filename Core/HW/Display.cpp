@@ -33,6 +33,7 @@
 #include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/sceIo.h"
 #include "Core/HW/Display.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "GPU/GPU.h"
 #include "GPU/GPUCommon.h"
 
@@ -45,6 +46,10 @@ static uint64_t frameStartTicks;
 // Atomic because the WebSocket debugger reads it from its own thread (input.buttons.press uses
 // it to count down frames) while the CPU thread bumps it.
 static std::atomic<int> numVBlanks;
+static std::atomic<int> liveVBlanks;
+static int lastLiveFpsFrame = 0;
+static std::atomic<int> liveGuestFlips;
+static int lastLiveGuestFlips = 0;
 // hCount is computed now.
 static int vCount;
 // The "AccumulatedHcount" can be adjusted, this is the base.
@@ -80,13 +85,17 @@ static void CalculateFPS() {
 	double now = time_now_d();
 
 	if (now >= lastFpsTime + 1.0) {
-		double frames = (numVBlanks - lastFpsFrame);
+		const int live = liveVBlanks;
+		double frames = std::max(1, live - lastLiveFpsFrame);
 		actualFps = (float)(actualFlips - lastActualFlips);
 
 		fps = frames / (now - lastFpsTime);
-		flips = (float)(g_Config.iDisplayRefreshRate * (double)(gpuStats.totals.numFlips - lastNumFlips) / frames);
+		const int liveFlips = liveGuestFlips;
+		flips = (float)(g_Config.iDisplayRefreshRate * (double)(liveFlips - lastLiveGuestFlips) / frames);
 
 		lastFpsFrame = numVBlanks;
+		lastLiveFpsFrame = live;
+		lastLiveGuestFlips = liveFlips;
 		lastNumFlips = gpuStats.totals.numFlips;
 		lastActualFlips = actualFlips;
 		lastFpsTime = now;
@@ -233,6 +242,7 @@ bool DisplayIsRunningSlow() {
 void DisplayFireVblankStart() {
 	frameStartTicks = CoreTiming::GetTicks(currentMIPS);
 	numVBlanks++;
+	if (!Tekken6Rollback::CoreExperimentReplaying()) liveVBlanks++;
 
 	isVblank = 1;
 	vCount++; // vCount increases at each VBLANK.
@@ -267,6 +277,10 @@ void DisplayFireActualFlip() {
 	actualFlips++;
 }
 
+void DisplayCountGuestFlip() {
+	if (!Tekken6Rollback::CoreExperimentReplaying()) liveGuestFlips++;
+}
+
 void __DisplayListenFlip(FlipCallback callback, void *userdata) {
 	std::lock_guard<std::mutex> guard(listenersLock);
 	flipListeners.emplace_back(callback, userdata);
@@ -284,6 +298,10 @@ void DisplayHWInit() {
 	flipListeners.clear();
 	frameStartTicks = 0;
 	numVBlanks = 0;
+	liveVBlanks = 0;
+	lastLiveFpsFrame = 0;
+	liveGuestFlips = 0;
+	lastLiveGuestFlips = 0;
 	isVblank = 0;
 	vCount = 0;
 	hCountBase = 0;

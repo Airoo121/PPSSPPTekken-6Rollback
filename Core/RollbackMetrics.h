@@ -33,6 +33,20 @@ public:
 	static constexpr auto TIMEOUT = std::chrono::seconds(5);
 	static constexpr uint64_t MAX_FRAME_METRIC = 120;
 
+	enum class Transport : uint8_t {
+		UNKNOWN = 0,
+		TCP = 1,        // relay over TCP
+		UDP = 2,        // direct UDP P2P
+		UDP_RELAY = 3,  // relay over UDP (ENet)
+	};
+	enum class PerfStatus : uint8_t {
+		UNKNOWN = 0,
+		OK = 1,
+		LOCAL_SLOW = 2,
+		PEER_SLOW = 3,
+		BOTH_SLOW = 4,
+	};
+
 	struct Snapshot {
 		bool active = false;
 		std::optional<uint32_t> pingMs;
@@ -43,6 +57,8 @@ public:
 		std::optional<uint32_t> recommendedDelayFrames;
 		std::optional<uint32_t> jitterMs;
 		uint32_t correctionsPerMinute = 0;
+		Transport transport = Transport::UNKNOWN;
+		PerfStatus perfStatus = PerfStatus::UNKNOWN;
 	};
 
 	Session BeginSession(uint64_t peer) {
@@ -79,8 +95,9 @@ public:
 		if (!active) {
 			state_.delayFrames.reset();
 			state_.lastAppliedFrame.reset();
-			state_.rollbackFrames = 0;
 			state_.lastCorrectionFrame = 0;
+			state_.correctionNext = state_.correctionCount = 0;
+			state_.perfStatus = PerfStatus::UNKNOWN;
 		}
 		return true;
 	}
@@ -155,9 +172,21 @@ public:
 	bool SetDelayController(Session session, int profile, uint32_t recommendedFrames) {
 		std::lock_guard<std::mutex> guard(mutex_);
 		if (session == 0 || session != state_.session || profile < 0 || profile > 2 ||
-			recommendedFrames < 1 || recommendedFrames > 8) return false;
+			recommendedFrames < 1 || recommendedFrames > 12) return false;
 		state_.profile = profile;
 		state_.recommendedDelayFrames = recommendedFrames;
+		return true;
+	}
+	bool SetTransport(Session session, Transport transport) {
+		std::lock_guard<std::mutex> guard(mutex_);
+		if (session == 0 || session != state_.session) return false;
+		state_.transport = transport;
+		return true;
+	}
+	bool SetPerfStatus(Session session, PerfStatus status) {
+		std::lock_guard<std::mutex> guard(mutex_);
+		if (session == 0 || session != state_.session) return false;
+		state_.perfStatus = status;
 		return true;
 	}
 	// Smoothed jitter from the probe echoes (only once enough samples exist).
@@ -169,16 +198,19 @@ public:
 	}
 
 	// resumedFrame is the first unexecuted frame after successful catch-up.
-	// Do not publish an attempted, aborted or merely requested correction.
-	bool RecordCompletedCorrection(Session session, uint64_t restoredFrame, uint64_t resumedFrame) {
+	// lateFrames: how late the opponent's input was; the rest of the replay only
+	// returns to an earlier save point. Do not publish an attempted, aborted or
+	// merely requested correction.
+	bool RecordCompletedCorrection(Session session, uint64_t restoredFrame, uint64_t resumedFrame, uint32_t lateFrames, Time now = Clock::now()) {
 		std::lock_guard<std::mutex> guard(mutex_);
 		if (session == 0 || session != state_.session || !state_.gameplay || resumedFrame <= restoredFrame ||
-			resumedFrame - restoredFrame > MAX_FRAME_METRIC || resumedFrame < state_.lastCorrectionFrame) {
+			resumedFrame - restoredFrame > MAX_FRAME_METRIC || resumedFrame < state_.lastCorrectionFrame ||
+			!lateFrames || lateFrames > resumedFrame - restoredFrame) {
 			return false;
 		}
-		state_.rollbackFrames = (uint32_t)(resumedFrame - restoredFrame);
 		state_.lastCorrectionFrame = resumedFrame;
-		state_.correctionTimes[state_.correctionNext] = Clock::now();
+		state_.correctionTimes[state_.correctionNext] = now;
+		state_.correctionLate[state_.correctionNext] = lateFrames;
 		state_.correctionNext = (state_.correctionNext + 1) % state_.correctionTimes.size();
 		if (state_.correctionCount < state_.correctionTimes.size()) ++state_.correctionCount;
 		return true;
@@ -195,15 +227,21 @@ public:
 			result.pingMs = state_.pingMs;
 		}
 		result.delayFrames = state_.delayFrames;
-		result.rollbackFrames = state_.rollbackFrames;
 		result.profile = state_.profile;
 		result.recommendedDelayFrames = state_.recommendedDelayFrames;
+		result.transport = state_.transport;
+		result.perfStatus = state_.perfStatus;
 		if (result.pingMs) result.jitterMs = state_.jitterMs;
-		// Completed rollbacks in the last minute (a 128-entry window).
+		// Completed rollbacks in the last minute (a 128-entry window), and the average
+		// depth over the last second, 0 when it had none.
+		uint32_t recent = 0, late = 0;
 		for (size_t i = 0; i < state_.correctionCount; ++i) {
 			const Time at = state_.correctionTimes[i];
-			if (now >= at && now - at <= std::chrono::seconds(60)) ++result.correctionsPerMinute;
+			if (now < at) continue;
+			if (now - at <= std::chrono::seconds(60)) ++result.correctionsPerMinute;
+			if (now - at <= std::chrono::seconds(1)) { ++recent; late += state_.correctionLate[i]; }
 		}
+		if (recent) result.rollbackFrames = (late * 2 + recent) / (recent * 2);
 		return result;
 	}
 
@@ -232,14 +270,21 @@ public:
 		}
 		// Tekken 8 style row. Ping is the peer round trip (RTT) through the input
 		// transport; Delay Frames the delay applied to the latest live update;
-		// Rollback Frames the depth (frames replayed) of the latest completed
-		// rollback, 0 until the first one; Jitter the typical RTT variation
+		// Rollback Frames how late the opponent's inputs were in the rollbacks of the
+		// last second, 0 without one; Jitter the typical RTT variation
 		// (median deviation of recent probes). Unavailable values show "--".
+		// A slow device has no words here: DrawRollbackStats turns the text amber.
 		const std::string ping = snapshot.pingMs ? std::to_string(*snapshot.pingMs) + "ms" : "--";
 		const std::string delay = snapshot.delayFrames ? std::to_string(*snapshot.delayFrames) + "f" : "--";
 		const std::string jitter = snapshot.jitterMs ? std::to_string(*snapshot.jitterMs) + "ms" : "--";
-		return "Ping: " + ping + "   Delay Frames: " + delay + "   Rollback Frames: " + std::to_string(snapshot.rollbackFrames) +
-			"f   Jitter: " + jitter;
+		std::string out = "Ping: " + ping;
+		if (snapshot.transport == Transport::UDP) out += " (UDP)";
+		else if (snapshot.transport == Transport::UDP_RELAY) out += " (UDP relay)";
+		else if (snapshot.transport == Transport::TCP) out += " (TCP)";
+		out += "   Delay Frames: " + delay;
+		out += "   Rollback Frames: " + std::to_string(snapshot.rollbackFrames) + "f";
+		out += "   Jitter: " + jitter;
+		return out;
 	}
 
 private:
@@ -256,7 +301,6 @@ private:
 		std::optional<uint32_t> pingMs;
 		std::optional<uint32_t> delayFrames;
 		std::optional<uint64_t> lastAppliedFrame;
-		uint32_t rollbackFrames = 0;
 		uint64_t lastCorrectionFrame = 0;
 		uint64_t lastSentNonce = 0;
 		uint64_t lastMeasuredNonce = 0;
@@ -264,7 +308,10 @@ private:
 		int profile = -1;
 		std::optional<uint32_t> recommendedDelayFrames;
 		std::optional<uint32_t> jitterMs;
+		Transport transport = Transport::UNKNOWN;
+		PerfStatus perfStatus = PerfStatus::UNKNOWN;
 		std::array<Time, 128> correctionTimes{};
+		std::array<uint32_t, 128> correctionLate{};
 		size_t correctionNext = 0, correctionCount = 0;
 	};
 	bool Matches(Session session, uint64_t peer) const {

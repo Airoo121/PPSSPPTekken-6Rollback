@@ -302,8 +302,14 @@ private:
 	const bool portrait_;
 };
 
-void MainScreen::CreateMainButtons(UI::ViewGroup *parent, bool portrait) {
+void MainScreen::CreateMainButtons(UI::LinearLayout *column, bool portrait) {
 	using namespace UI;
+	// In landscape the buttons are one rounded block, with Exit below it, like PPSSPP v2.0.
+	LinearLayout *parent = column;
+	if (!portrait) {
+		parent = column->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+		parent->SetSpacing(0.0f);
+	}
 	auto mm = GetI18NCategory(I18NCat::MAINMENU);
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	if (portrait) {
@@ -340,8 +346,9 @@ void MainScreen::CreateMainButtons(UI::ViewGroup *parent, bool portrait) {
 
 	// RollbackTekken6: no website or "Buy PPSSPP Gold" buttons on the main menu.
 
+	parent->SetRoundCorners();
 	if (!portrait) {
-		parent->Add(new Spacer(16.0));
+		column->Add(new Spacer(12.0f));
 	}
 
 	// Remove the exit button in vertical layout on all platforms, just no space.
@@ -356,7 +363,9 @@ void MainScreen::CreateMainButtons(UI::ViewGroup *parent, bool portrait) {
 #endif
 	// Officially, iOS apps should not have exit buttons. Remove it to maximize app store review chances.
 	if (showExitButton) {
-		parent->Add(new Choice(di->T("Exit")))->OnClick.Add([](UI::EventParams &e) {
+		Choice *exitButton = column->Add(new Choice(di->T("Exit")));
+		exitButton->SetRoundCorners();
+		exitButton->OnClick.Add([](UI::EventParams &e) {
 			// Let's make sure the config was saved, since it may not have been.
 			if (!g_Config.Save("MainScreen::OnExit")) {
 				System_Toast("Failed to save settings!\nCheck permissions, or try to restart the device.");
@@ -381,7 +390,7 @@ void MainScreen::CreateViews() {
 	// Thie is the true root, leaves room for persistent notifications.
 	root_ = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT));
 
-	tabHolder_ = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
+	tabHolder_ = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f, Margins(12, vertical ? 0 : 24, 0, 0)));
 	ViewGroup *leftColumn = tabHolder_;
 	tabHolder_->SetTag("MainScreenGames");
 	gameBrowsers_.clear();
@@ -464,7 +473,7 @@ void MainScreen::CreateViews() {
 	}
 
 	if (vertical) {
-		LinearLayout *header = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(8, 8, 8, 16)));
+		LinearLayout *header = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(0, 24, 0, 24)));
 		header->SetSpacing(5.0f);
 		header->Add(new LogoView(true, new LinearLayoutParams(1.0f)));
 
@@ -473,7 +482,7 @@ void MainScreen::CreateViews() {
 		CreateMainButtons(buttonGroup, vertical);
 		header->Add(buttonGroup);
 
-		LinearLayout *rootLayout = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(1.0f));
+		LinearLayout *rootLayout = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(1.0f, Margins(12, 0, 12, 0)));
 		rootLayout->SetSpacing(0.0f);
 
 		leftColumn->ReplaceLayoutParams(new LinearLayoutParams(1.0f));
@@ -483,7 +492,7 @@ void MainScreen::CreateViews() {
 
 		// no space for a fullscreen button!
 	} else {
-		const Margins actionMenuMargins(0, 10, 10, 0);
+		const Margins actionMenuMargins(0, 12, 12, 0);
 		ViewGroup *rightColumn = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(320, FILL_PARENT, actionMenuMargins));
 		LinearLayout *rightColumnItems = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
 		rightColumnItems->SetSpacing(0.0f);
@@ -491,8 +500,9 @@ void MainScreen::CreateViews() {
 
 		if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_DESKTOP) {
 			auto gr = GetI18NCategory(I18NCat::GRAPHICS);
-			Button *fullscreenButton = logo->Add(new Button("", ImageID(), new AnchorLayoutParams(48, 48, NONE, 0, 0, NONE, Centering::None)));
+			Button *fullscreenButton = logo->Add(new Button("", ImageID(), new AnchorLayoutParams(52, 52, NONE, 0, 0, NONE, Centering::None)));
 			fullscreenButton->SetIgnoreText(true);
+			fullscreenButton->SetRoundCorners();
 			fullscreenButton->OnClick.Add([](UI::EventParams &e) {
 				g_Config.bFullScreen = !g_Config.bFullScreen;
 				System_ApplyFullscreenState();
@@ -858,7 +868,7 @@ void UmdReplaceScreen::CreateViews() {
 
 	const bool portrait = GetDeviceOrientation() == DeviceOrientation::Portrait;
 
-	TabHolder *leftColumn = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0));
+	TabHolder *leftColumn = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f, Margins(12, 12, 0, 0)));
 	leftColumn->SetTag("UmdReplace");
 	leftColumn->SetClip(true);
 

@@ -184,15 +184,36 @@ void __DisplaySetRollbackReplayDrawDiscard(bool discard) {
 static Tekken6Rollback::AdaptiveDrawThinning rollbackAdaptiveDraw;
 static double rollbackSpeedFactor = 1.0;
 static Tekken6Rollback::LocalPaceMeter rollbackPace;
+static Tekken6Rollback::DevicePerfMonitor devicePerfMonitor;
 static bool rollbackWaitedThisFrame = false;
 static double rollbackFrameStart = 0.0;
 double __DisplayRollbackFrameStart() { return rollbackFrameStart; }
-void __DisplayNoteRollbackWait() { rollbackWaitedThisFrame = true; }
+void __DisplayNoteRollbackWait() {
+	rollbackWaitedThisFrame = true;
+	g_frameTiming.NoteFrameEvent(FrameTiming::FRAME_WAIT);
+}
 double __DisplayRollbackCapabilityFps() { return rollbackPace.CapabilityFps(); }
+bool __DisplayGetDevicePerf(int *tier, double *capFps, double *p90WorkMs, int *unstablePct, int *samples) {
+	const auto snap = devicePerfMonitor.Read(time_now_d());
+	if (tier) *tier = (int)snap.tier;
+	if (capFps) *capFps = snap.capFps;
+	if (p90WorkMs) *p90WorkMs = snap.p90WorkMs;
+	if (unstablePct) *unstablePct = snap.unstablePct;
+	if (samples) *samples = snap.samples;
+	return snap.valid;
+}
 u64 __DisplayRollbackSkippedWaitFrames() { return rollbackAdaptiveDraw.SkippedWaitFrames(); }
 void __DisplaySetRollbackSpeedFactor(double factor) {
-	rollbackSpeedFactor = factor >= 1.0 && factor <= 1.5 ? factor : 1.0;
+	rollbackSpeedFactor = factor >= 0.98 && factor <= 1.5 ? factor : 1.0;
 }
+// Host time a live fight lost for good (fell more than two frames behind), and
+// vblanks run inside a rollback replay, which are kept out of host pacing.
+static double rollbackDroppedSeconds = 0.0;
+static u64 rollbackReplayVblanks = 0;
+double __DisplayRollbackDroppedMs() { return rollbackDroppedSeconds * 1000.0; }
+u64 __DisplayRollbackReplayVblanks() { return rollbackReplayVblanks; }
+static bool rollbackHoldFrame = false;
+void __DisplayRequestRollbackHoldFrame() { rollbackHoldFrame = true; }
 std::array<u64, 4> __DisplayRollbackAdaptiveDrawStats() {
 	return {rollbackAdaptiveDraw.Activations(), rollbackAdaptiveDraw.ThinnedFrames(),
 		(u64)rollbackAdaptiveDraw.Level() + 10ULL * rollbackAdaptiveDraw.Escalations(), (u64)(rollbackAdaptiveDraw.HoldSeconds() * 1000.0)};
@@ -470,7 +491,7 @@ static void DoFrameDropLogging(float scaledTimestep) {
 
 // All the throttling and frameskipping logic is here.
 // This is called just before we drop out of the main loop, in order to allow the submit and present to happen.
-static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, bool endOfFrame) {
+static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, bool endOfFrame, bool liveRollback = false) {
 	PROFILE_THIS_SCOPE("timing");
 	*skipFrame = false;
 
@@ -487,9 +508,15 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, 
 	} else {
 		// Advance lastFrameTime by a constant amount each frame,
 		// but don't let it get too far behind as things can get very jumpy.
-		const double maxFallBehindFrames = 5.5;
+		// During live rollback, cap fall-behind to 2 frames. At 1 frame a 22-35 ms
+		// correction frame threw its lost time away, so fights ran at ~58 FPS
+		// (2026-12-17 PC trace: 17.2 ms average frame interval). FrameTiming's
+		// catch-up floor (0.75 frame) spreads the recovery over a few frames.
+		const double maxFallBehindFrames = liveRollback ? 2.0 : 5.5;
 
-		nextFrameTime = std::max(lastFrameTime + scaledTimestep, time_now_d() - maxFallBehindFrames * scaledTimestep);
+		const double scheduled = lastFrameTime + scaledTimestep;
+		nextFrameTime = std::max(scheduled, time_now_d() - maxFallBehindFrames * scaledTimestep);
+		if (liveRollback) rollbackDroppedSeconds += nextFrameTime - scheduled;
 	}
 	curFrameTime = time_now_d();
 
@@ -515,6 +542,8 @@ static void DoFrameTiming(bool throttle, bool *skipFrame, float scaledTimestep, 
 		}
 	}
 
+	if (endOfFrame && throttle && curFrameTime >= nextFrameTime)
+		g_frameTiming.NoteLateFrame(curFrameTime - nextFrameTime);
 	if (curFrameTime < nextFrameTime && throttle) {
 		// If time gap is huge just jump (somebody fast-forwarded)
 		if (nextFrameTime - curFrameTime > 2*scaledTimestep) {
@@ -576,6 +605,7 @@ static void DoFrameIdleTiming() {
 		if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || g_coreCollectDebugStats) {
 			DisplayNotifySleep(time_now_d() - before);
 		}
+		g_frameTiming.NoteFrameEvent(FrameTiming::FRAME_WAIT);
 	}
 }
 
@@ -614,7 +644,15 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
 	// We use the emulation timebase here, for auto movements to be smooth as seen from the game.
 	g_controlMapper.UpdateAutoMovements(CoreTiming::GetGlobalTimeUs() / 1000000.0);
 
-	numVBlanksSinceFlip++;
+	// 2026-12-22: a replay re-runs vblanks the player already waited for. Counting
+	// them here charged them again to the next live frame: after a 1-2 frame
+	// rollback that frame waited an extra 16.7 ms or more (all extra waits in the
+	// Vivo frame traces sat on correction frames), so the side running behind lost
+	// 1-1.5 frames per second. This counter paces the host only.
+	if (Tekken6Rollback::CoreExperimentReplaying())
+		++rollbackReplayVblanks;
+	else
+		numVBlanksSinceFlip++;
 
 	// TODO: Should this be done here or in hleLeaveVblank?
 	if (framebufIsLatched) {
@@ -706,8 +744,9 @@ void __DisplayFlip(int cyclesLate) {
 	if (forceNoFlip) ++rollbackSuppressedPresents;
 	// Adaptive drawing: a live frame whose draws were dropped is not presented;
 	// the screen keeps the previous picture.
-	if (DrawEngineCommon::g_discardRollbackLiveDraws.load(std::memory_order_relaxed)) forceNoFlip = true;
-	else __DisplaySetRollbackReplayDrawDiscard(false);  // Never discard a presented frame.
+	const bool wasThinned = DrawEngineCommon::g_discardRollbackLiveDraws.load(std::memory_order_relaxed);
+	if (wasThinned) forceNoFlip = true;
+	if (!forceNoFlip) __DisplaySetRollbackReplayDrawDiscard(false);  // Never discard a presented frame (keep active during replay!).
 	float refreshRate = System_GetPropertyFloat(SYSPROP_DISPLAY_REFRESH_RATE);
 	// Avoid skipping on devices that have 58 or 59 FPS, except when alternate speed is set.
 	const double fpsLimit = FrameTimingLimit();
@@ -751,31 +790,70 @@ void __DisplayFlip(int cyclesLate) {
 
 	if (fbDirty) {
 		gpuStats.totals.numFlips++;
+		DisplayCountGuestFlip();
 	}
 
-	float scaledTimestep = (float)numVBlanksSinceFlip * timePerVblank;
+	// Always on; only acts during a live rollback fight.
+	const bool rollbackActive = Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive;
+	const bool replaying = Tekken6Rollback::CoreExperimentReplaying();
+	const bool liveRollback = rollbackActive && !replaying;
+	// Replayed flips are not throttled; one vblank keeps their meters sane.
+	const int flipVBlanks = replaying ? 1 : numVBlanksSinceFlip;
+	float scaledTimestep = (float)flipVBlanks * timePerVblank;
 	if (fpsLimit > 0 && fpsLimit != framerate) {
 		scaledTimestep *= (float)framerate / fpsLimit;
 	}
-	// Always on; only acts during a live rollback fight.
-	const bool liveRollback = !Tekken6Rollback::CoreExperimentReplaying() &&
-		Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive;
 	// Time sync: frames are paced a little longer while the opponent runs
-	// slower, so this device does not run into the prediction barrier.
-	if (liveRollback && rollbackSpeedFactor > 1.0) scaledTimestep *= (float)rollbackSpeedFactor;
+	// slower, so this device does not run into the prediction barrier. The
+	// phase nudge may also shorten them by up to 1%.
+	if (liveRollback && rollbackSpeedFactor != 1.0) scaledTimestep *= (float)rollbackSpeedFactor;
+	// D6 frame-advantage wait: this side runs ahead of the opponent, so this
+	// frame lasts one frame longer. Timing only, like the speed factor.
+	if (rollbackHoldFrame) {
+		rollbackHoldFrame = false;
+		if (liveRollback) {
+			scaledTimestep += scaledTimestep / (float)std::max(1, flipVBlanks);
+			g_frameTiming.NoteFrameEvent(FrameTiming::FRAME_PACED);
+		}
+	}
+	// Undo a frameskip/buffer-effects change made in the in-game menu before this
+	// frame's skip decision (rollback determinism; no-op for other games).
+	Tekken6Rollback::EnforceDeterminismSettings();
+	if (flipVBlanks > 1) {
+		g_frameTiming.NoteFrameEvent(FrameTiming::FRAME_WAIT);
+	}
 	bool skipFrame;
 	Tekken6Rollback::UpdateRollbackMatchState();
-	DoFrameTiming(throttle, &skipFrame, scaledTimestep, nextFrame);
+	Tekken6Rollback::SendEarlyInputs();  // Before this frame's limiter wait.
+	DoFrameTiming(throttle, &skipFrame, scaledTimestep, nextFrame, liveRollback);
+	if (!nextFrame) {
+		// Non-presented frames (thinned or replayed) never hit PostPresent().
+		// Reset frameStart_ right after DoFrameTiming() so the next presented
+		// frame measures only its own single-frame CPU/GPU work.
+		g_frameTiming.NoteSkippedFrame();
+	}
 	rollbackFrameStart = time_now_d();
 	{
 		// Measured against the paced frame time, so a time-sync frame is not "slow";
-		// frames that waited for the opponent's input measure the network instead.
+		// frames that waited for the opponent's input, skipped presentation, or
+		// spanned multiple vblanks measure the network/pacing instead of device speed.
 		const double frameEnd = time_now_d();
 		const bool waited = rollbackWaitedThisFrame;
 		rollbackWaitedThisFrame = false;
-		rollbackPace.OnFrame(liveRollback, frameEnd, (double)scaledTimestep, waited);
+		// R11 / NEON: Exclude thinned frames, non-presented frames, multi-vblank waits,
+		// and rollback-polluted frames (capture/correction/wait) from DevicePerfMonitor,
+		// LocalPaceMeter, and AdaptiveDrawThinning, and feed clean single-frame CPU work
+		// so network waiting never causes false SLOW ratings or thinning spirals.
+		const bool polluted = g_frameTiming.LastWorkWasPolluted();
+		const double cleanWorkMs = (!polluted && nextFrame && !wasThinned && !replaying && flipVBlanks <= 1)
+			? g_frameTiming.CurrentWorkMs() : 0.0;
+		const bool excludeFromPerf = waited || replaying || polluted || wasThinned || !nextFrame || flipVBlanks > 1 || cleanWorkMs <= 0.0;
+		rollbackPace.OnFrame(rollbackActive, frameEnd, (double)scaledTimestep, excludeFromPerf, cleanWorkMs);
+		const bool perfClean = throttle && !excludeFromPerf;
+		devicePerfMonitor.OnFrame(perfClean,
+			cleanWorkMs, frameEnd, (double)scaledTimestep, waited, flipVBlanks);
 		DrawEngineCommon::g_discardRollbackLiveDraws.store(
-			rollbackAdaptiveDraw.OnFrameEnd(liveRollback, frameEnd, (double)scaledTimestep, waited), std::memory_order_relaxed);
+			rollbackAdaptiveDraw.OnFrameEnd(rollbackActive, frameEnd, (double)scaledTimestep, excludeFromPerf, cleanWorkMs), std::memory_order_relaxed);
 	}
 
 	int maxFrameskip = 8;
@@ -810,7 +888,7 @@ void __DisplayFlip(int cyclesLate) {
 	// place to do housekeeping.
 
 	CoreTiming::ScheduleEvent(0 - cyclesLate, afterFlipEvent, 0);
-	numVBlanksSinceFlip = 0;
+	if (!replaying) numVBlanksSinceFlip = 0;
 
 	if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_GRAPH || g_coreCollectDebugStats) {
 		// Track how long we sleep (whether vsync or sleep_ms.)

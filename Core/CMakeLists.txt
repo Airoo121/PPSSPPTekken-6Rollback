@@ -700,6 +700,8 @@ add_library(Core STATIC
 	Tekken6Mods.cpp
 	RollbackReport.h
 	RollbackReport.cpp
+	RollbackReplayProfiler.h
+	RollbackReplayProfiler.cpp
 	RollbackRestoreCopy.h
 	Capture/Capture.h
 	Capture/CaptureManager.cpp

@@ -16,6 +16,7 @@
 #include "Common/Data/Convert/ColorConv.h"
 #include "Core/Util/PathUtil.h"
 
+#include "Common/Render/DrawBuffer.h"
 #include "UI/UIAtlas.h"
 
 #define NANOSVG_IMPLEMENTATION
@@ -76,6 +77,8 @@ static const ImageMeta g_uiImageIDs[] = {
 	{"I_DROP_SHADOW", false},
 	{"I_LINES", false},
 	{"I_GRID", false},
+	{"I_LARGE_LIST", false},
+	{"I_ROUND_RECT", false},  // Generated, see GenerateRoundRectCorner.
 	{"I_LOGO", false},
 	{"I_ICON", false},
 	{"I_ICON_GOLD", false},
@@ -364,6 +367,22 @@ static bool RasterizeSVG(std::string_view filename, float dpiScale, int maxTextu
 	return true;
 }
 
+// White, premultiplied, antialiased by distance to the edge. For DrawBuffer::DrawRoundRect.
+static void GenerateRoundRectCorner(Image &img, float dpiScale) {
+	const float r = ROUND_RECT_RADIUS * dpiScale;
+	const int center = RoundRectCornerCenter(r);
+	img.resize(center + 1, center + 1);
+	img.scale = dpiScale;
+	for (int y = 0; y <= center; y++) {
+		const float dy = std::max((float)center - (y + 0.5f), 0.0f);
+		for (int x = 0; x <= center; x++) {
+			const float dx = std::max((float)center - (x + 0.5f), 0.0f);
+			const float coverage = std::clamp(r - sqrtf(dx * dx + dy * dy) + 0.5f, 0.0f, 1.0f);
+			img.set1(x, y, (u32)(coverage * 255.0f + 0.5f) * 0x01010101);
+		}
+	}
+}
+
 static bool GenerateUIAtlasImage(Atlas *atlas, float dpiScale, Image *dest, int maxTextureSize, const ImageMeta *imageIDs, size_t imageCount) {
 	Bucket bucket;
 
@@ -434,6 +453,8 @@ static bool GenerateUIAtlasImage(Atlas *atlas, float dpiScale, Image *dest, int 
 		} else if (equals(imageIDs[i].id, "I_EMPTY")) {
 			img.resize(16, 16);
 			img.fill(0);
+		} else if (equals(imageIDs[i].id, "I_ROUND_RECT")) {
+			GenerateRoundRectCorner(img, dpiScale);
 		} else {
 			std::string name = "ui_images/";
 			std::string pngName = PNGNameFromID(imageIDs[i].id);
@@ -480,6 +501,7 @@ static bool GenerateUIAtlasImage(Atlas *atlas, float dpiScale, Image *dest, int 
 	atlas->images = new AtlasImage[genAtlasImages.size()];
 	std::copy(genAtlasImages.begin(), genAtlasImages.end(), atlas->images);
 	atlas->num_images = (int)genAtlasImages.size();
+	atlas->dpiScale = dpiScale;
 
 	// For debug, write out the atlas.
 	if (SAVE_DEBUG_ATLAS) {

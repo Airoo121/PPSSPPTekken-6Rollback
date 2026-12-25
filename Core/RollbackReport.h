@@ -36,9 +36,21 @@ std::string DeviceSummary();  // several lines of device/settings details
 // Where players send report .zip files by email.
 constexpr const char *REPORT_EMAIL = "mlogen2@gmail.com";
 
-// Removes IP addresses (also the numeric IP fields of match reports), MAC
-// addresses, player names, the Windows user name in paths and chat lines.
-std::string Sanitize(std::string_view text);
+// Removes IP addresses (v4, v6 and the numeric IP fields of match reports), MAC
+// addresses, email addresses, raw packet bytes, player names, the user name in
+// paths and chat lines. privateWords are removed wherever they stand as a word.
+std::string Sanitize(std::string_view text, const std::vector<std::string> &privateWords = {});
+
+// This player's own nickname, server, MAC address, account and computer names.
+std::vector<std::string> PrivateWords();
+
+// Only the rollback and relay lines of a log.txt: the rest (file paths, friends,
+// other games) is not needed for a problem report.
+std::string RollbackLogLines(std::string_view log);
+
+// A few readable lines about one match report: speed, ping, rollbacks, where each
+// stop came from, and what stands out. Built only from numbers and fixed names.
+std::string MatchSummary(const std::string &when, const std::string &matchReportJson);
 
 // A .zip (deflate) of the given name/content pairs, built in memory.
 // dosDate/dosTime are the MS-DOS date and time stored for every entry.

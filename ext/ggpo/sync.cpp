@@ -265,7 +265,7 @@ Sync::IncrementFrame(void)
 {
    _framecount++;
    if (!_demand_checkpoints) SaveCurrentFrame();
-   else if (_rollingback && (_framecount - _replay_checkpoint_root) % ReplayCheckpointInterval() == 0) {
+   else if (_rollingback && _framecount < _replay_end_frame && (_framecount - _replay_checkpoint_root) % ReplayCheckpointInterval() == 0) {
       // An intermediate root is unnecessary when its whole interval through
       // the retained head already has real inputs. Keep the preceding root
       // whenever an unresolved input falls inside the next interval. Never
@@ -449,7 +449,7 @@ Sync::CreateQueues(Config &config)
 
    for (int i = 0; i < _config.num_players; i++) {
       _input_queues[i].Init(i, _config.input_size);
-      _input_queues[i].SetPredictionFilter(_config.prediction_filter);
+      _input_queues[i].SetPredictor(_config.predictor);
    }
    return true;
 }

@@ -229,6 +229,7 @@ public:
 
 KernelObject *__KernelModuleObject();
 void __KernelModuleDoState(PointerWrap &p, const std::function<void(const char *)> *stageMarker = nullptr);
+void __KernelModuleSetRollbackRestore(const std::map<u32, u32> *replacements);
 void __KernelModuleShutdown();
 
 class MIPSState;

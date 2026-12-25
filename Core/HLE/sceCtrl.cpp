@@ -245,8 +245,10 @@ static bool CtrlRollbackCanFinish(const CtrlRollbackHistoryPtr &history, std::st
 	if (history->deferredSample) {
 		const auto &sample = *history->deferredSample;
 		const u64 ticks = CoreTiming::GetTicks(currentMIPS);
+		if (!history->futureSampleArmed)
+			return CtrlRollbackError(error, "Controller future sample was deferred but the replay never armed its head");
 		if (ctrlCycle != 0 || !waitingThreads.empty() || CoreTiming::GetClockFrequencyHz() != sample.clockHz ||
-			analogEnabled != sample.analog || ticks < sample.ticks || ticks - history->replayHead.ticks > (u64)usToCycles(1000))
+			analogEnabled != sample.analog || ticks < sample.ticks || ticks - history->replayHead.ticks > (u64)usToCycles(CTRL_ROLLBACK_FUTURE_SAMPLE_US))
 			return CtrlRollbackError(error, "Controller future sample lost its bounded live handoff");
 	}
 	return true;
@@ -255,12 +257,12 @@ bool __CtrlCanFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 	return CtrlRollbackCanFinish(history, error);
 }
-bool __CtrlFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error) {
+bool __CtrlFinishRollbackHistory(const CtrlRollbackHistoryPtr &history, std::string *error, bool requireReference) {
 	std::optional<CtrlRollbackRequest> deferred;
 	{
 		std::lock_guard<std::mutex> guard(ctrlMutex);
 		if (!CtrlRollbackCanFinish(history, error)) return false;
-		if (history->deferredSample && !history->checkingReferenceSample)
+		if (history->deferredSample && requireReference && !history->checkingReferenceSample)
 			return CtrlRollbackError(error, "Controller future sample requires its independent reference tail");
 		if (!history->journal.FinishReplay()) return false;
 		deferred = history->deferredSample;
@@ -311,10 +313,11 @@ CtrlRollbackStats __CtrlGetRollbackStats(const CtrlRollbackHistoryPtr &history) 
 	if (!history->failed) CtrlRollbackValid(history, nullptr);
 	const auto position = history->journal.Mark().index;
 	const bool replaying = history->journal.IsReplaying();
+	const auto *next = history->failed ? nullptr : history->journal.NextReplayRequest();
 	return {position, history->end, history->replayed, replaying, history->failed,
 		history->lastReplayedSamplePosition, history->lastReplayedSampleTicks,
 		replaying && history->lastReplayedSampleValid && position == history->lastReplayedSamplePosition,
-		CtrlRollbackTailMatches(*history), history->failureReason};
+		CtrlRollbackTailMatches(*history), history->failureReason, next ? next->ticks : 0, next != nullptr};
 }
 static void CtrlCloseRollbackHistory() {
 	if (ctrlRollback) ctrlRollback->closed = true;
@@ -353,11 +356,12 @@ static bool __CtrlUpdateLatch(int cyclesLate)
 			// An event strictly beyond the captured head is outside recorded input.
 			// Retain its deadline, not a guessed sample, until verified live handoff.
 			const auto &head = ctrlRollback->replayHead;
-			if (status == CtrlRollbackHistory::Journal::Status::Exhausted && ctrlRollback->futureSampleArmed &&
+			const bool atHead = ctrlRollback->futureSampleArmed && ctrlRollback->headReady && ctrlRollback->headReady();
+			const bool beforeHead = !ctrlRollback->futureSampleArmed && ctrlRollback->headReady && !ctrlRollback->checkingReferenceSample;
+			if (status == CtrlRollbackHistory::Journal::Status::Exhausted && (atHead || beforeHead) &&
 				!ctrlRollback->deferredSample && head.ticks && request.ticks > head.ticks &&
-				request.ticks - head.ticks <= (u64)usToCycles(1000) && ctrlCycle == 0 && waitingThreads.empty() &&
+				request.ticks - head.ticks <= (u64)usToCycles(CTRL_ROLLBACK_FUTURE_SAMPLE_US) && ctrlCycle == 0 && waitingThreads.empty() &&
 				request.clockHz == head.clockHz && request.cycle == head.cycle && request.analog == head.analog &&
-				ctrlRollback->headReady && ctrlRollback->headReady() &&
 				(!ctrlRollback->checkingReferenceSample || (ctrlRollback->referenceSample && *ctrlRollback->referenceSample == request))) {
 				ctrlRollback->deferredSample = request;
 				INFO_LOG(Log::sceCtrl, "Deferred future controller event ticks=%llu head=%llu reference=%d", request.ticks, head.ticks, ctrlRollback->checkingReferenceSample);

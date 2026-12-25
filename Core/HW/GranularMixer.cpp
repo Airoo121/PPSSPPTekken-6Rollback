@@ -80,7 +80,9 @@ void GranularMixer::Mix(s16 *samples, u32 num_samples, int outSampleRate, float 
 	if (!samples)
 		return;
 	memset(samples, 0, num_samples * 2 * sizeof(s16));
-	frameTimeEstimate_ = 1.0f / fpsEstimate;
+	// The estimate is 0 until a second has gone by. Assume 30 fps until then to avoid
+	// divide-by-zero / giant initial queue rewind after boot (PPSSPP v2.0 f1158a10).
+	frameTimeEstimate_ = 1.0f / (fpsEstimate > 0.0f ? std::max(fpsEstimate, 1.0f) : 30.0f);
 
 	smoothedReadSize_ = smoothedReadSize_ == 0 ? num_samples : (smoothedReadSize_ * 0.95f + num_samples * 0.05f);
 
@@ -220,6 +222,29 @@ void GranularMixer::PushSamples(const s32 *samples, u32 num_samples, float volum
 	}
 }
 
+// Executes on the emulator thread. After a rollback, `samples` is the corrected
+// audio for the newest `num_samples` pushed (the same moment in time). The ring
+// m_next_buffer holds the newest GRANULE_SIZE samples, half of which are not in
+// any queued granule yet. Rewriting it makes the next granule start from the
+// corrected sound, and the 50% window overlap crossfades it with the queued
+// (predicted) granule across the same samples, instead of jumping mid-granule.
+// Only the emulator thread touches m_next_buffer.
+bool GranularMixer::ReplaceRecentSamples(const s32 *samples, u32 num_samples, float volume) {
+	const u32 count = std::min<u32>(num_samples, GRANULE_SIZE);
+	samples += (num_samples - count) * 2;
+	bool changed = false;
+	for (u32 i = 0; i < count; ++i) {
+		const u32 index = (m_next_buffer_index - count + i) & GRANULE_MASK;
+		const StereoPair now(clampfloat_s16(samples[i * 2] * volume), clampfloat_s16(samples[i * 2 + 1] * volume));
+		StereoPair &old = m_next_buffer[index];
+		if (old.l != now.l || old.r != now.r) {
+			old = now;
+			changed = true;
+		}
+	}
+	return changed;
+}
+
 void GranularMixer::Enqueue() {
 	const u32 head = m_queue_head.load(std::memory_order_acquire);
 
@@ -241,7 +266,10 @@ void GranularMixer::Enqueue() {
 	}
 
 	m_queue_head.store(next_head, std::memory_order_release);
-	m_queue_looping.store(false, std::memory_order_relaxed);
+	// While a match waits for the opponent the game makes a quarter of its sound. Once that ran
+	// dry, stay faded out until the match runs again instead of coming back for every bit of it.
+	if (!opponentWait_.load(std::memory_order_relaxed))
+		m_queue_looping.store(false, std::memory_order_relaxed);
 }
 
 void GranularMixer::Dequeue(Granule *granule) {

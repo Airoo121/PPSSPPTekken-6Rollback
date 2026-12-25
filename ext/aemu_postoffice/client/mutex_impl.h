@@ -20,6 +20,10 @@ void init_netsim_mutex();
 void lock_netsim_mutex();
 void unlock_netsim_mutex();
 
+// ENet host (UDP relay, PPSSPP v2.0 enet.c).
+void lock_enet_mutex();
+void unlock_enet_mutex();
+
 #ifdef __cplusplus
 }
 #endif

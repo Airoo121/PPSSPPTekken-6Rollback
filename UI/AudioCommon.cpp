@@ -22,6 +22,7 @@
 #include "UI/AudioCommon.h"
 #include "UI/BackgroundAudio.h"
 #include "Core/Capture/Capture.h"
+#include "Core/Tekken6RollbackSession.h"
 #include "Core/HW/Display.h"
 
 StereoResampler g_resampler;
@@ -38,8 +39,11 @@ void NativeMix(int16_t *outStereo, int numFrames, int sampleRateHz, void *userda
 		float fpsEstimate, vps, actualFps;
 		__DisplayGetFPS(&vps, &fpsEstimate, &actualFps);
 
+		g_granular.SetOpponentWait(Tekken6Rollback::WaitingForOpponent());
 		g_granular.Mix(outStereo, numFrames, sampleRateHz, fpsEstimate);
 	} else {
+		g_resampler.SetRollbackState(Tekken6Rollback::GetNetcodeStatus() == Tekken6Rollback::NetcodeStatus::RollbackActive,
+			Tekken6Rollback::WaitingForOpponent());
 		g_resampler.Mix(outStereo, numFrames, false, sampleRateHz);
 	}
 	// Video capture records the game audio only, before UI sounds are mixed in.
@@ -63,12 +67,12 @@ void System_AudioClear() {
 	g_resampler.Clear();
 }
 
-void System_AudioPushSplicedSamples(const int32_t *audio, int numSamples, float volume) {
-	if (audio && g_Config.iAudioPlaybackMode != (int)AudioSyncMode::GRANULAR) {
-		g_resampler.PushSplicedSamples(audio, numSamples, volume);
-	} else {
-		System_AudioPushSamples(audio, numSamples, volume);
-	}
+bool System_AudioReplaceRecentSamples(const int32_t *audio, int numSamples, float volume) {
+	if (!audio || numSamples <= 0)
+		return false;
+	if (g_Config.iAudioPlaybackMode == (int)AudioSyncMode::GRANULAR)
+		return g_granular.ReplaceRecentSamples(audio, (u32)numSamples, volume);
+	return g_resampler.ReplaceRecentSamples(audio, (unsigned int)numSamples, volume);
 }
 
 void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume) {

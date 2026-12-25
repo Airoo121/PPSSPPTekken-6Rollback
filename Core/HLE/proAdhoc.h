@@ -771,6 +771,15 @@ extern int actionAfterMatchingMipsCall;
 #define SOCK_PTP	2
 // Aux vars
 extern std::atomic<int> metasocket;
+// Lobby (adhocctl server) over UDP (ENet), PPSSPP v2.0's "Connect to adhoc
+// server using UDP (ENet) instead of TCP". metasocket stays INVALID_SOCKET then.
+bool AdhocServerUdpLinked();
+// metasocket, or an id for the ENet session (never a real socket), or INVALID_SOCKET.
+int AdhocServerLinkId();
+// Sends one lobby request (PING, CONNECT, DISCONNECT, SCAN or CHAT packet) over
+// the ENet session: len, or SOCKET_ERROR with *error EAGAIN (try again) or another error.
+int AdhocServerUdpSend(const void *packet, int len, int *error);
+void CloseAdhocServerUdp();
 extern SceNetAdhocctlParameter parameter;
 extern SceNetAdhocctlAdhocId product_code;
 extern std::thread friendFinderThread;

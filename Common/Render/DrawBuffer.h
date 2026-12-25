@@ -2,6 +2,7 @@
 
 // "Immediate mode"-lookalike buffered drawing. Very fast way to draw 2D.
 
+#include <cmath>
 #include <vector>
 #include <cstdint>
 
@@ -40,6 +41,13 @@ enum {
 
 namespace Draw {
 	class Pipeline;
+}
+
+// The corner image is (center + 1) texels square. The arc is centered on texel corner (center, center),
+// and the last row and column are solid.
+constexpr float ROUND_RECT_RADIUS = 12.0f;  // UI units. Other radii scale the image.
+inline int RoundRectCornerCenter(float radiusPx) {
+	return (int)ceilf(radiusPx) + 1;
 }
 
 struct GradientStop {
@@ -147,6 +155,10 @@ public:
 	}
 	// Results in 18 triangles. Kind of expensive for a button.
 	void DrawImage4Grid(ImageID atlas_image, float x1, float y1, float x2, float y2, Color color = COLOR(0xFFFFFF), float corner_scale = 1.0);
+
+	// Filled round rect (from PPSSPP v2.0), drawn from the antialiased corner image that
+	// UI/UIAtlas.cpp generates. Corners not in `corners` are drawn square.
+	void DrawRoundRect(const Bounds &bounds, float radius, Color color, RoundCorners corners);
 
 	// This is only 6 triangles, much cheaper.
 	void DrawImage2GridH(ImageID atlas_image, float x1, float y1, float x2, Color color = COLOR(0xFFFFFF), float scale = 1.0);

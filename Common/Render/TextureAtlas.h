@@ -128,6 +128,20 @@ struct AtlasHeader {
 	int numImages;
 };
 
+// Which corners of a round rect to round (from PPSSPP v2.0). The others are drawn square.
+enum class RoundCorners : uint8_t {
+	None = 0,
+	TopLeft = 1,
+	TopRight = 2,
+	BottomLeft = 4,
+	BottomRight = 8,
+	Top = 3,
+	Bottom = 12,
+	Left = 5,
+	Right = 10,
+	All = 15,
+};
+
 struct Atlas {
 	Atlas() = default;
 	Atlas(const Atlas &) = delete;
@@ -143,6 +157,7 @@ struct Atlas {
 	int num_fonts = 0;
 	AtlasImage *images = nullptr;
 	int num_images = 0;
+	float dpiScale = 1.0f;  // Pixels per UI unit the images were generated at.
 
 	// These are inefficient linear searches, try not to call every frame.
 	const AtlasFont *getFont(FontID id) const;

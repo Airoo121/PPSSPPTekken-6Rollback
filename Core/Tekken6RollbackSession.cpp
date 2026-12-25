@@ -28,15 +28,18 @@
 #include <stdexcept>
 #include <vector>
 
-#if PPSSPP_PLATFORM(UWP)
+#if PPSSPP_PLATFORM(WINDOWS)
 #include "Common/CommonWindows.h"
-#elif PPSSPP_PLATFORM(WINDOWS) && !defined(__MINGW32__)
+#if !defined(__MINGW32__) && !PPSSPP_PLATFORM(UWP)
 #include <process.h>
+#endif
 #else
 #include <unistd.h>
 #endif
 
 #include "Common/File/FileUtil.h"
+#include "Common/File/DirListing.h"
+#include "Common/Thread/ThreadManager.h"
 #include "Common/Crypto/sha256.h"
 #include "Common/Crypto/sha1.h"
 #include "Common/Data/Format/JSONWriter.h"
@@ -44,7 +47,13 @@
 #include "Common/StringUtils.h"
 #include "Common/TimeUtil.h"
 #include "Common/System/OSD.h"
+#include "Common/System/System.h"
+#include "Common/CPUDetect.h"
 #include "Common/Thread/ThreadUtil.h"
+#include "Core/MIPS/MIPSVFPUUtils.h"
+#if PPSSPP_PLATFORM(ANDROID)
+#include <sys/system_properties.h>
+#endif
 #include "Core/Config.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -73,9 +82,12 @@
 #include "GPU/Common/TextureCacheCommon.h"
 #include "Core/System.h"
 #include "Core/Tekken6RollbackGame.h"
+#include "Core/RollbackUdpP2P.h"
 #include "Core/RollbackReportWriter.h"
 #include "Core/RollbackReport.h"
+#include "Core/RollbackReplayProfiler.h"
 #include "Core/RollbackBuildInfo.h"
+#include "Core/RollbackFastCores.h"
 #include "Common/CPUDetect.h"
 #include "Common/File/DirListing.h"
 #include "Common/System/Request.h"
@@ -108,6 +120,48 @@ static uint64_t delayCapabilityPeer = 0;
 static int delayCapabilityMax = 0;
 static double delayCapabilityAt = -1e9;
 NetcodeStatus GetNetcodeStatus() { return netcodeStatus.load(std::memory_order_relaxed); }
+static std::atomic<double> opponentWaitAt{-1.0};
+bool WaitingForOpponent() {
+	// A wait yields to the host at least once a frame. Stops often come in groups with a few
+	// frames between them: keep those together.
+	const double at = opponentWaitAt.load(std::memory_order_relaxed);
+	return at >= 0.0 && time_now_d() - at < 0.1;
+}
+bool LocksDeterminismSettings() {
+	return g_Config.bEnableTekken6Rollback && g_paramSFO.GetDiscID() == "ULUS10466";
+}
+bool EnforceDeterminismSettings() {
+	if (!LocksDeterminismSettings()) return false;
+	bool changed = false;
+	auto hold = [&changed](auto &setting, auto safe) {
+		if (setting == safe) return;
+		setting = safe;
+		g_Config.DoNotSaveSetting(&setting);  // keep the user's saved value
+		changed = true;
+	};
+	hold(g_Config.iFrameSkip, 0);
+	hold(g_Config.bAutoFrameSkip, false);
+	hold(g_Config.bSkipBufferEffects, false);
+	hold(g_Config.bSoftwareRendering, false);
+	if (g_Config.iDepthRasterMode == (int)DepthRasterMode::FORCE_ON)
+		hold(g_Config.iDepthRasterMode, (int)DepthRasterMode::DEFAULT);
+	if (changed) {
+		NOTICE_LOG(Log::sceNet, "Rollback: held frameskip/buffer effects/software rendering/forced depth raster at safe values");
+		g_OSD.Show(OSDType::MESSAGE_INFO, "Frameskip, Skip Buffer Effects, software rendering and forced lens flare occlusion stay off while rollback netcode is on", 6.0f, "t6rollbacklock");
+	}
+	return changed;
+}
+static const char *PacketReceiveResultName(GGPORollback::PacketReceiveResult result) {
+	switch (result) {
+	case GGPORollback::PacketReceiveResult::Processed: return "processed";
+	case GGPORollback::PacketReceiveResult::NoInputs: return "no inputs";
+	case GGPORollback::PacketReceiveResult::Invalid: return "invalid";
+	case GGPORollback::PacketReceiveResult::WrongTag: return "wrong tag";
+	case GGPORollback::PacketReceiveResult::Faulted: return "faulted";
+	}
+	return "unknown";
+}
+
 static bool rollbackMatchStateHeld = false;
 static void SetRollbackMatchState(bool inMatch) {
 	const bool skipBuffersBefore = g_Config.bSkipBufferEffects;
@@ -129,6 +183,7 @@ static void SetRollbackMatchState(bool inMatch) {
 #if PPSSPP_PLATFORM(ANDROID)
 		System_SetRollbackWifiLock(inMatch);
 #endif
+		RollbackFastCores::SetMatch(inMatch);
 	}
 }
 void UpdateRollbackMatchState() {
@@ -139,16 +194,38 @@ void UpdateRollbackMatchState() {
 }
 
 // Device and build identity for every match report, so reports from different
-// phones and PCs can be compared.
+// builds, phones and PCs can be compared (2026-12-16 investigation, R1).
+static std::string ReportSystemProperty(const char *name) {
+#if PPSSPP_PLATFORM(ANDROID)
+	char value[PROP_VALUE_MAX] = {};
+	__system_property_get(name, value);
+	return value;
+#else
+	(void)name;
+	return "";
+#endif
+}
+static double ReportTotalRamMiB() {
+#if PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)
+	MEMORYSTATUSEX st{};
+	st.dwLength = sizeof(st);
+	return GlobalMemoryStatusEx(&st) ? (double)st.ullTotalPhys / (1024.0 * 1024.0) : -1.0;
+#elif PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(LINUX)
+	const long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
+	return pages > 0 && pageSize > 0 ? (double)pages * (double)pageSize / (1024.0 * 1024.0) : -1.0;
+#else
+	return -1.0;
+#endif
+}
 static void WriteReportDeviceInfo(json::JsonWriter &j) {
 	j.writeString("appVersion", ROLLBACK_APP_VERSION);
 	j.writeString("buildVersion", PPSSPP_GIT_VERSION);
 	j.writeString("deviceName", System_GetProperty(SYSPROP_NAME));
 	j.writeInt("systemVersion", System_GetPropertyInt(SYSPROP_SYSTEMVERSION));
-	j.writeString("socModel", RollbackReport::SystemProperty("ro.soc.model"));
-	j.writeString("boardPlatform", RollbackReport::SystemProperty("ro.board.platform"));
+	j.writeString("socModel", ReportSystemProperty("ro.soc.model"));
+	j.writeString("boardPlatform", ReportSystemProperty("ro.board.platform"));
 	j.writeInt("cpuCores", cpu_info.num_cores);
-	j.writeFloat("totalRamMiB", RollbackReport::TotalRamMiB());
+	j.writeFloat("totalRamMiB", ReportTotalRamMiB());
 	j.writeInt("gpuBackend", g_Config.iGPUBackend);
 	j.writeBool("softwareRendering", g_Config.bSoftwareRendering);
 	j.writeFloat("displayRefreshHz", System_GetPropertyFloat(SYSPROP_DISPLAY_REFRESH_RATE));
@@ -156,13 +233,36 @@ static void WriteReportDeviceInfo(json::JsonWriter &j) {
 	j.writeInt("presentMode", (int)g_frameTiming.PresentMode());
 	j.writeBool("lowLatencyPresent", g_Config.bLowLatencyPresent);
 	j.writeInt("inflightFrames", g_Config.iInflightFrames);
+	j.writeInt("rollbackTransportSetting", g_Config.iRollbackTransport);
+	j.writeInt("vfpuMultiDotNeon", vfpu_multi_dot_neon_status());
+	j.writeBool("determinismSettingsLocked", LocksDeterminismSettings());
 	j.writeBool("matchSettingsHeld", rollbackMatchStateHeld);
 	// Enhanced Features switches at boot: 1 lobby, 2 selector, 4 stages, 8 rank; -1 = mods not applied.
 	j.writeInt("enhancedFeatures", (Tekken6Mods::ActiveFeatures() & 0x80000000u) ? (int)(Tekken6Mods::ActiveFeatures() & Tekken6Mods::FEATURE_ALL) : -1);
-	// How far into the emulated frame this device's game sent its input (ms, this round).
+	// When in the emulated frame this device's game sends its input (ms after the
+	// frame started). A slow device sends later, so its opponent sees deeper rollbacks.
 	u64 sends = 0; double sendAvgMs = 0.0, sendMaxMs = 0.0;
 	__NetAdhocInputSendTiming(&sends, &sendAvgMs, &sendMaxMs);
 	j.writeFloat("inputSendCount", (double)sends);
+	// Relay over UDP (ENet): asked for in settings, sessions that used it, falls back to TCP.
+	bool relayUdp = false; unsigned relayUdpSessions = 0, relayUdpFallbacks = 0;
+	__NetAdhocRelayUdpStats(&relayUdp, &relayUdpSessions, &relayUdpFallbacks);
+	j.writeBool("relayUdpRequested", relayUdp);
+	j.writeUint("relayUdpSessions", relayUdpSessions);
+	j.writeUint("relayUdpFallbacks", relayUdpFallbacks);
+	// ENet connections (relay and lobby) the server ended, and that timed out.
+	unsigned relayUdpRemoteDisconnects = 0, relayUdpTimeouts = 0;
+	aemu_post_office_enet_drops(&relayUdpRemoteDisconnects, &relayUdpTimeouts);
+	j.writeUint("relayUdpRemoteDisconnects", relayUdpRemoteDisconnects);
+	j.writeUint("relayUdpTimeouts", relayUdpTimeouts);
+	// Failed UDP socket calls and what made the relay sessions reconnect.
+	struct aemu_post_office_link_health link{};
+	aemu_post_office_link_health(&link);
+	j.writeString("relayLinkHealthColumns", "serviceErrors,sendErrors,gaveUp,lastError,revivesOnSend,revivesOnReceive,revivesForced,badHeaders");
+	j.pushArray("relayLinkHealth");
+	for (double value : {(double)link.service_errors, (double)link.send_errors, (double)link.given_up, (double)link.last_error,
+		(double)link.revives_send, (double)link.revives_receive, (double)link.revives_forced, (double)link.bad_headers}) j.writeFloat(value);
+	j.pop();
 	j.writeFloat("inputSendOffsetAvgMs", sendAvgMs);
 	j.writeFloat("inputSendOffsetMaxMs", sendMaxMs);
 }
@@ -220,6 +320,74 @@ public:
 				WARN_LOG(Log::sceNet, "Tekken6 rollback: open history not closed at shutdown: %s", closeError.c_str());
 		}
 		timeline_.reset();
+	}
+	bool PinOutgoingInputs(u8 *bytes, size_t size) {
+		if (!automatic_ || !continuous_ || !ggpo_ || !delayConfigReady_ || done_ || Replaying()) return false;
+		return localLedger_.PinPacket(bytes, size, continuousTag_, first_) > 0;
+	}
+	// See GGPORollback::EarlyInputMessage. Called right after the game adds a record
+	// (SHADOW_COPY_PC), and at each flip and input cut for one that could not go
+	// then; sends once per new record. The ledger pins the record, so this side's own
+	// game, the native packet that follows and any resend all carry the same input.
+	void SendEarlyInputs(bool atFlip = true) {
+		if (!automatic_ || !continuous_ || !ggpo_ || !delayConfigReady_ || done_ || !inboxToken_ || Replaying() ||
+			!g_Config.bRollbackEarlyInputs || phase_ != "continuous" || roundDrainSequence_ || !continuousManager_ ||
+			(localSlot_ != 1 && localSlot_ != 2) || !Memory::IsValidRange(continuousManager_, 112)) return;
+		const u32 local = localSlot_ - 1;
+		if (Memory::ReadUnchecked_U32(continuousManager_ + 16) != 1) return;  // Not online any more.
+		const u32 newest = Memory::ReadUnchecked_U32(continuousManager_ + 88 + 4 * local) - 1;
+		if (newest - first_ >= 0x40000000U) return;
+		if (earlySent_ && (s32)(newest - earlyNewest_) <= 0) {
+			if (atFlip && earlySentTime_ > 0.0) {  // How long it would have waited for this flip.
+				earlyLeadMs_ += (time_now_d() - earlySentTime_) * 1000.0; ++earlyLeads_; earlySentTime_ = 0.0;
+			}
+			return;
+		}
+		const u32 base = Memory::ReadUnchecked_U32(continuousManager_ + 28 + 16 * local);
+		const u32 flags = Memory::ReadUnchecked_U32(continuousManager_ + 60 + 16 * local);
+		if (!Memory::IsValidRange(base, 300 * 76) || !Memory::IsValidRange(flags, 300)) return;
+		GGPORollback::EarlyInputMessage message;
+		message.session = delaySession_; message.roundEpoch = delayRoundEpoch_;
+		message.firstSequence = first_; message.slot = localSlot_;
+		const u32 count = std::min<u32>((u32)GGPORollback::EarlyInputMessage::MAX_INPUTS, newest - first_ + 1);
+		message.batch.tag = continuousTag_; message.batch.count = (u8)count; message.batch.sequence = newest - count + 1;
+		for (u32 i = 0; i < count; ++i) {
+			const u32 sequence = message.batch.sequence + i;
+			if (!(Memory::ReadUnchecked_U8(flags + sequence % 300) & 1)) return;
+			const u8 *raw = Memory::GetPointerUnchecked(base + sequence % 300 * 76);
+			auto &input = message.batch.inputs[i];
+			for (size_t w = 0; w < input.words.size(); ++w) input.words[w] = ReadWord(raw + 4 * w);
+			input.auxiliary = ReadWord(raw + 72);
+			localLedger_.Pin(sequence, &input);
+		}
+		GGPORollback::EarlyInputMessage::Packet packet;
+		if (!message.Encode(&packet)) return;
+		const bool udp = g_Config.iRollbackTransport == 0 && UdpP2P::Global().SendControl(packet.data(), packet.size());
+		// A busy session is not an error: the native packet carries the input anyway.
+		if (!udp && __NetAdhocSendTekkenEarlyInputs(inboxToken_, packet.data(), packet.size()) != TekkenRollbackControlSend::Sent) return;
+		earlyNewest_ = newest; ++earlySent_;
+		if (atFlip) ++earlySentAtFlip_;
+		else earlySentTime_ = time_now_d();
+	}
+	// The opponent's early inputs, taken like its direct UDP inputs.
+	void ReceiveEarlyInputs(const u8 *bytes, size_t size) {
+		GGPORollback::EarlyInputMessage message;
+		if (!ggpo_ || Replaying() || done_ || phase_ != "continuous" || !delayConfigReady_ ||
+			!GGPORollback::EarlyInputMessage::Decode(bytes, size, &message) || message.session != delaySession_ ||
+			message.roundEpoch != delayRoundEpoch_ || message.firstSequence != first_ ||
+			message.slot != 3 - localSlot_ || message.batch.tag != continuousTag_) return;
+		++earlyReceived_;
+		bool any = false;
+		for (u32 i = 0; i < message.batch.count; ++i) {
+			GGPORollback::Record record;
+			if (!message.batch.inputs[i].ToNormalized(record.data(), record.size())) return;
+			// A GGPO fault is sticky: the next native packet or frame reports it with
+			// its cause, where handing the match to the game is safe.
+			const auto result = ggpo_->ReceiveNativeSample(message.batch.sequence + i, record);
+			if (result == GGPORollback::ReceiveResult::Faulted) return;
+			if (result == GGPORollback::ReceiveResult::Accepted) { ++continuousAccepted_; ++earlyFirst_; any = true; }
+		}
+		if (any && relayStartup_) relayStartup_->NoteLiveRemoteInput();
 	}
 	bool Replaying() const {
 		return !done_ && timeline_ && SaveState::IsPdpRollbackTimelineReplaying(timeline_);
@@ -293,7 +461,10 @@ public:
 		if (timeline_) {
 			const auto history = SaveState::GetPdpRollbackTimelineStats(timeline_);
 			if (history.failed) {
-				if (!history.effectFailureReason.empty()) return Fail("Native PDP replay failed: " + history.effectFailureReason);
+				if (!history.effectFailureReason.empty()) {
+					NoteDivergenceContext();
+					return Fail("Native PDP replay failed: " + history.effectFailureReason);
+				}
 				if (!history.controllerFailureReason.empty()) return Fail("Native controller history failed: " + history.controllerFailureReason);
 				if (!history.timelineFailureReason.empty()) return Fail("Native rollback timeline failed: " + history.timelineFailureReason);
 				return Fail("Native PDP or controller history diverged before the next input cut");
@@ -402,6 +573,15 @@ public:
 				HoldNativeUpdate(skewed);
 				++transientSequenceWaits_;
 				if ((transientSequenceWaits_ % 60) == 1) WriteReport();
+				return true;
+			}
+			// Before rollback owns the round, the game passes this cut while its
+			// input manager is still offline (mode 0, counters near 0) on the way
+			// into an online fight. That is the game's own state, not a broken cut:
+			// keep waiting instead of giving the round to native lockstep.
+			if (automatic_ && !timeline_ && !relayOriginHeld_ && Memory::IsValidRange(regs.manager, 112) &&
+				Memory::ReadUnchecked_U32(regs.manager + 16) == 0) {
+				++offlineCutsBeforeStart_;
 				return true;
 			}
 			rejectedReadyValue_ = regs.ready;
@@ -606,7 +786,12 @@ private:
 		bool ok = false;
 		if (pc == Tekken6Rollback::SHADOW_COPY_PC) {
 			ok = Tekken6Rollback::RouteShadowCopy(&shadowTransaction_, currentMIPS->r[MIPS_REG_A1], currentMIPS->r[MIPS_REG_A3], memory, &selected);
-			if (ok) { currentMIPS->r[MIPS_REG_A1] = selected; ++shadowCopies_; }
+			if (ok) {
+				currentMIPS->r[MIPS_REG_A1] = selected; ++shadowCopies_;
+				// The game added this player's new record just before this call
+				// (088ab7cc). The rest of the frame, 4-10 ms, does not change it.
+				SendEarlyInputs(false);
+			}
 		} else if (pc == Tekken6Rollback::SHADOW_CONSUME_PC) {
 			ok = Tekken6Rollback::RouteShadowConsume(&shadowTransaction_, currentMIPS->r[MIPS_REG_A0], memory, &selected);
 			if (ok) currentMIPS->r[MIPS_REG_A0] = selected;
@@ -656,11 +841,12 @@ private:
 		if (continuous_ && simulationTicket_) return false;
 		Reader memory;
 		const int delayFrames = continuous_ && ggpo_ ? ggpo_->GetStats().localDelayFrames : 0;
-		const Tekken6Rollback::NativeDelayWindow delay{first_, (u32)std::max(1, delayFrames)};
+		const Tekken6Rollback::NativeDelayWindow delay{first_, (u32)std::max(1, delayFrames), nativeSampleLead_};
 		const bool staged = Tekken6Rollback::StageShadowInputs("ULUS10466", Memory::g_MemorySize,
 			{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, memory, shadowArena_, inputs, &shadowTransaction_,
 			continuous_ && SaveState::IsPdpRollbackTimelineReplaying(timeline_) ? &continuousReplayWindow_ : nullptr,
-			delayFrames >= 1 && delayFrames <= GGPORollback::MAX_RELAY_DELAY_FRAMES ? &delay : nullptr);
+			delayFrames >= 1 && delayFrames <= GGPORollback::MAX_RELAY_DELAY_FRAMES ? &delay : nullptr, automatic_ ? &localLedger_ : nullptr);
+		if (staged && shadowTransaction_.localKept) ++localRecordsKept_;
 		if (staged && continuous_) simulationTicket_ = true;
 		return staged;
 	}
@@ -740,16 +926,20 @@ private:
 			(u32)continuousHeadFrame_, continuousReplayWindow_.first, continuousReplayWindow_.head,
 			history.effectPosition, history.controllerPosition, history.controllerEnd, __DisplayRollbackSuppressedPresents()};
 	}
+	static_assert(GGPORollback::MAX_RELAY_DELAY_FRAMES == (int)Tekken6Rollback::MAX_HIGH_PING_DELAY);
+	u32 RemoteLag() const {
+		return ggpo_ ? Tekken6Rollback::NativeRemoteLag((u32)std::max(0, ggpoDelay_), nativeSampleLead_) : Tekken6Rollback::BASE_REMOTE_LAG;
+	}
 	bool ReadCut(Tekken6Rollback::ReadinessCut *cut) {
 		if (continuous_ && timeline_ && SaveState::IsPdpRollbackTimelineReplaying(timeline_))
 			return Tekken6Rollback::InspectReplayReadiness("ULUS10466", Memory::g_MemorySize,
 				{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, continuousReplayWindow_, cut);
 		return Tekken6Rollback::InspectReadinessWithRemoteLag("ULUS10466", Memory::g_MemorySize,
-			{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, live_ ? 8 : 0, cut);
+			{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, live_ ? RemoteLag() : 0, cut);
 	}
 	bool ReadSkewedCut(const Tekken6Rollback::ReadinessRegisters &regs, Tekken6Rollback::ReadinessCut *cut) {
 		return Tekken6Rollback::InspectReadinessWithRemoteLagAndSequenceSkew("ULUS10466", Memory::g_MemorySize,
-			regs, Reader{}, 8, cut);
+			regs, Reader{}, RemoteLag(), cut);
 	}
 	bool StartGgpo() {
 		GGPORollback::Callbacks callbacks;
@@ -781,6 +971,7 @@ private:
 			memcpy(&id, token.data(), sizeof(id));
 			if (continuous_ && !SaveState::IsPdpRollbackTimelineReplaying(timeline_)) {
 				correctionStartedWall_ = time_now_d();
+				RollbackReplayProfiler::SetCorrectionActive(true);
 				continuousHeadFrame_ = ggpo_->GetStats().frame;
 				const auto headHistory = SaveState::GetPdpRollbackTimelineStats(timeline_);
 				effects_ = headHistory.effectPosition;
@@ -811,9 +1002,9 @@ private:
 				simulationTicket_ = false;
 				Tekken6Rollback::ReadinessCut root;
 				if (!Tekken6Rollback::InspectReadinessWithRemoteLag("ULUS10466", Memory::g_MemorySize,
-					{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, 8, &root)) return false;
+					{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, RemoteLag(), &root)) return false;
 				// A replay root may lie up to replay spacing - 1 frames before the first missing input.
-				continuousReplayWindow_ = {root.slots[0].sequence, first_ + (u32)continuousHeadFrame_, localSlot_, (u32)continuousReplayCheckpointInterval_};
+				continuousReplayWindow_ = {root.slots[0].sequence, first_ + (u32)continuousHeadFrame_, localSlot_, (u32)continuousReplayCheckpointInterval_, RemoteLag()};
 				if (!restarting && !continuousAdmissionRebase_.Begin(root.slots[0].sequence,
 					first_ + (u32)continuousHeadFrame_, (u32)continuousReplayCheckpointInterval_, verifyContinuousCorrections_)) return false;
 				RecordReplayCost(1);
@@ -876,21 +1067,33 @@ private:
 			// Test 71 (Vivo) replayed four frames in nearly every correction
 			// (80-118ms) while demand captures ran only ~0.4/s. Every second frame
 			// shortens each replay by about two frames.
-			config.checkpointInterval = 2;
+			const bool verySlowLocal = localPerfValid_ && localPerfTier_ >= 2;
+			config.checkpointInterval = verySlowLocal ? 4 : 2;
 			config.checkpointCapacity = 5;
 			config.demandCheckpoints = true;
 			config.pruneConfirmedReplayCheckpoints = !verifyContinuousCorrections_;
 			// v1.0.5: deep spike corrections spent ~21 ms of ~69 ms capturing
-			// replay roots every second frame. Stride 4 (default) halves those
-			// captures; a later correction may replay up to three confirmed
-			// frames more. Samsung 2026-11-12: 6-frame corrections 69 -> 56 ms,
-			// 7-frame 79 -> 60 ms, shallower ones unchanged. 2 = original.
-			if (g_Config.iRollbackReplayCheckpointStride != 2) config.replayCheckpointInterval = 4;
+			// replay roots every second frame. Stride 4 halves those captures;
+			// GGPO Sync::SetReplayCheckpointInterval only accepts 2 or 4 (and >= checkpointInterval),
+			// so VERY_SLOW devices (checkpointInterval=4) must also use 4 rather than 6.
+			// 2026-12-16: a FAST device now captures in ~1 ms (PC: RAM copy ~0.8 ms + strip
+			// ~0.25 ms), so stride 4 only made each correction replay up to three frames
+			// it did not need (PC↔PC at 17 ms: ~3.7 frames replayed per correction, up to
+			// 10). FAST devices use stride 2; SLOW/VERY_SLOW keep 4. Roots are local
+			// captures only: game state, inputs and the peer are unaffected.
+			const bool fastLocal = localPerfValid_ && localPerfTier_ == 0;
+			if ((g_Config.iRollbackReplayCheckpointStride != 2 && !fastLocal) || verySlowLocal) config.replayCheckpointInterval = 4;
 		}
 		continuousPruneConfirmedCheckpoints_ = config.pruneConfirmedReplayCheckpoints;
 		continuousCheckpointInterval_ = config.checkpointInterval;
 		continuousReplayCheckpointInterval_ = config.replayCheckpointInterval ? config.replayCheckpointInterval : config.checkpointInterval;
 		continuousPredictionLimit_ = config.predictionFrames;
+		// v1.0.7 2.0 (profile v14, so both peers agree): at 1F each update applies the
+		// newest record at its cut (sampled last frame), with no extra GGPO delay.
+		if (automatic_ && continuous_ && oneFrameRequested_ && config.localDelayFrames >= 1)
+			config.nativeSampleLead = (int)Tekken6Rollback::NATIVE_SAMPLE_LEAD;
+		nativeSampleLead_ = (u32)config.nativeSampleLead;
+		ggpoDelay_ = config.localDelayFrames;
 		ggpo_ = std::make_unique<GGPORollback::Session>(config, std::move(callbacks));
 		ggpoStats_ = ggpo_->GetStats();
 		return !ggpo_->GetStats().faulted && (!continuous_ || ggpo_->SeedNativeDelay());
@@ -900,13 +1103,50 @@ private:
 		// Keep future-input grace disabled until its net pacing benefit is proven.
 		return false;
 	}
-	bool UseDemandCheckpoints() const {
+	static bool DemandCheckpointsEnabled() {
 #if defined(__ANDROID__)
-		const bool enabled = true;  // Android has always used demand checkpoints.
+		return true;  // Android has always used demand checkpoints.
 #else
-		const bool enabled = g_Config.bRollbackDemandCheckpoints;
+		return g_Config.bRollbackDemandCheckpoints;
 #endif
-		return enabled && automatic_ && continuous_ && oneFrameRequested_ && delayConfigReady_ && !g_Config.bTekken6RollbackTerminalProbe;
+	}
+	bool UseDemandCheckpoints() const {
+		return DemandCheckpointsEnabled() && automatic_ && continuous_ && oneFrameRequested_ && delayConfigReady_ && !g_Config.bTekken6RollbackTerminalProbe;
+	}
+	// R17: Auto-select Paged (128 MiB cap) on <= 4 GB RAM or 32-bit Android to prevent
+	// Android lmkd/zRAM kills and Windows 4 GB HDD pagefile freezes.
+	static bool IsLowRamDevice() {
+#if defined(__ANDROID__) && PPSSPP_ARCH(ARM)
+		return true;
+#elif defined(_WIN32)
+		MEMORYSTATUSEX st{};
+		st.dwLength = sizeof(st);
+		if (GlobalMemoryStatusEx(&st)) {
+			return st.ullTotalPhys <= (uint64_t)4600ULL * 1024ULL * 1024ULL;
+		}
+		return false;
+#elif defined(__ANDROID__) || defined(__linux__)
+		const long pages = sysconf(_SC_PHYS_PAGES);
+		const long pageSize = sysconf(_SC_PAGESIZE);
+		if (pages > 0 && pageSize > 0) {
+			return (uint64_t)pages * (uint64_t)pageSize <= (uint64_t)4600ULL * 1024ULL * 1024ULL;
+		}
+		return false;
+#else
+		return false;
+#endif
+	}
+	// The round's checkpoint memory, one step per call; true when done. It used to
+	// run after both sides had lined up: ~140-190 ms on a phone, ~30 on a PC, so the
+	// phone began a session's first round up to 8 frames late (2026-12-24).
+	bool PrepareRollbackMemory() {
+		if (memoryPrepared_) return true;
+		const double started = time_now_d();
+		memoryPrepared_ = !automatic_ || !DemandCheckpointsEnabled() || g_Config.bTekken6RollbackTerminalProbe ||
+			IsLowRamDevice() || SaveState::PreparePdpRollbackMemoryStep();
+		memorySetupMs_ += (time_now_d() - started) * 1000.0;
+		++memorySetupSteps_;
+		return memoryPrepared_;
 	}
 	bool SendDelayReady() {
 		if (!delayReadyPublished_ || !delayPeerPort_) return true;
@@ -934,7 +1174,7 @@ private:
 	bool OneFrameProfile(std::array<u8, 32> *out) const {
 		if (!out) return false;
 		sha256_context hash; sha256_starts(&hash);
-		static constexpr char domain[] = "ULUS10466:held-input-countdown-round-tail:v12";
+		static constexpr char domain[] = "ULUS10466:held-input-countdown-round-tail:v14";
 		sha256_update(&hash, reinterpret_cast<const u8 *>(domain), sizeof(domain));
 		auto words = [&](u32 address, const auto &signature) {
 			u8 bytes[4]; WriteWord(bytes, address); sha256_update(&hash, bytes, 4);
@@ -985,14 +1225,39 @@ private:
 						delayCapabilityAt = time_now_d(); peerProfile_ = capability.profile;
 					}
 				}
+			} else if (control.size == DevicePerfMessage::BYTES) {
+				DevicePerfMessage perfMsg;
+				if (DevicePerfMessage::Decode(control.bytes.data(), control.size, &perfMsg)) {
+					peerPerfValid_ = true;
+					peerPerfTier_ = perfMsg.tier;
+					peerPerfCapFps_ = perfMsg.capFpsX100 / 100.0;
+					peerPerfP90WorkMs_ = perfMsg.p90WorkMsX10 / 10.0;
+					peerPerfAt_ = time_now_d();
+					NoteStatsPeerActivity();
+				}
+			} else if (control.size == UdpEndpointOffer::BYTES) {
+				UdpEndpointOffer udpOffer;
+				if (g_Config.iRollbackTransport == 0 && UdpEndpointOffer::Decode(control.bytes.data(), control.size, &udpOffer)) {
+					UdpP2P::Global().ReceivePeerOffer(udpOffer);
+					NoteStatsPeerActivity();
+				}
 			} else if (control.size == PaceReport::BYTES) {
+				NoteDepthReport(control.bytes.data(), control.size);
 				PaceReport report;
 				if (PaceReport::Decode(control.bytes.data(), control.size, &report)) {
-					peerPaceFps_ = report.fpsX100 / 100.0; peerPaceAt_ = time_now_d(); ++paceReportsReceived_;
+					const double rxNow = time_now_d();
+					peerPaceFps_ = report.fpsX100 / 100.0; peerPaceAt_ = rxNow; ++paceReportsReceived_;
+					if (report.hasAdvantage) {
+						peerAdvantageFrames_ = report.advantageX100 / 100.0;
+						peerAdvantageAt_ = rxNow;
+						peerAdvantageValid_ = true;
+					}
 					NoteStatsPeerActivity();
 				}
 			} else if (control.size == GGPORollback::RoundTailInputMessage::BYTES) {
 				if (!ReceiveRoundTailInput(control)) return false;
+			} else if (control.size == GGPORollback::EarlyInputMessage::BYTES) {
+				ReceiveEarlyInputs(control.bytes.data(), control.size);
 			} else if (control.size == GGPORollback::RelayHandshakeMessage::BYTES) {
 				// The post-round probe uses a distinct end sequence/checkpoint in
 				// the established scope. Startup retransmissions cannot match it.
@@ -1006,32 +1271,137 @@ private:
 		}
 		if (!relayStartup_->Valid()) return false;
 		const double now = time_now_d();
+		// Direct UDP P2P sidecar (Auto mode = 0; TCP Relay Only = 1).
+		if (g_Config.iRollbackTransport == 0) {
+			OnlineInbox::PrivateSession room{};
+			u32 ctrlEpoch = 0;
+			if (__NetAdhocTekkenControlScope(inboxToken_, &room, &ctrlEpoch)) {
+				const uint64_t udpTag = (uint64_t(ReadWord(room.data())) | (uint64_t(ReadWord(room.data() + 4)) << 32)) ^
+					(uint64_t(ReadWord(room.data() + 8)) | (uint64_t(ReadWord(room.data() + 12)) << 32));
+				if (udpTag) UdpP2P::Global().Start(udpTag);
+			}
+			UdpP2P::Global().Poll();
+			// Drain direct UDP control packets (Ping/Pace) with zero TCP delay.
+			UdpP2P::ControlDatagram udpCtrl;
+			for (int budget = 0; budget < 16 && UdpP2P::Global().PopControl(&udpCtrl); ++budget) {
+				if (udpCtrl.size == PingMessage::BYTES) {
+					PingMessage ping;
+					if (PingMessage::Decode(udpCtrl.bytes.data(), udpCtrl.size, &ping)) {
+						NoteStatsPeerActivity();
+						if (ping.kind == PingMessage::PING) {
+							PingMessage pong; pong.kind = PingMessage::PONG; pong.nonce = ping.nonce;
+							PingMessage::Packet packet;
+							if (pong.Encode(&packet)) {
+								if (!UdpP2P::Global().SendControl(packet.data(), packet.size()))
+									__NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size());
+							}
+						} else if (statsSession_) {
+							if (GetRollbackMetrics().RecordProbeReply(statsSession_, statsPeer_, ping.nonce)) NoteRttSample();
+						}
+					}
+				} else if (udpCtrl.size == DevicePerfMessage::BYTES) {
+					DevicePerfMessage perfMsg;
+					if (DevicePerfMessage::Decode(udpCtrl.bytes.data(), udpCtrl.size, &perfMsg)) {
+						peerPerfValid_ = true;
+						peerPerfTier_ = perfMsg.tier;
+						peerPerfCapFps_ = perfMsg.capFpsX100 / 100.0;
+						peerPerfP90WorkMs_ = perfMsg.p90WorkMsX10 / 10.0;
+						peerPerfAt_ = time_now_d();
+						NoteStatsPeerActivity();
+					}
+				} else if (udpCtrl.size == GGPORollback::EarlyInputMessage::BYTES) {
+					ReceiveEarlyInputs(udpCtrl.bytes.data(), udpCtrl.size);
+				} else if (udpCtrl.size == PaceReport::BYTES) {
+					NoteDepthReport(udpCtrl.bytes.data(), udpCtrl.size);
+					PaceReport report;
+					if (PaceReport::Decode(udpCtrl.bytes.data(), udpCtrl.size, &report)) {
+						const double rxNow = time_now_d();
+						peerPaceFps_ = report.fpsX100 / 100.0; peerPaceAt_ = rxNow; ++paceReportsReceived_;
+						if (report.hasAdvantage) {
+							peerAdvantageFrames_ = report.advantageX100 / 100.0;
+							peerAdvantageAt_ = rxNow;
+							peerAdvantageValid_ = true;
+						}
+						NoteStatsPeerActivity();
+					}
+				}
+			}
+			const double offerInterval = UdpP2P::Global().IsConnected() ? 2.0 : 0.5;
+			if (now >= udpOfferSendAt_) {
+				udpOfferSendAt_ = now + offerInterval;
+				UdpEndpointOffer udpOffer;
+				UdpEndpointOffer::Packet udpPacket;
+				if (UdpP2P::Global().BuildLocalOffer(&udpOffer) && udpOffer.Encode(&udpPacket))
+					__NetAdhocSendTekkenRollbackControl(inboxToken_, udpPacket.data(), udpPacket.size());
+			}
+		} else if (UdpP2P::Global().IsActive()) {
+			UdpP2P::Global().Stop();
+		}
+		if (statsSession_ && !Replaying()) {
+			const auto tr = (g_Config.iRollbackTransport == 0 && UdpP2P::Global().IsConnected()) ? RollbackMetrics::Transport::UDP :
+				__NetAdhocTekkenRelayOverEnet() ? RollbackMetrics::Transport::UDP_RELAY : RollbackMetrics::Transport::TCP;
+			GetRollbackMetrics().SetTransport(statsSession_, tr);
+			UpdateRoundStartPerfIndicator(now);
+		}
 		if (statsSession_ && !Replaying() && now >= pingSendAt_) {
-			// Overlay RTT: one probe a second through the same relay path as inputs.
-			pingSendAt_ = now + 1.0;
+			// Overlay RTT: fast probes (0.25 s) until netMeter has 3 samples, then 1.0 s.
+			pingSendAt_ = now + (netMeter.Valid() ? 1.0 : 0.25);
 			PingMessage ping; ping.kind = PingMessage::PING; ping.nonce = ++pingNonce_;
 			PingMessage::Packet packet;
-			if (ping.Encode(&packet) && GetRollbackMetrics().RecordProbeSent(statsSession_, statsPeer_, ping.nonce))
-				__NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size());
-			// Tell the opponent this build's delay limit: 4F, or 2F with Ultra
-			// Low-Latency (a v1.0.6 opponent then also stays at 2F or less).
+			if (ping.Encode(&packet) && GetRollbackMetrics().RecordProbeSent(statsSession_, statsPeer_, ping.nonce)) {
+				const bool udpSent = g_Config.iRollbackTransport == 0 && UdpP2P::Global().SendControl(packet.data(), packet.size());
+				if (!udpSent || !netMeter.Valid())
+					__NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size());
+			}
+			// Tell the opponent this build's delay limit: 4F.
 			DelayCapabilityMessage capability;
-			capability.maxDelayFrames = (uint8_t)LocalMaxDelayFrames(g_Config.bUltraLowLatency);
+			capability.maxDelayFrames = (uint8_t)LocalMaxDelayFrames(ToRollbackProfile(g_Config.iRollbackProfile));
 			capability.profile = (uint8_t)selectedProfile_;
 			DelayCapabilityMessage::Packet capabilityPacket;
 			if (capability.Encode(&capabilityPacket))
 				__NetAdhocSendTekkenRollbackControl(inboxToken_, capabilityPacket.data(), capabilityPacket.size());
+			// Share our ~0.5 s device performance assessment so both HUDs show accurate slow-device indicators.
+			int pTier = 0, pUnstable = 0, pSamples = 0;
+			double pCapFps = 60.0, pWorkMs = 0.0;
+			if (__DisplayGetDevicePerf(&pTier, &pCapFps, &pWorkMs, &pUnstable, &pSamples)) {
+				DevicePerfMessage perfMsg;
+				perfMsg.tier = (uint8_t)std::max(0, std::min(2, pTier));
+				perfMsg.unstablePct = (uint8_t)std::max(0, std::min(100, pUnstable));
+				perfMsg.capFpsX100 = (uint16_t)std::max(1000.0, std::min(6000.0, pCapFps * 100.0));
+				perfMsg.p90WorkMsX10 = (uint16_t)std::max(0.0, std::min(1000.0, pWorkMs * 10.0));
+				DevicePerfMessage::Packet perfPacket;
+				if (perfMsg.Encode(&perfPacket)) {
+					if (g_Config.iRollbackTransport != 0 || !UdpP2P::Global().SendControl(perfPacket.data(), perfPacket.size()))
+						__NetAdhocSendTekkenRollbackControl(inboxToken_, perfPacket.data(), perfPacket.size());
+				}
+			}
 		}
 		if (timeline_ && !Replaying() && now >= paceSendAt_) {
-			// Tell the opponent how fast this device can really run (time sync).
-			paceSendAt_ = now + 0.5;
+			// Tell the opponent our speed and smoothed frame advantage (GGPO time sync).
+			paceSendAt_ = now + 0.15;
 			PaceReport report;
 			report.sequence = ++paceReportSequence_;
 			report.fpsX100 = (uint16_t)std::max(1000.0, std::min(6000.0, __DisplayRollbackCapabilityFps() * 100.0));
+			if (advantageSync_.HasLocalLead()) {
+				report.hasAdvantage = true;
+				const double clamped = std::max(-20.0, std::min(20.0, advantageSync_.LocalSmoothedLead()));
+				report.advantageX100 = (int16_t)(clamped >= 0.0 ? clamped * 100.0 + 0.5 : clamped * 100.0 - 0.5);
+			}
 			PaceReport::Packet packet;
-			if (report.Encode(&packet) &&
-				__NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size()) == TekkenRollbackControlSend::Sent)
-				++paceReportsSent_;
+			if (report.Encode(&packet)) {
+				const bool sentUdp = g_Config.iRollbackTransport == 0 && UdpP2P::Global().SendControl(packet.data(), packet.size());
+				if (sentUdp || __NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size()) == TekkenRollbackControlSend::Sent)
+					++paceReportsSent_;
+			}
+			// D6b: this side's smoothed rollback depth.
+			DepthReport depth;
+			depth.sequence = paceReportSequence_;
+			depth.depthX100 = (uint16_t)std::max(0.0, std::min(3000.0, advantageHold_.LocalDepth() * 100.0 + 0.5));
+			DepthReport::Packet depthPacket;
+			if (depth.Encode(&depthPacket)) {
+				const bool sentUdp = g_Config.iRollbackTransport == 0 && UdpP2P::Global().SendControl(depthPacket.data(), depthPacket.size());
+				if (!sentUdp) __NetAdhocSendTekkenRollbackControl(inboxToken_, depthPacket.data(), depthPacket.size());
+			}
 		}
 		if (now < relayHandshakeNextSend_) return true;
 		relayHandshakeNextSend_ = now + 0.05;
@@ -1077,6 +1447,157 @@ private:
 			continuousPrivateSession_ != inheritedRound_->plan.session || continuousMatchEpoch_ != inheritedRound_->plan.roundEpoch))
 			return reject("Agreed round continuation did not bind its new relay scope");
 		if (!relayStartup_) {
+			// Before the first message: the opponent's ping test counts only echoes sent
+			// after it has heard from this side.
+			if (!PrepareRollbackMemory()) return DelayStartResult::Waiting;
+			// Pre-Round 1 fast ping + capability probe (0.85 s, up to 2 s on a slow link; ends once five
+			// counted replies and the peer capability arrive) so high-ping matches (140-250+ ms
+			// over ENet UDP or TCP relay) measure real RTT BEFORE locking Round 1 input delay
+			// instead of starting blind at 1F.
+			const double preNow = time_now_d();
+			const uint64_t preKey = PeerKey();
+			const bool haveFreshRtt = CanReusePing(inheritedRound_.has_value(), !preKey || preKey == netMeterPeer,
+				preNow - netMeterAt, netMeter.Samples());
+			const bool havePeerCap = preKey && preKey == delayCapabilityPeer && preNow - delayCapabilityAt < 120.0;
+			if (!haveFreshRtt || !havePeerCap) {
+				if (preProbeStartAt_ == 0.0) {
+					preProbeStartAt_ = preNow;
+					preProbeSendAt_ = preProbePingAt_ = 0.0;
+					preProbeTracker_.Reset();
+					preProbeOfferValid_ = false;
+					if (!haveFreshRtt) {
+						netMeter.Reset();  // Without a reply the profile's own start is used.
+						delayCapabilityPeer = 0;  // The opponent may have changed its profile since the last match.
+					}
+				}
+				if (!preProbeTracker_.TimeUp(preNow - preProbeStartAt_, haveFreshRtt || (preKey && preKey == delayCapabilityPeer))) {
+					// Start Direct UDP P2P punch during pre-probe so LAN/nearby peers measure real UDP ping
+					// (e.g. 2 ms -> 1F) instead of the matchmaking relay ping (e.g. 160 ms -> 4F).
+					if (g_Config.iRollbackTransport == 0) {
+						OnlineInbox::PrivateSession room{};
+						u32 ctrlEpoch = 0;
+						if (__NetAdhocTekkenControlScope(inboxToken_, &room, &ctrlEpoch)) {
+							const uint64_t udpTag = (uint64_t(ReadWord(room.data())) | (uint64_t(ReadWord(room.data() + 4)) << 32)) ^
+								(uint64_t(ReadWord(room.data() + 8)) | (uint64_t(ReadWord(room.data() + 12)) << 32));
+							if (udpTag) UdpP2P::Global().Start(udpTag);
+						}
+						UdpP2P::Global().Poll();
+						UdpP2P::ControlDatagram udpCtrl;
+						for (int budget = 0; budget < 16 && UdpP2P::Global().PopControl(&udpCtrl); ++budget) {
+							preProbeTracker_.NotePeer(preNow);
+							if (udpCtrl.size == PingMessage::BYTES) {
+								PingMessage ping;
+								if (PingMessage::Decode(udpCtrl.bytes.data(), udpCtrl.size, &ping)) {
+									if (ping.kind == PingMessage::PING) {
+										PingMessage pong; pong.kind = PingMessage::PONG; pong.nonce = ping.nonce;
+										PingMessage::Packet pongPacket;
+										if (pong.Encode(&pongPacket)) {
+											if (!UdpP2P::Global().SendControl(pongPacket.data(), pongPacket.size()))
+												__NetAdhocSendTekkenRollbackControl(inboxToken_, pongPacket.data(), pongPacket.size());
+										}
+									} else {
+										double rttMs = 0.0;
+										if (preProbeTracker_.MatchReply(ping.nonce, time_now_d(), &rttMs)) {
+											if (!preProbeGotUdpRtt_) preProbeTracker_.KeepOnlyNewestReply();
+											preProbeGotUdpRtt_ = true;
+										}
+									}
+								}
+							}
+						}
+					}
+					if (preNow >= preProbeSendAt_) {
+						preProbeSendAt_ = preNow + 0.15;
+						if (g_Config.iRollbackTransport == 0) {
+							UdpEndpointOffer udpOffer;
+							UdpEndpointOffer::Packet udpPacket;
+							if (UdpP2P::Global().BuildLocalOffer(&udpOffer) && udpOffer.Encode(&udpPacket))
+								__NetAdhocSendTekkenRollbackControl(inboxToken_, udpPacket.data(), udpPacket.size());
+						}
+						DelayCapabilityMessage cap;
+						cap.maxDelayFrames = (uint8_t)LocalMaxDelayFrames(ToRollbackProfile(g_Config.iRollbackProfile));
+						cap.profile = (uint8_t)ToRollbackProfile(g_Config.iRollbackProfile);
+						DelayCapabilityMessage::Packet capPacket;
+						if (cap.Encode(&capPacket))
+							__NetAdhocSendTekkenRollbackControl(inboxToken_, capPacket.data(), capPacket.size());
+						int pTier = 0, pUnstable = 0, pSamples = 0;
+						double pCapFps = 60.0, pWorkMs = 0.0;
+						if (__DisplayGetDevicePerf(&pTier, &pCapFps, &pWorkMs, &pUnstable, &pSamples)) {
+							DevicePerfMessage perfMsg;
+							perfMsg.tier = (uint8_t)std::max(0, std::min(2, pTier));
+							perfMsg.unstablePct = (uint8_t)std::max(0, std::min(100, pUnstable));
+							perfMsg.capFpsX100 = (uint16_t)std::max(1000.0, std::min(6000.0, pCapFps * 100.0));
+							perfMsg.p90WorkMsX10 = (uint16_t)std::max(0.0, std::min(1000.0, pWorkMs * 10.0));
+							DevicePerfMessage::Packet perfPacket;
+							if (perfMsg.Encode(&perfPacket))
+								__NetAdhocSendTekkenRollbackControl(inboxToken_, perfPacket.data(), perfPacket.size());
+						}
+					}
+					if (preNow >= preProbePingAt_) {
+						preProbePingAt_ = preNow + PreProbeTracker::SendIntervalSeconds;
+						PingMessage ping; ping.kind = PingMessage::PING; ping.nonce = ++pingNonce_;
+						PingMessage::Packet pingPacket;
+						if (ping.Encode(&pingPacket)) {
+							preProbeTracker_.RecordSent(ping.nonce, preNow);
+							const bool udpSent = g_Config.iRollbackTransport == 0 && UdpP2P::Global().SendControl(pingPacket.data(), pingPacket.size());
+							if (!udpSent)
+								__NetAdhocSendTekkenRollbackControl(inboxToken_, pingPacket.data(), pingPacket.size());
+						}
+					}
+					OnlineInbox::ControlPacket control;
+					for (int budget = 0; budget < 32 && __NetAdhocPopTekkenRollbackControl(inboxToken_, &control); ++budget) {
+						preProbeTracker_.NotePeer(preNow);
+						if (control.size == PingMessage::BYTES) {
+							PingMessage ping;
+							if (PingMessage::Decode(control.bytes.data(), control.size, &ping)) {
+								if (ping.kind == PingMessage::PING) {
+									PingMessage pong; pong.kind = PingMessage::PONG; pong.nonce = ping.nonce;
+									PingMessage::Packet pongPacket;
+									if (pong.Encode(&pongPacket))
+										__NetAdhocSendTekkenRollbackControl(inboxToken_, pongPacket.data(), pongPacket.size());
+								} else if (!preProbeGotUdpRtt_) {
+									double rttMs = 0.0;
+									preProbeTracker_.MatchReply(ping.nonce, time_now_d(), &rttMs);
+								}
+							}
+						} else if (control.size == DelayCapabilityMessage::BYTES) {
+							DelayCapabilityMessage cap;
+							if (DelayCapabilityMessage::Decode(control.bytes.data(), control.size, &cap) && preKey) {
+								delayCapabilityPeer = preKey;
+								delayCapabilityMax = cap.maxDelayFrames;
+								delayCapabilityAt = time_now_d();
+								peerProfile_ = cap.profile;
+							}
+						} else if (control.size == DevicePerfMessage::BYTES) {
+							DevicePerfMessage perfMsg;
+							if (DevicePerfMessage::Decode(control.bytes.data(), control.size, &perfMsg)) {
+								peerPerfValid_ = true;
+								peerPerfTier_ = perfMsg.tier;
+								peerPerfCapFps_ = perfMsg.capFpsX100 / 100.0;
+								peerPerfP90WorkMs_ = perfMsg.p90WorkMsX10 / 10.0;
+								peerPerfAt_ = time_now_d();
+							}
+						} else if (control.size == UdpEndpointOffer::BYTES) {
+							UdpEndpointOffer udpOffer;
+							if (g_Config.iRollbackTransport == 0 && UdpEndpointOffer::Decode(control.bytes.data(), control.size, &udpOffer))
+								UdpP2P::Global().ReceivePeerOffer(udpOffer);
+						} else if (control.size == GGPORollback::RelayStartOffer::BYTES) {
+							preProbeOffer_ = control;
+							preProbeOfferValid_ = true;
+						}
+					}
+					const bool udpReady = g_Config.iRollbackTransport != 0 || preProbeGotUdpRtt_;
+					const bool readyNow = udpReady && (haveFreshRtt || preProbeTracker_.Counted() >= PreProbeTracker::WantedReplies) &&
+						preKey && preKey == delayCapabilityPeer && time_now_d() - delayCapabilityAt < 120.0;
+					if (!readyNow) return DelayStartResult::Waiting;
+				}
+				if (!haveFreshRtt && preProbeTracker_.Fill(&netMeter)) {
+					netMeterPeer = preKey; netMeterAt = time_now_d();
+					roundOneRttMs_ = netMeter.RttMs(); roundOneJitterMs_ = netMeter.JitterMs();
+				}
+			}
+			preProbeStartAt_ = 0.0;
+			preProbeGotUdpRtt_ = false;
 			GGPORollback::RelayStartOffer offer;
 			offer.room = continuousPrivateSession_; offer.epoch = continuousMatchEpoch_;
 			offer.sequence = cut.slots[0].sequence; offer.slot = (u8)cut.localSlot;
@@ -1086,6 +1607,9 @@ private:
 			// Both sides apply the larger proposal at this round's verified start.
 			relayDelayProposal_ = RecommendRoundDelay();
 			offer.delayFrames = (u8)relayDelayProposal_;
+#if PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(IOS)
+			offer.mobile = true;
+#endif
 			if (!OneFrameProfile(&offer.profile)) return reject("Relay rollback executable profile is unsupported");
 			if (MatchFeaturesReduced()) {
 				// v1.0.6.2: stages or rank progress switched off changes the match, so only a
@@ -1111,6 +1635,10 @@ private:
 				for (size_t i = 0; i < offer.nonce.size(); i += 4) WriteWord(offer.nonce.data() + i, entropy());
 			} catch (const std::exception &) { return reject("Relay rollback could not create a fresh startup attempt"); }
 			relayStartup_ = std::make_unique<GGPORollback::RelayStartup>(offer, nowMs);
+			if (preProbeOfferValid_) {
+				if (relayStartup_->ReceiveOffer(preProbeOffer_.bytes.data(), preProbeOffer_.size, nowMs)) ++relayOfferReceives_;
+				preProbeOfferValid_ = false;
+			}
 			WriteReport();
 		}
 		if (!PumpRelayStartup()) return reject(MatchFeaturesReduced() ?
@@ -1143,6 +1671,19 @@ private:
 			return reject("Relay rollback could not hold its verified input checkpoint");
 		if (!PumpRelayStartup()) return reject("Relay rollback readiness could not be published");
 		if (!relayStartup_->ConfigAtHold(cut.slots[0].sequence, (u64)(time_now_d() * 1000.0), &delayConfig_)) return DelayStartResult::Waiting;
+		// Round-start alignment: both sides start when the later of the two ACCEPTs
+		// has arrived (RelayHandshakeAgreement::AcceptSentAt), so PC and Android
+		// start even whichever way the handshake finished.
+		if (relayStartup_->AcceptSentAt() > 0.0 && netMeter.Valid()) {
+			const double now = time_now_d();
+			if (startAlignUntil_ <= 0.0) {
+				const double oneWay = std::min(0.1, std::max(0.0, netMeter.RttMs()) / 2000.0);
+				startAlignUntil_ = relayStartup_->AcceptSentAt() + oneWay;
+				startAlignMs_ = std::max(0.0, startAlignUntil_ - now) * 1000.0;
+				startedFirst_ = startAlignUntil_ > now;
+			}
+			if (now < startAlignUntil_) return DelayStartResult::Waiting;
+		}
 		GGPORollback::DelayStartPlan plan;
 		if (!relayStartup_->Plan(&plan)) return reject("Relay rollback lost its startup plan");
 		delayLocalSlot_ = cut.localSlot; delaySession_ = plan.session; delayRoundEpoch_ = plan.roundEpoch; delayFirstSequence_ = plan.firstSequence;
@@ -1411,18 +1952,74 @@ private:
 			inboxFailureSampleValid_ = __NetAdhocTekkenInputFailure(inboxToken_, &inboxFailureSample_);
 			return fail("Continuous native inbox binding changed or faulted");
 		}
+		const bool polledInRelay = relayStartup_ != nullptr;
+		// Input-arrival diagnostics (live only): when this drain takes inputs in.
+		const bool timedDrain = !Replaying() && ggpo_ && !done_;
+		const double drainNow = time_now_d();
+		const u32 acceptedBeforeDrain = continuousAccepted_;
 		if (relayStartup_ && !PumpRelayStartup()) return fail("Relay rollback startup/control session was cancelled");
+		if (g_Config.iRollbackTransport == 0) {
+			// R27: Avoid redundant second UdpP2P::Poll() when PumpRelayStartup() just polled.
+			if (!polledInRelay) UdpP2P::Global().Poll();
+			UdpP2P::InputDatagram udpIn;
+			while (UdpP2P::Global().PopInput(&udpIn)) {
+				GGPORollback::PacketReceiveStats counts;
+				const auto accepted = ggpo_->ReceiveNativeSamplePacket(udpIn.bytes.data(), udpIn.size, continuousTag_, &counts);
+				// A stale or malformed datagram is dropped, but a GGPO fault is final:
+				// report it here, with its cause, instead of at the next relay packet.
+				if (accepted == GGPORollback::PacketReceiveResult::Faulted) {
+					const std::string reason = "Continuous GGPO faulted on a direct UDP input packet: " + ggpo_->Error();
+					return fail(reason.c_str());
+				}
+				if (accepted == GGPORollback::PacketReceiveResult::Processed) {
+					continuousAccepted_ += counts.accepted;
+					if (counts.accepted > 0 && relayStartup_) relayStartup_->NoteLiveRemoteInput();
+					if (statsSession_) GetRollbackMetrics().RecordPeerPacket(statsSession_, statsPeer_);
+				}
+			}
+		}
 		Tekken6Rollback::OnlineInbox::Packet packet;
 		while (__NetAdhocPopTekkenInput(inboxToken_, &packet)) {
 			++continuousPackets_;
+			if (timedDrain && packet.receivedUs)
+				relayInboxWait_.Add((drainNow * 1000000.0 - (double)packet.receivedUs) / 1000.0);
 			GGPORollback::PacketReceiveStats counts;
 			const auto accepted = ggpo_->ReceiveNativeSamplePacket(packet.bytes.data(), packet.size, continuousTag_, &counts);
-			if (accepted != GGPORollback::PacketReceiveResult::Processed && accepted != GGPORollback::PacketReceiveResult::NoInputs)
-				return fail("Continuous GGPO rejected a packet from its native bound inbox");
+			if (accepted != GGPORollback::PacketReceiveResult::Processed && accepted != GGPORollback::PacketReceiveResult::NoInputs) {
+				// Say why: a GGPO fault (e.g. conflicting confirmed input = the peer's
+				// replay re-sent a different record) reads very differently from a bad packet.
+				const std::string reason = "Continuous GGPO rejected a packet from its native bound inbox (" +
+					std::string(PacketReceiveResultName(accepted)) + (ggpo_->Error().empty() ? "" : ": " + ggpo_->Error()) + ")";
+				return fail(reason.c_str());
+			}
 			continuousAccepted_ += counts.accepted;
+			if (counts.accepted > 0 && relayStartup_) relayStartup_->NoteLiveRemoteInput();
 			if (statsSession_) GetRollbackMetrics().RecordPeerPacket(statsSession_, statsPeer_);
 		}
+		if (timedDrain && continuousAccepted_ != acceptedBeforeDrain) {
+			const double start = __DisplayRollbackFrameStart();
+			if (start > 0.0 && drainNow >= start && drainNow - start < 0.25) inputTakeInPhase_.Add((drainNow - start) * 1000.0);
+		}
 		return ContinuousDrainResult::Ready;
+	}
+	// Input-arrival diagnostics for the round report (see GGPORollback::Stats).
+	void WriteInputArrival(json::JsonWriter &j, const GGPORollback::Stats &stats) const {
+		auto writeList = [&](const char *name, const auto &values) {
+			j.pushArray(name);
+			for (auto value : values) j.writeFloat((double)value);
+			j.pop();
+		};
+		j.writeString("inputArrivalNote", "late lists: index = frames + 8; ms lists: 2 ms per entry, last = 18+ ms");
+		j.writeFloat("inputArrivals", (double)stats.arrivals);
+		j.writeFloat("inputArrivalLateAvg", stats.arrivals ? (double)stats.arrivalLateSum / (double)stats.arrivals : 0.0);
+		writeList("inputArrivalLate", stats.arrivalLate);
+		writeList("correctionLate", stats.correctionLate);
+		writeList("correctionRootGap", stats.correctionRootGap);
+		j.writeFloat("inputTakeInPhaseAvgMs", inputTakeInPhase_.count ? inputTakeInPhase_.sumMs / inputTakeInPhase_.count : 0.0);
+		writeList("inputTakeInPhaseMs", inputTakeInPhase_.buckets);
+		j.writeFloat("relayInboxWaitAvgMs", relayInboxWait_.count ? relayInboxWait_.sumMs / relayInboxWait_.count : 0.0);
+		j.writeFloat("relayInboxWaitMaxMs", relayInboxWait_.maxMs);
+		writeList("relayInboxWaitMs", relayInboxWait_.buckets);
 	}
 	bool DrainWarmupInbox() {
 		if (!inboxToken_) return true;
@@ -1446,7 +2043,7 @@ private:
 		return true;
 	}
 	bool AdmitContinuousFrame(Tekken6Rollback::ReadinessCut cut) {
-		if (!prepared_.replay && !Tekken6Rollback::HasNativeRemoteBudget(cut)) { HoldNativeUpdate(cut); return true; }
+		if (!prepared_.replay && !Tekken6Rollback::HasNativeRemoteBudget(cut, RemoteLag())) { HoldNativeUpdate(cut); return true; }
 		const auto history = SaveState::GetPdpRollbackTimelineStats(timeline_);
 		const u32 sequence = first_ + (u32)prepared_.frame;
 		if (prepared_.replay) {
@@ -1456,7 +2053,9 @@ private:
 			const bool timedProfile = oneFrameRequested_ && delayConfigReady_ && history.replaying && !history.failed;
 			const auto admission = timedProfile ? continuousAdmissions_.InspectTimed(sequence, history.effectPosition,
 				history.controllerPosition, CoreTiming::GetTicks(currentMIPS),
-				{history.lastReplayedSamplePosition, history.lastReplayedSampleTicks, history.lastReplayedSampleValid}) : strictAdmission;
+				{history.lastReplayedSamplePosition, history.lastReplayedSampleTicks, history.lastReplayedSampleValid,
+				history.nextReplayedSampleTicks, history.nextReplayedSampleValid}) : strictAdmission;
+			if (strictAdmission == Admission::Result::Wait && admission == Admission::Result::Ready) ++earlyTimedAdmissions_;
 			if (strictAdmission == Admission::Result::Passed && admission == Admission::Result::Ready) {
 				++timedAdmissions_[continuousReference_ ? 1 : 0];
 				timedAdmissionProof_[timedAdmissionProofCount_++ % timedAdmissionProof_.size()] = {sequence,
@@ -1484,6 +2083,12 @@ private:
 			if (!continuousReference_) continuousReplayInputs_[(u32)prepared_.frame % continuousReplayInputs_.size()] = {prepared_.frame, prepared_.inputs};
 		} else {
 			continuousAdmissions_.Record(sequence, history.effectPosition, history.controllerPosition, CoreTiming::GetTicks(currentMIPS));
+		}
+		if (prepared_.replay && nativeSampleLead_ && ggpo_) {
+			const u32 dly = (u32)std::max(1, ggpo_->GetStats().localDelayFrames);
+			const u32 sample = Tekken6Rollback::NativeSampleForUpdate(cut.slots[0].sequence, dly, nativeSampleLead_);
+			const u32 dist = cut.slots[localSlot_ - 1].producer - sample;
+			if (dist == 0 || dist > 300) { HoldNativeUpdate(cut); return true; }
 		}
 		if (!ApplyPair(cut, prepared_.inputs)) return Fail("Continuous native admission could not stage its prepared input pair");
 		if (!prepared_.replay && !cut.slots[2 - localSlot_].present) ++missingNativeUpdates_;
@@ -1552,6 +2157,8 @@ private:
 		return true;
 	}
 	void RecordPeerAuditSample() {
+		// R20: Skip expensive 9.4 KB hex formatting during normal release play.
+		if (automatic_ && !verifyContinuousCorrections_ && !auditOnly_) return;
 		const u32 sequence = first_ + (u32)prepared_.frame;
 		// The native wire sequence identifies the consumed input pair even when
 		// local rollback sessions begin at different points in the same fight.
@@ -1575,6 +2182,18 @@ private:
 		for (size_t slot = 0; slot < 2; ++slot)
 			DataToHexString(sample.fighters.data() + slot * 0x930, 0x930, &sample.fighterHex[slot], false);
 	}
+	// Host-only diagnostic: how much this side's player pressed this round.
+	// Words 0 and 3 of the consumed record are the held buttons/directions
+	// (the same pair hold-last prediction keeps). The peer's report has its own.
+	void NoteLocalInputActivity() {
+		if (Replaying() || prepared_.replay || prepared_.frame < 0 || (localSlot_ != 1 && localSlot_ != 2)) return;
+		const uint8_t *record = prepared_.inputs[localSlot_ - 1].data();
+		const u32 held[2] = { Tekken6Rollback::ReadWord(record), Tekken6Rollback::ReadWord(record + 12) };
+		++localInputFrames_;
+		if (held[0] | held[1]) ++localInputActiveFrames_;
+		if (localInputSeen_ && (held[0] != lastLocalHeld_[0] || held[1] != lastLocalHeld_[1])) ++localInputChanges_;
+		lastLocalHeld_[0] = held[0]; lastLocalHeld_[1] = held[1]; localInputSeen_ = true;
+	}
 	void SelectRecoverySend() {
 		if (!continuous_ || !timeline_ || !ggpo_ || nativeAborting_ || done_) return;
 		const int addedDelay = ggpo_->GetStats().localDelayFrames;
@@ -1584,13 +2203,19 @@ private:
 			currentMIPS->r[MIPS_REG_RA] != RECOVERY_SEND_PC) return;
 		ReadinessCut cut;
 		if (!InspectReadinessWithRemoteLag("ULUS10466", Memory::g_MemorySize,
-			{READINESS_PC, manager, Memory::ReadUnchecked_U32(manager + 12)}, Reader{}, 8, &cut) ||
+			{READINESS_PC, manager, Memory::ReadUnchecked_U32(manager + 12)}, Reader{}, RemoteLag(), &cut) ||
 			cut.localSlot != localSlot_ || currentMIPS->r[MIPS_REG_S1] != localSlot_) return;
 		const u32 local = localSlot_ - 1;
 		NativeRecoverySendPlan plan;
+		// Round-end sweep inputs are guest state only (phase, guest time) so a
+		// replayed poll selects the same batch as the live one.
+		const bool postFight = automatic_ && RoundDrainEnabled() && Memory::ReadUnchecked_U32(0x08C140B4) == 5;
+		const u64 ticks = CoreTiming::GetTicks(currentMIPS);
+		const u32 sweep = postFight ? (u32)(ticks / 40000000) % 4 + 1 : 0;
 		if (!PlanNativeRecoverySend(cut, currentMIPS->r[MIPS_REG_V0],
 			Memory::ReadUnchecked_U32(manager + 104 + 4 * local), Memory::ReadUnchecked_U32(sender + 104), &plan,
-			(u32)addedDelay, continuousPredictionLimit_)) return;
+			addedDelay - (int)nativeSampleLead_, continuousPredictionLimit_, nativeSampleLead_,
+			sweep)) return;
 		const u32 flags = Memory::ReadUnchecked_U32(manager + 60 + 16 * local);
 		// All selected records must still be real, present ring generations.
 		for (u32 i = 0; i < 8; ++i)
@@ -1600,6 +2225,7 @@ private:
 		Memory::WriteUnchecked_U32(plan.cursor, manager + 104 + 4 * local);
 		currentMIPS->r[MIPS_REG_V0] = plan.pending;
 		++recoverySendSelections_;
+		if (sweep && !Replaying()) ++roundPostludeSweeps_;
 	}
 	// Host-only startup evidence. Retain the last native input/scene boundaries
 	// through the negotiated hold; never change guest state or authorize startup.
@@ -1639,6 +2265,8 @@ private:
 	}
 	void RecordSceneOrder(u32 event) {
 		if (!continuous_ || !timeline_) return;
+		// R20: Skip diagnostic scene-order recording during normal release play.
+		if (automatic_ && !verifyContinuousCorrections_ && !auditOnly_) return;
 		const auto history = SaveState::GetPdpRollbackTimelineStats(timeline_);
 		const u32 manager = Memory::ReadUnchecked_U32(Tekken6Rollback::INPUT_MANAGER_POINTER);
 		if (!Memory::IsValidRange(manager, 112)) return;
@@ -1915,7 +2543,7 @@ private:
 	bool ReplayTerminalPoll() {
 		ReadinessCut cut;
 		if (!InspectReadinessWithRemoteLag("ULUS10466", Memory::g_MemorySize,
-			{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, 8, &cut) ||
+			{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, RemoteLag(), &cut) ||
 			cut.manager != resetBefore_.manager || cut.localSlot != resetBefore_.localSlot ||
 			cut.slots[0].sequence != resetBefore_.sequence[0] || cut.slots[1].sequence != resetBefore_.sequence[1])
 			return Fail("Terminal replay left its saved zero-input readiness sequence");
@@ -2114,6 +2742,15 @@ private:
 		if (received == GGPORollback::ReceiveResult::Accepted) ++roundTailReceives_;
 		return true;
 	}
+	// Puts the first-used version of a local record back into this host copy.
+	void PinLocalRecord(u32 sequence, u8 *record) {
+		Tekken6Rollback::Input input;
+		for (size_t i = 0; i < input.words.size(); ++i) input.words[i] = ReadWord(record + 4 * i);
+		input.auxiliary = ReadWord(record + 72);
+		if (sequence - first_ >= 0x40000000U || !localLedger_.Pin(sequence, &input)) return;
+		for (size_t i = 0; i < input.words.size(); ++i) WriteWord(record + 4 * i, input.words[i]);
+		WriteWord(record + 72, input.auxiliary);
+	}
 	bool SendRoundTailInputs(const ReadinessCut &cut) {
 		if (time_now_d() < roundTailNextSend_) return true;
 		roundTailNextSend_ = time_now_d() + 0.05;
@@ -2122,12 +2759,15 @@ private:
 		const u32 flags = Reader{}.Word(cut.manager + 60 + 16 * local);
 		if (!Memory::IsValidRange(base, 300 * 76) || !Memory::IsValidRange(flags, 300)) return false;
 		const u32 delay = (u32)std::max(1, ggpo_ ? ggpo_->GetStats().localDelayFrames : 1);
-		for (u32 distance = 1; distance <= 8 && distance + delay <= roundDrainSequence_ - first_; ++distance) {
+		const u32 lead = nativeSampleLead_;
+		for (u32 distance = 1; distance <= 8 && distance + delay - (lead ? 1 : 0) <= roundDrainSequence_ - first_; ++distance) {
 			const u32 applied = roundDrainSequence_ - distance;
-			const u32 sample = applied - delay;  // The input delay agreed for this round.
+			// The input delay and sample mapping agreed for this round.
+			const u32 sample = Tekken6Rollback::NativeSampleForUpdate(applied, delay, lead);
 			const u32 age = cut.slots[local].producer - sample;
 			const u8 state = Reader{}.Byte(flags + sample % 300);
-			if (!age || age > 300 || (state & 7) != 7 || (state & ~0x0F)) return false;
+			const bool consumed = (s32)(cut.slots[0].sequence - sample) > 0;
+			if (!age || age > 300 || (consumed ? (state & 7) != 7 : !(state & 1)) || (state & ~0x0F)) return false;
 			const u8 *raw = Memory::GetPointerUnchecked(base + sample % 300 * 76);
 			GGPORollback::RoundTailInputMessage message;
 			message.session = delaySession_; message.roundEpoch = delayRoundEpoch_;
@@ -2136,6 +2776,7 @@ private:
 			// Exactly the fields carried by the native wire protocol; no analog or
 			// predicted remote fields are used as a confirmation.
 			memcpy(message.input.data(), raw, 24); memcpy(message.input.data() + 72, raw + 72, 4);
+			PinLocalRecord(sample, message.input.data());
 			GGPORollback::RoundTailInputMessage::Packet packet;
 			if (!message.Encode(&packet)) return false;
 			const auto sent = __NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size());
@@ -2204,10 +2845,27 @@ private:
 			if (!message.Encode(&packet)) { StopResetFence("Owned next-round message was invalid"); return; }
 			const auto sent = __NetAdhocSendTekkenRollbackControl(inboxToken_, packet.data(), packet.size());
 			if (sent == TekkenRollbackControlSend::Unavailable) { StopResetFence("Owned next-round relay channel failed"); return; }
-			if (sent == TekkenRollbackControlSend::Sent) { roundNextAgreement_->Sent(message.kind); ++roundNextSends_; }
+			if (sent == TekkenRollbackControlSend::Sent) { roundNextAgreement_->Sent(message.kind, time_now_d()); ++roundNextSends_; }
 			roundNextSend_ = time_now_d() + 0.05;
 		}
 		if (roundNextAgreement_->Ready()) {
+			// Round-start alignment for Round 2+: same rule as round 1.
+			if (roundNextAgreement_->AcceptSentAt() > 0.0 && netMeter.Valid()) {
+				const double now = time_now_d();
+				if (roundNextAlignUntil_ <= 0.0) {
+					const double oneWay = std::min(0.1, std::max(0.0, netMeter.RttMs()) / 2000.0);
+					roundNextAlignUntil_ = roundNextAgreement_->AcceptSentAt() + oneWay;
+					startAlignMs_ = std::max(0.0, roundNextAlignUntil_ - now) * 1000.0;
+					startedFirst_ = roundNextAlignUntil_ > now;
+				}
+				if (now < roundNextAlignUntil_) {
+					++hostSleeps_;
+					__DisplayNoteRollbackWait();
+					sleep_ms(1, "owned-next-round-start-align");
+					if (!Core_NextFrame()) StopResetFence("Owned next-round alignment could not yield at its reset cut");
+					return;
+				}
+			}
 			if (!__NetAdhocArmTekkenRoundWire(inboxToken_, roundNextPlan_.session, roundNextPlan_.roundEpoch)) {
 				StopResetFence("Owned next-round wire scope could not be armed"); return;
 			}
@@ -2215,6 +2873,7 @@ private:
 			roundModeAuthorized_ = true; phase_ = "round-reset-authorized"; WriteReport(); return;
 		}
 		++hostSleeps_;
+		__DisplayNoteRollbackWait();
 		sleep_ms(1, "owned-next-round-peer-wait");
 		if (!Core_NextFrame()) StopResetFence("Owned next-round agreement could not yield at its reset cut");
 	}
@@ -2288,12 +2947,29 @@ private:
 	bool HoldRoundDrainProbe(const ReadinessCut &cut) {
 		std::array<u32, 32> globals{};
 		std::array<u32, 4> scene{};
-		if (!ReadRelaySceneAnchor(&scene) || scene != roundDrainSceneAnchor_ || !AtRoundDrainProbeCut(cut) || cut.manager != continuousManager_ || cut.localSlot != localSlot_ ||
-			cut.slots[0].sequence != roundDrainSequence_ || cut.slots[1].sequence != roundDrainSequence_ ||
-			__KernelGetCurThread() != roundDrainThread_ || CoreTiming::GetTicks(currentMIPS) != roundDrainTicks_ ||
-			!ReadRoundGlobals(&globals) || globals != roundDrainGlobals_ || framePending_ || continuousAdmitted_ ||
-			simulationTicket_ || shadowTransaction_.active || Replaying() || continuousReference_) {
-			StopResetFence("Owned round-drain probe lost its unchanged post-round cut"); return false;
+		// Which part of the held post-round cut changed, for the failure report.
+		const u64 ticks = CoreTiming::GetTicks(currentMIPS);
+		const bool sceneRead = ReadRelaySceneAnchor(&scene), globalsRead = ReadRoundGlobals(&globals);
+		u32 changed =
+			(!sceneRead || scene != roundDrainSceneAnchor_ ? 1u : 0u) |
+			(!AtRoundDrainProbeCut(cut) ? 2u : 0u) |
+			(cut.manager != continuousManager_ || cut.localSlot != localSlot_ ? 4u : 0u) |
+			(cut.slots[0].sequence != roundDrainSequence_ || cut.slots[1].sequence != roundDrainSequence_ ? 8u : 0u) |
+			(__KernelGetCurThread() != roundDrainThread_ ? 16u : 0u) |
+			(ticks != roundDrainTicks_ ? 32u : 0u) |
+			(!globalsRead || globals != roundDrainGlobals_ ? 64u : 0u) |
+			(framePending_ || continuousAdmitted_ || simulationTicket_ || shadowTransaction_.active ? 128u : 0u) |
+			(Replaying() ? 256u : 0u) | (continuousReference_ ? 512u : 0u);
+		constexpr u32 REPLAY_MAY_CHANGE = 1u | 32u | 64u;
+		if (changed && roundDrainReplayed_ && !(changed & ~REPLAY_MAY_CHANGE) && sceneRead && globalsRead) {
+			roundDrainReplayed_ = false; ++roundDrainRebases_;
+			roundDrainTicks_ = ticks; roundDrainGlobals_ = globals; roundDrainSceneAnchor_ = scene;
+			changed = 0;
+		}
+		if (changed) {
+			StopResetFence(StringFromFormat("Owned round-drain probe lost its unchanged post-round cut (changed 0x%x, ticks %+lld, seq %u/%u vs %u)",
+				changed, (long long)(ticks - roundDrainTicks_), cut.slots[0].sequence, cut.slots[1].sequence, roundDrainSequence_));
+			return false;
 		}
 		RecordRoundHandover(6);
 		if (!SendRoundTailInputs(cut)) {
@@ -2320,12 +2996,77 @@ private:
 		// Yield at the same PC, without another PSP instruction, sample or I/O
 		// operation. Only the host receiver/control workers continue running.
 		++hostSleeps_;
+		__DisplayNoteRollbackWait();
 		sleep_ms(1, "owned-post-round-confirmation-wait");
 		if (!Core_NextFrame()) { StopResetFence("Owned post-round probe could not yield"); return false; }
 		return true;
 	}
+	// Diagnostics for waits a player sees as a freeze: what each side had at the
+	// first and the last poll of the wait. Host-only reads; no guest effect.
+	struct FreezeSnapshot {
+		u32 localPresent = 0, remotePresent = 0, localProducer = 0, localCursor = 0, remoteProducer = 0;
+	};
+	struct FreezeRecord {
+		double atSec = 0; u32 sequence = 0, durationMs = 0, waits = 0, sleeps = 0, guestMs = 0;
+		FreezeSnapshot first, last;
+		u32 recoverySends = 0, udpSent = 0, udpReceived = 0, holds = 0, relayRoute = 0, udpConnected = 0, sendQueue = 0, unpacedPolls = 0;
+		Tekken6Rollback::FreezeLinkProbe link;
+		u32 pingMs = 0, side = 0;
+	};
+	FreezeSnapshot TakeFreezeSnapshot(const ReadinessCut &cut) const {
+		FreezeSnapshot s;
+		if (localSlot_ != 1 && localSlot_ != 2) return s;
+		const u32 local = localSlot_ - 1, remote = 1 - local;
+		s.localPresent = cut.slots[local].present; s.remotePresent = cut.slots[remote].present;
+		s.localProducer = cut.slots[local].producer; s.remoteProducer = cut.slots[remote].producer;
+		if (Memory::IsValidRange(cut.manager + 104 + 4 * local, 4)) s.localCursor = Memory::ReadUnchecked_U32(cut.manager + 104 + 4 * local);
+		return s;
+	}
+	void NoteFreezePoll(const ReadinessCut &cut, bool started, double now) {
+		if (Replaying()) return;
+		const auto udp = UdpP2P::Global().GetStats();
+		if (started || !freezeOpen_) {
+			freezeOpen_ = true; freezeSentQueue_ = false;
+			freezeStart_ = {};
+			freezeStart_.atSec = now;
+			freezeStart_.link.Start(now);
+			freezeStart_.first = TakeFreezeSnapshot(cut);
+			freezeStart_.recoverySends = recoverySendSelections_;
+			freezeStart_.udpSent = (u32)udp.inputsSent; freezeStart_.udpReceived = (u32)udp.inputsReceived;
+			freezeStart_.holds = (u32)advantageHold_.Holds();
+			freezeStart_.unpacedPolls = nativeSendQueueUnpaced_[0] + nativeSendQueueUnpaced_[1];
+		}
+		{
+			void *sender = automatic_ && continuousRelayRoute_ ? __NetAdhocTekkenSenderRelaySession() : nullptr;
+			uint64_t acked = 0; uint32_t inflight = 0;
+			const bool known = sender && aemu_post_office_pdp_tx_progress(sender, &acked, &inflight);
+			freezeStart_.link.Poll(now, known, acked, inflight, sender ? aemu_post_office_pdp_server_silent_ms(sender) : -1);
+		}
+		freezeStart_.last = TakeFreezeSnapshot(cut);
+		freezeStart_.relayRoute = continuousRelayRoute_; freezeStart_.udpConnected = udp.connected;
+		// One send-queue look once the wait is long enough to be felt.
+		if (!freezeSentQueue_ && now - freezeStart_.atSec >= 0.2) {
+			freezeSentQueue_ = true;
+			freezeStart_.sendQueue = 1 + (u32)InspectNativeSendQueues("ULUS10466", Memory::g_MemorySize, Reader{});
+		}
+	}
 	void RecordPredictionWaitEnd() {
 		const auto &last = predictionWait_.Last();
+		if (freezeOpen_ && last.durationUs >= 100000) {  // 250 ms before 2026-12-24.
+			const auto udp = UdpP2P::Global().GetStats();
+			FreezeRecord r = freezeStart_;
+			r.sequence = last.sequence; r.durationMs = (u32)(last.durationUs / 1000); r.waits = last.waits; r.sleeps = last.sleeps;
+			r.guestMs = (u32)(last.guestUs / 1000);
+			r.pingMs = netMeter.Valid() ? (u32)(netMeter.RttMs() + 0.5) : 0;
+			r.side = (u32)r.link.Judge(r.atSec + last.durationUs / 1000000.0, r.pingMs);
+			r.recoverySends = recoverySendSelections_ - r.recoverySends;
+			r.udpSent = (u32)udp.inputsSent - r.udpSent; r.udpReceived = (u32)udp.inputsReceived - r.udpReceived;
+			r.holds = (u32)advantageHold_.Holds() - r.holds;
+			r.unpacedPolls = nativeSendQueueUnpaced_[0] + nativeSendQueueUnpaced_[1] - r.unpacedPolls;
+			freezeRecords_[freezeCount_ % freezeRecords_.size()] = r;
+			++freezeCount_;
+		}
+		freezeOpen_ = false;
 		// Single-poll waits are routine; keep the fixed log for waits a frame can feel.
 		if (last.durationUs >= 2000 || last.sleeps)
 			perfEvents_.Record(Tekken6Rollback::PerformanceEventLog::PREDICTION_WAIT, (u64)(time_now_d() * 1000000.0),
@@ -2338,7 +3079,9 @@ private:
 		g_frameTiming.NoteFrameEvent(FrameTiming::FRAME_WAIT);
 		const double now = time_now_d();
 		++predictionWaitPolls_;
-		if (predictionWait_.Observe(cut.slots[0].sequence, (u64)(now * 1000000.0), CoreTiming::GetGlobalTimeUs())) RecordPredictionWaitEnd();
+		const bool waitEnded = predictionWait_.Observe(cut.slots[0].sequence, (u64)(now * 1000000.0), CoreTiming::GetGlobalTimeUs());
+		if (waitEnded) RecordPredictionWaitEnd();
+		NoteFreezePoll(cut, waitEnded, now);
 		if (!nativeWaitReportAt_ || nativeWaitReportSequence_ != cut.slots[0].sequence) {
 			nativeWaitReportSequence_ = cut.slots[0].sequence;
 			nativeWaitReportAt_ = now + 2.0;
@@ -2449,6 +3192,8 @@ private:
 				return true;
 			}
 			++nativePollHostYields_; ++hostSleeps_; predictionWait_.AddSleep();
+			__DisplayNoteRollbackWait();
+			if (relayWait) opponentWaitAt.store(time_now_d(), std::memory_order_relaxed);
 			// Return to host event handling at the same PC. No PSP instruction,
 			// clock, controller sample or empty PDP effect is produced by this yield.
 			sleep_ms(1, "owned-rollback-prediction-wait");
@@ -2457,6 +3202,7 @@ private:
 		return true;
 	}
 	bool ContinuousNativeInputs(Tekken6Rollback::ReadinessCut cut) {
+		SendEarlyInputs(false);  // Anything the last flip missed.
 		if (!Replaying() && automatic_ && continuous_ && ggpo_ && !done_) {
 			// Network statistics overlay. Starts on either side as soon as the
 			// online match runs live, whatever path bound the route.
@@ -2476,15 +3222,69 @@ private:
 				GetRollbackMetrics().RecordAppliedLocalInput(statsSession_, (uint64_t)(applied - (u32)delay), (uint64_t)applied);
 		}
 		if (!Replaying()) {
-			// Time sync: pace frames to an opponent that reports a slower device.
+			// Time sync: pace frames to a slower peer, near the prediction barrier, or
+			// (v1.0.7, 2026-12-20) when this side runs ahead in wall-clock phase.
+			// The frame-advantage balancer used to only measure: its PredictionLead
+			// gauge read ~0.1 frame and, applied, it slowed the game to ~58 FPS
+			// (2026-12-17 PC logs). It now uses the measured arrival lateness of the
+			// opponent's inputs (FrameAdvantageSync).
 			const bool live = automatic_ && continuous_ && continuousRelayRoute_ && delayConfigReady_ && ggpo_ && !done_;
 			const double paceNow = time_now_d();
-			const double peerFactor = paceSync_.Update(paceNow, peerPaceFps_, peerPaceAt_, live);
-			const double leadFactor = leadPacer_.Update(paceNow, ggpo_ ? ggpo_->PredictionLead() : -1,
+			const int currentLead = ggpo_ ? ggpo_->PredictionLead() : -1;
+			// Only pace for a genuinely CPU-bound peer: if the peer's clean DevicePerfMessage
+			// confirms FAST (tier 0), never slow down for noisy/legacy PaceReports, and never
+			// stack peer pacing on top of active local AdaptiveDrawThinning.
+			const bool peerPerfFresh = peerPerfValid_ && peerPerfAt_ > 0.0 && paceNow - peerPerfAt_ <= 5.0;
+			const bool peerConfirmedFast = peerPerfFresh && peerPerfTier_ == 0;
+			const bool localThinning = (__DisplayRollbackAdaptiveDrawStats()[2] % 10ULL) != 0ULL;
+			const double effectivePeerFps = (peerConfirmedFast || localThinning) ? 60.0 : peerPaceFps_;
+			// Where this side stands against the opponent (frames ahead, negative =
+			// behind), from both sides' measured arrival lateness.
+			const bool phaseKnown = advantageSync_.HasLocalLead() && peerAdvantageValid_ && peerAdvantageAt_ > 0.0 &&
+				paceNow >= peerAdvantageAt_ && paceNow - peerAdvantageAt_ <= FrameAdvantageSync::StaleSeconds;
+			const double phaseAhead = phaseKnown ? (advantageSync_.LocalSmoothedLead() - peerAdvantageFrames_) * 0.5 : 0.0;
+			// Slowing the side that is already behind only pushes the opponent further
+			// ahead (2026-12-21 round 6: 27 s at ~55 FPS with no rollback at all).
+			const bool alreadyBehind = phaseKnown && phaseAhead < -0.5;
+			const double peerFactor = paceSync_.Update(paceNow, alreadyBehind ? 60.0 : effectivePeerFps, peerPaceAt_, live);
+			const double leadFactor = leadPacer_.Update(paceNow, currentLead,
 				ggpo_ ? ggpo_->PredictionFrames() : 0, live && g_Config.bRollbackSoftPacing);
-			const double factor = std::max(peerFactor, leadFactor);
+			// Average lateness of the remote inputs received since the last poll.
+			bool arrivalValid = false;
+			double arrivalLate = 0.0;
+			if (ggpo_) {
+				const auto &ggpoStats = ggpo_->GetStats();
+				if (ggpoStats.arrivals < paceArrivals_) paceArrivals_ = paceArrivalLateSum_ = 0;  // new round's session
+				if (ggpoStats.arrivals > paceArrivals_) {
+					arrivalLate = (double)(ggpoStats.arrivalLateSum - paceArrivalLateSum_) / (double)(ggpoStats.arrivals - paceArrivals_);
+					arrivalValid = true;
+				}
+				paceArrivals_ = ggpoStats.arrivals;
+				paceArrivalLateSum_ = ggpoStats.arrivalLateSum;
+			}
+			const double advFactor = advantageSync_.Update(paceNow, arrivalValid, arrivalLate,
+				peerAdvantageValid_, peerAdvantageFrames_, peerAdvantageAt_, live);
+			// D6: the side running ahead in phase waits one frame now and then.
+			if (advantageHold_.Update(paceNow, peerDepthValid_, peerDepth_, peerDepthAt_, live, g_Config.bRollbackAdvantageHold))
+				__DisplayRequestRollbackHoldFrame();
+			// Narrow balancer (2026-12-21): only when the opponent is a slower device
+			// ("Peer: SLOW"). The faster side then stops running far ahead of it
+			// (8-frame rollbacks on the PC vs the Vivo on TCP); equal devices never pace.
+			advSyncSlowerPeer_ = peerPerfValid_ && peerPerfTier_ > (localPerfValid_ ? localPerfTier_ : 0);
+			const double highPing = highPingPacer_.Update(paceNow, netMeter.Valid(), netMeter.RttMs(), netMeter.JitterMs(),
+				ggpoDelay_, live && UsesHighPingRules((RollbackProfile)selectedProfile_, peerProfile_));
+			const double slowFactor = std::max({peerFactor, leadFactor, highPing,
+				g_Config.bRollbackAdvantageSync && advSyncSlowerPeer_ ? advFactor : 1.0});
+			// Only a fast device can run a little faster. With vsync on a 60 Hz display
+			// the extra pictures would queue up as input lag, so that one does not.
+			const bool canSpeedUp = localPerfValid_ && localPerfTier_ == 0 && localPerfP90WorkMs_ < 12.0 &&
+				(System_GetPropertyFloat(SYSPROP_DISPLAY_REFRESH_RATE) >= 62.0f || g_frameTiming.PresentMode() != Draw::PresentMode::FIFO);
+			const double nudge = phaseNudge_.Update(paceNow, phaseKnown, phaseAhead, canSpeedUp, live && g_Config.bRollbackPhaseNudge);
+			// At the connection's own speed the two sides still have to line up.
+			const double factor = highPing > 1.0 ? std::min(HighPingPacer::MaxFactor, slowFactor * nudge) :
+				slowFactor > 1.0 ? std::max(slowFactor, nudge) : nudge;
 			__DisplaySetRollbackSpeedFactor(factor);
-			if (live && factor > 1.0) g_frameTiming.NoteFrameEvent(FrameTiming::FRAME_PACED);
+			if (live && factor != 1.0) g_frameTiming.NoteFrameEvent(FrameTiming::FRAME_PACED);
 			if (live) perfEvents_.NotePace((u64)(paceNow * 1000000.0), factor);
 		}
 		if (timeline_ && !Replaying() && simulationTicket_ &&
@@ -2544,16 +3344,20 @@ private:
 			// Five 40MiB buffers cover the eight-update mobile prediction window
 			// at stride two. Recycle complete buffers instead of comparing thousands
 			// of shared pages on every mobile checkpoint (200MiB for the five).
-			const bool demandFlat = UseDemandCheckpoints();
+			const bool demandFlat = UseDemandCheckpoints() && !IsLowRamDevice();
+			const double timelineStarted = time_now_d();
 			if (!SaveState::BeginPdpRollbackTimeline(&timeline_, demandFlat ? 5 : 16,
 				demandFlat ? 200U * 1024 * 1024 : 128U * 1024 * 1024, &error_,
 				demandFlat ? SaveState::PdpRollbackStorage::OwnedFlat : SaveState::PdpRollbackStorage::Paged)) {
 				if (++continuousHeadAttempts_ % 60 == 1) WriteReport();
 				return true;
 			}
+			timelineBeginMs_ = (time_now_d() - timelineStarted) * 1000.0;
 			first_ = cut.slots[0].sequence; localSlot_ = cut.localSlot; nextCapture_ = 0; continuousManager_ = cut.manager;
 			steppingAtCapture_ = Core_GetSteppingCounter();
 			if (!StartGgpo()) return Fail("Continuous GGPO session did not start");
+			localLedger_ = {};
+			earlySent_ = earlySentAtFlip_ = earlyReceived_ = earlyFirst_ = 0;
 			if (relayStartup_) {
 				relayStartup_->Started();
 				// No activation popup: the network statistics bar shows instead.
@@ -2562,7 +3366,8 @@ private:
 			const u32 queued = std::min(cut.slots[remote].producer - first_, 65U - (u32)ggpo_->GetStats().localDelayFrames);
 			const u32 records = Memory::ReadUnchecked_U32(cut.manager + 28 + 16 * remote);
 			const u32 flags = Memory::ReadUnchecked_U32(cut.manager + 60 + 16 * remote);
-			for (u32 offset = 0; offset < queued; ++offset) {
+			// Records sampled before the origin are applied by neither side.
+			for (u32 offset = nativeSampleLead_ ? nativeSampleLead_ - 1 : 0; offset < queued; ++offset) {
 				const u32 sequence = first_ + offset;
 				if (!(Memory::ReadUnchecked_U8(flags + sequence % 300) & 1)) return Fail("Initial native input prefix has a missing record");
 				GGPORollback::Record seed;
@@ -2600,6 +3405,7 @@ private:
 			// Host-only diagnostics at the completed native input cut. Replays replace
 			// speculative samples; export marks only the confirmed prefix comparable.
 			RecordPeerAuditSample();
+			NoteLocalInputActivity();
 			framePending_ = false; continuousAdmitted_ = false;
 		}
 		if (!roundDrainSequence_ && AtRoundDrainProbeCut(cut)) {
@@ -2619,6 +3425,14 @@ private:
 			}
 			correctionTiming_.Add(correctionStartedWall_);
 			{
+				// D6b gauge: frames this correction replayed.
+				const uint64_t replayed = ggpo_->GetStats().replayedFrames;
+				if (replayed >= lastDepthReplayedFrames_)
+					advantageHold_.NoteCorrection(time_now_d(), (uint32_t)std::min<uint64_t>(replayed - lastDepthReplayedFrames_, 1000));
+				lastDepthReplayedFrames_ = replayed;
+			}
+			RollbackReplayProfiler::SetCorrectionActive(false);
+			{
 				// A correction runs inside one host frame, so per-frame GPU stats
 				// are not reset between its start and end.
 				const auto now = ReplayGpuCounters();
@@ -2637,12 +3451,13 @@ private:
 					return Fail("Corrected checkpoint admissions failed normal-play preflight");
 				// This still checks the exact input cut, role, controller tail and
 				// complete network-effect journal before releasing replay ownership.
-				if (!SaveState::FinishPdpRollbackTimelineAtInputCut(timeline_, head, localSlot_, &error_))
+				if (!SaveState::FinishPdpRollbackTimelineAtInputCut(timeline_, head, localSlot_, &error_, false))
 					return Fail("Continuous correction could not return to live I/O: " + error_);
-				// Overlay: depth of this completed rollback (frames replayed).
+				// Overlay: how late the opponent's input was. The replay itself may start
+				// a few frames earlier, at the nearest save point.
 				const u64 replayed = ggpo_->GetStats().replayedFrames - replayedFramesAtStart_;
 				if (statsSession_ && replayed > 0 && replayed <= head)
-					GetRollbackMetrics().RecordCompletedCorrection(statsSession_, head - replayed, head);
+					GetRollbackMetrics().RecordCompletedCorrection(statsSession_, head - replayed, head, (u32)std::max(0, ggpo_->GetStats().lastCorrectionLate));
 				u32 rebased = 0;
 				if (!continuousAdmissionRebase_.CommitCorrected(&continuousAdmissions_, head, &rebased))
 					return Fail("Corrected checkpoint admissions changed during normal-play completion");
@@ -2674,26 +3489,33 @@ private:
 				return ContinueContinuousReference(cut);
 			}
 		}
-		const auto drained = DrainContinuousInbox();
-		if (drained != ContinuousDrainResult::Ready) {
-			if (drained == ContinuousDrainResult::Yield) { ++continuousDrainHandoffs_; WriteReport(); }
-			return drained == ContinuousDrainResult::Yield;
+		// R27: Skip inbox draining during synchronous rollback replay loops.
+		if (!history.replaying) {
+			const auto drained = DrainContinuousInbox();
+			if (drained != ContinuousDrainResult::Ready) {
+				if (drained == ContinuousDrainResult::Yield) { ++continuousDrainHandoffs_; WriteReport(); }
+				return drained == ContinuousDrainResult::Yield;
+			}
 		}
-		AdhocControlLease lease(100);
-		if (lease.Waited()) ++continuousPrepareHostWaits_[history.replaying ? 1 : 0];
-		if (!lease.Held()) {
-			// Test 77 (PC instance 26): the control worker held the lock for over
-			// 100 ms while handling an adhocctl update, ending the match. Nothing
-			// is prepared yet, so hold this cut and retry like a network wait.
-			const double now = time_now_d();
-			if (!prepareLeaseDeadline_) prepareLeaseDeadline_ = now + 3.0;
-			if (history.replaying || now >= prepareLeaseDeadline_)
-				return Fail("Continuous checkpoint host lock timed out before preparation");
-			++continuousPrepareLeaseRetries_;
-			if (roundDrainSequence_) return HoldRoundDrainProbe(cut);
-			HoldNativeUpdate(cut); return true;
+		// R21: Skip acquiring AdhocControlLease during replay cuts (SaveState already owns it during Save/Load).
+		std::optional<AdhocControlLease> lease;
+		if (!history.replaying) {
+			lease.emplace(100);
+			if (lease->Waited()) ++continuousPrepareHostWaits_[0];
+			if (!lease->Held()) {
+				// Test 77 (PC instance 26): the control worker held the lock for over
+				// 100 ms while handling an adhocctl update, ending the match. Nothing
+				// is prepared yet, so hold this cut and retry like a network wait.
+				const double now = time_now_d();
+				if (!prepareLeaseDeadline_) prepareLeaseDeadline_ = now + 3.0;
+				if (now >= prepareLeaseDeadline_)
+					return Fail("Continuous checkpoint host lock timed out before preparation");
+				++continuousPrepareLeaseRetries_;
+				if (roundDrainSequence_) return HoldRoundDrainProbe(cut);
+				HoldNativeUpdate(cut); return true;
+			}
+			prepareLeaseDeadline_ = 0.0;
 		}
-		prepareLeaseDeadline_ = 0.0;
 		if (!history.replaying && !__NetAdhocPdpRequestsQuiescent()) {
 			if (roundDrainSequence_ && !history.replaying) return HoldRoundDrainProbe(cut);
 			++continuousNetworkWaits_;
@@ -2718,7 +3540,7 @@ private:
 			}
 			correctionTailPending_ = false; ++correctionTailsRecorded_;
 		}
-		if (automatic_ && oneFrameRequested_ && continuousRelayRoute_ && !history.replaying && ggpo_->CorrectionPending() &&
+		if (automatic_ && oneFrameRequested_ && continuousRelayRoute_ && !roundDrainSequence_ && !history.replaying && ggpo_->CorrectionPending() &&
 			continuousSocket_ >= 1 && continuousSocket_ <= MAX_SOCKET) {
 			const auto *socket = adhocSockets[continuousSocket_ - 1];
 			// Peeking fills only the retained host reassembly buffer. Let the
@@ -2737,6 +3559,7 @@ private:
 		if (correction == GGPORollback::PrepareResult::Ready) {
 			if (!ReadCut(&cut) || cut.slots[0].sequence - first_ != (u32)prepared_.frame)
 				return Fail("Continuous replay ticket does not match its restored native cut");
+			if (roundDrainSequence_) roundDrainReplayed_ = true;
 			framePending_ = true; continuousAdmitted_ = false;
 			// Correction reports are already emitted on the bounded periodic cadence
 			// and on failure. Avoid serializing the large diagnostic report inside
@@ -2790,11 +3613,18 @@ private:
 			++continuousDrainPolls_;
 			HoldNativeUpdate(cut); return true;
 		}
-		if (!Tekken6Rollback::HasNativeRemoteBudget(cut)) return PaceNativeWait(cut);
+		if (!Tekken6Rollback::HasNativeRemoteBudget(cut, RemoteLag())) return PaceNativeWait(cut);
 		GGPORollback::Record local;
 		const GGPORollback::Record *localPtr = nullptr;
-		if (cut.slots[localSlot_ - 1].present) {
-			memcpy(local.data(), Memory::GetPointerUnchecked(cut.slots[localSlot_ - 1].record), local.size()); localPtr = &local;
+		// v1.0.7 2.0: the newest local record at this cut, S + lead - 1 (the sample
+		// taken last frame); older rounds add record S. A missing one waits a frame.
+		const u32 localSequence = cut.slots[0].sequence + (nativeSampleLead_ ? nativeSampleLead_ - 1 : 0);
+		const u32 localAhead = cut.slots[localSlot_ - 1].producer - localSequence;
+		if (cut.slots[localSlot_ - 1].present && localAhead >= 1 && localAhead <= 300) {
+			const u32 base = Memory::ReadUnchecked_U32(cut.manager + 28 + 16 * (localSlot_ - 1));
+			memcpy(local.data(), Memory::GetPointerUnchecked(base + localSequence % 300 * 76), local.size()); localPtr = &local;
+			// This game must use the same version the opponent was sent.
+			if (automatic_) PinLocalRecord(localSequence, local.data());
 		}
 		if (localPtr && UsePredictionIngressGrace() &&
 			!history.replaying && continuousSocket_ >= 1 && continuousSocket_ <= MAX_SOCKET) {
@@ -2816,19 +3646,17 @@ private:
 		} else predictionIngressGrace_.Reset();
 		if (localPtr && automatic_ && !verifyContinuousCorrections_ && UseDemandCheckpoints() && continuousRelayRoute_ &&
 			ggpo_->PredictionCheckpointNeeded() && continuousSocket_ >= 1 && continuousSocket_ <= MAX_SOCKET) {
-			// Do not seal a costly speculative snapshot ahead of a datagram which
-			// is already in the bound native relay queue. Yield only to the normal
-			// receiver: no injected confirmations, ACKs or packet bypass. The same
-			// tested ingress budget stops after 2 ms or 16 polls at this sequence.
+			// 2026-12-22: this used to hold the frame (2 ms or 16 polls) when a datagram
+			// was already waiting, to save one snapshot. The game only reads its socket
+			// at the next vblank, so every hold cost a whole game frame: 1-2.4 lost
+			// frames per second, matching the lost game speed one for one over 26
+			// rounds, and it locked both games into a lopsided phase. A snapshot costs
+			// ~1 ms (PC) to ~4 ms (Vivo). Count the case, never wait.
 			const auto *socket = adhocSockets[continuousSocket_ - 1];
 			const bool readable = socket && socket->type == SOCK_PDP && socket->postofficeHandle &&
 				pdp_peek_next_size(socket->postofficeHandle) > 0;
-			if (predictionCheckpointIngressBudget_.Hold(cut.slots[0].sequence, (u64)(time_now_d() * 1000000.0), readable)) {
-				++predictionCheckpointIngressDeferrals_;
-				HoldNativeUpdate(cut); return true;
-			}
+			if (readable) ++predictionCheckpointIngressSkips_;
 		}
-		predictionCheckpointIngressBudget_.Reset();
 		const auto prepared = ggpo_->PrepareFrame(localPtr, &prepared_);
 		// GGPO confirmation can wait while both native ring flags are present.
 		if (prepared == GGPORollback::PrepareResult::Waiting) return PaceNativeWait(cut, true);
@@ -2839,9 +3667,12 @@ private:
 		framePending_ = true; continuousAdmitted_ = false;
 		if (!prepared_.replay) {
 			const double liveAt = time_now_d();
-			perfEvents_.NoteLiveFrame((u64)(liveAt * 1000000.0));
+			perfEvents_.NoteLiveFrame((u64)(liveAt * 1000000.0), RollbackFastCores::NoteFrame());
 			if (liveAt >= nextTimelineSampleAt_) {
 				nextTimelineSampleAt_ = liveAt + 0.5;
+				const double dropped = __DisplayRollbackDroppedMs();
+				if (droppedMsSeen_ >= 0.0 && dropped > droppedMsSeen_) perfEvents_.NoteDropped((u64)(liveAt * 1000000.0), dropped - droppedMsSeen_);
+				droppedMsSeen_ = dropped;
 				float vps = 0, fps = 0, actualFps = 0;
 				__DisplayGetFPS(&vps, &fps, &actualFps);
 				perfEvents_.NoteSample((u64)(liveAt * 1000000.0), actualFps, vps,
@@ -3255,6 +4086,20 @@ private:
 		WriteReport();
 		return true;
 	}
+	// The two divergences seen so far (2026-12-15) differed from the recording by
+	// about one frame of emulated ticks; record what replay was doing at the time.
+	void NoteDivergenceContext() {
+		const auto stats = ggpo_ ? ggpo_->GetStats() : GGPORollback::Stats{};
+		divergenceContextAtFailure_ = StringFromFormat(
+			"replaying=%d window=%u..%u ggpoFrame=%d confirmed=%d lastCorrection=%d corrections=%llu replayedFrames=%llu "
+			"delay=%d checkpoint=%d replayStride=%d pace=%.3f soft=%.3f adv=%.3f tier=%d",
+			Replaying() ? 1 : 0, (unsigned)continuousReplayWindow_.first, (unsigned)continuousReplayWindow_.head,
+			stats.frame, stats.confirmedFrame, stats.lastCorrectionFrames,
+			(unsigned long long)stats.corrections, (unsigned long long)stats.replayedFrames,
+			stats.localDelayFrames, (int)continuousCheckpointInterval_, continuousReplayCheckpointInterval_,
+			paceSync_.Factor(), leadPacer_.Factor(), advantageSync_.Factor(), localPerfTier_);
+		WARN_LOG(Log::sceNet, "Rollback replay divergence context: %s", divergenceContextAtFailure_.c_str());
+	}
 	bool Fail(const std::string &error) {
 		if (automatic_ && DeclineAutomatic(error)) return true;
 		if (automatic_ && !timeline_ && relayStartup_ && inboxToken_) {
@@ -3417,6 +4262,14 @@ private:
 	}
 	// Hybrid netcode state, in both the compact and the full round report.
 	void WriteHybridFields(json::JsonWriter &j) const {
+		j.writeUint("nativeSampleLead", nativeSampleLead_);
+		j.writeUint("offlineCutsBeforeStart", offlineCutsBeforeStart_);
+		j.writeUint("roundDrainRebases", roundDrainRebases_);
+		j.writeBool("roundStartedFirst", startedFirst_);
+		j.writeFloat("roundStartAlignMs", startAlignMs_);
+		j.writeFloat("rollbackMemorySetupMs", memorySetupMs_);  // Before the start agreement...
+		j.writeUint("rollbackMemorySetupSteps", memorySetupSteps_);
+		j.writeFloat("rollbackTimelineBeginMs", timelineBeginMs_);  // ...and after it.
 		j.writeInt("relayDelayProposal", relayDelayProposal_);
 		j.writeString("rollbackProfile", RollbackProfileName((RollbackProfile)selectedProfile_));
 		j.writeInt("peerRollbackProfile", peerProfile_);
@@ -3433,7 +4286,16 @@ private:
 		}
 		j.writeBool("delayUsedNetwork", delayNetUsed_);
 		j.writeBool("delayUsedPreviousRound", delayLagUsed_);
+		// This session's own ping test before round 1 (empty when an earlier ping was reused).
+		j.writeString("roundOnePingColumns", "ms,counted");
+		std::string roundOnePings;
+		for (size_t i = 0; i < preProbeTracker_.Replies(); ++i)
+			roundOnePings += StringFromFormat("%s%.1f,%d", i ? ";" : "", preProbeTracker_.At(i).rttMs, (int)preProbeTracker_.At(i).counted);
+		j.writeString("roundOnePings", roundOnePings);
+		j.writeFloat("roundOnePingRttMs", roundOneRttMs_);
+		j.writeFloat("roundOnePingJitterMs", roundOneJitterMs_);
 		j.writeFloat("netRttSmoothedMs", netMeter.RttMs());
+		j.writeFloat("netRttSteadyMs", netMeter.RttFor(Tekken6Rollback::RollbackProfile::STANDARD));
 		j.writeFloat("netJitterMs", netMeter.JitterMs());
 		j.writeUint("netRttSamples", netMeter.Samples());
 		j.writeInt("peerMaxDelayFrames", delayCapabilityMax);
@@ -3448,6 +4310,73 @@ private:
 		j.writeFloat("softPacingFactor", leadPacer_.Factor());
 		j.writeFloat("softPacingMaxFactor", leadPacer_.MaxFactorSeen());
 		j.writeFloat("softPacingFrames", (double)leadPacer_.PacedFrames());
+		j.writeFloat("advSyncFactor", advantageSync_.Factor());
+		j.writeFloat("advSyncMaxFactor", advantageSync_.MaxFactorSeen());
+		j.writeFloat("advSyncLocalLead", advantageSync_.LocalSmoothedLead());
+		j.writeFloat("advSyncPeerLead", peerAdvantageValid_ ? peerAdvantageFrames_ : -1.0);
+		j.writeFloat("advSyncPacedFrames", (double)advantageSync_.PacedFrames());
+		j.writeBool("advHoldEnabled", g_Config.bRollbackAdvantageHold);
+		j.writeString("advHoldGauge", "rollback-depth");
+		j.writeFloat("advHoldLocalDepth", advantageHold_.LocalDepth());
+		j.writeFloat("advHoldPeerDepth", peerDepthValid_ ? peerDepth_ : -1.0);
+		j.writeFloat("advHoldDepthReports", (double)depthReportsReceived_);
+		{
+			// Each hold: gap (frames) when taken and FrameAdvantageHold::TraceAfterSeconds later.
+			j.writeString("advHoldTraceColumns", "atSec,gapBefore,localDepth,peerDepth,gapAfter(-99 = not yet)");
+			std::string out;
+			for (const auto &e : advantageHold_.Trace()) {
+				char row[96];
+				snprintf(row, sizeof(row), "%.2f,%.2f,%.2f,%.2f,%.2f;", e.at, e.before, e.localDepth, e.peerDepth, e.measured ? e.after : -99.0);
+				out += row;
+			}
+			j.writeString("advHoldTrace", out);
+		}
+		j.writeFloat("advHoldCount", (double)advantageHold_.Holds());
+		j.writeFloat("advHoldAhead", advantageHold_.Ahead());
+		j.writeFloat("advHoldAheadMax", advantageHold_.AheadMax());
+		j.writeFloat("advHoldAheadAvg", advantageHold_.AheadAverage());
+		// Phase nudge, real game speed and input ledger (2026-12-22).
+		j.writeBool("phaseNudgeEnabled", g_Config.bRollbackPhaseNudge);
+		j.writeFloat("highPingPaceSeconds", highPingPacer_.Seconds());
+		j.writeFloat("highPingPaceMaxFactor", highPingPacer_.MaxFactorSeen());
+		j.writeFloat("phaseNudgeFactor", phaseNudge_.Factor());
+		j.writeFloat("phaseNudgeSeconds", phaseNudge_.NudgedSeconds());
+		j.writeFloat("phaseNudgeStrongSeconds", phaseNudge_.StrongNudgeSeconds());
+		j.writeFloat("phaseGapAvgFrames", phaseNudge_.GapAverage());
+		j.writeFloat("phaseGapOver1Pct", phaseNudge_.OverOnePercent());
+		j.writeFloat("phaseGapOver2Pct", phaseNudge_.OverTwoPercent());
+		{
+			std::string out;
+			for (int16_t v : phaseNudge_.Timeline()) out += std::to_string(v) + ",";
+			j.writeString("phaseAheadX10PerSecond", out);
+		}
+		j.writeFloat("gameSpeedFps", perfEvents_.GameSpeedFps());
+		j.writeFloat("hostDroppedMsSinceLaunch", __DisplayRollbackDroppedMs());
+		const auto cores = RollbackFastCores::GetStats();
+		j.writeString("fastCoresColumns", "mask(0 = not used),errno,liveFramesOnFastCores,liveFramesOnSlowCores,averageMHz,hottestThermalStatus,awakeMs");
+		j.pushArray("fastCores");
+		for (double value : {(double)cores.mask, (double)cores.error, (double)cores.fastFrames, (double)cores.slowFrames,
+			cores.averageMHz, (double)cores.hottest, (double)cores.awakeUs / 1000.0}) j.writeFloat(value);
+		j.pop();
+		j.writeFloat("replayVblanksSinceLaunch", (double)__DisplayRollbackReplayVblanks());
+		j.writeFloat("localInputsRestored", (double)localLedger_.Restored());
+		j.writeString("earlyInputColumns", "sent,sentAtFlip,received,inputsThatArrivedFirst");
+		j.pushArray("earlyInputs");
+		for (u64 value : {earlySent_, earlySentAtFlip_, earlyReceived_, earlyFirst_}) j.writeFloat((double)value);
+		j.pop();
+		j.writeFloat("earlyInputLeadAvgMs", earlyLeads_ ? earlyLeadMs_ / (double)earlyLeads_ : 0.0);  // Sent this long before the flip.
+		j.writeUint("localInputLastRestored", localLedger_.LastRestored());
+		j.writeUint("localRecordsKept", localRecordsKept_);  // Updates whose replayed pad sample differed from the first one.
+		j.writeBool("advSyncApplied", g_Config.bRollbackAdvantageSync);  // v1.0.7: arrival-lateness gauge
+		j.writeBool("advSyncSlowerPeer", advSyncSlowerPeer_);  // narrow balancer active against this peer
+		const auto udpStats = UdpP2P::Global().GetStats();
+		j.writeBool("udpP2pEnabled", g_Config.iRollbackTransport == 0);
+		j.writeBool("udpP2pConnected", udpStats.connected);
+		j.writeBool("udpP2pDirectLan", udpStats.directLan);
+		j.writeBool("udpP2pStunResolved", udpStats.stunResolved);
+		j.writeFloat("udpP2pInputsSent", (double)udpStats.inputsSent);
+		j.writeFloat("udpP2pInputsReceived", (double)udpStats.inputsReceived);
+		j.writeFloat("udpP2pControlsReceived", (double)udpStats.controlsReceived);
 		j.writeFloat("peerCapabilityFps", peerPaceFps_);
 		j.writeFloat("peerCapabilityAgeMs", peerPaceAt_ > 0.0 ? (time_now_d() - peerPaceAt_) * 1000.0 : -1.0);
 		j.writeFloat("localCapabilityFps", __DisplayRollbackCapabilityFps());
@@ -3462,6 +4391,17 @@ private:
 		j.writeInt("netStatsRttMs", stats.pingMs ? (int)*stats.pingMs : -1);
 		j.writeInt("netStatsDelayFrames", stats.delayFrames ? (int)*stats.delayFrames : -1);
 		j.writeInt("netStatsRollbackFrames", (int)stats.rollbackFrames);
+		j.writeInt("netStatsTransport", (int)stats.transport);
+		j.writeInt("netStatsPerfStatus", (int)stats.perfStatus);
+		j.writeBool("localPerfValid", localPerfValid_);
+		j.writeInt("localPerfTier", localPerfTier_);
+		j.writeFloat("localPerfCapFps", localPerfCapFps_);
+		j.writeFloat("localPerfP90WorkMs", localPerfP90WorkMs_);
+		WriteReportDeviceInfo(j);
+		j.writeInt("localPerfUnstablePct", localPerfUnstablePct_);
+		j.writeBool("peerPerfValid", peerPerfValid_);
+		j.writeInt("peerPerfTier", peerPerfTier_);
+		j.writeFloat("peerPerfCapFps", peerPerfCapFps_);
 		j.writeUint("netStatsOverlayCalls", GetRollbackMetrics().OverlayCalls());
 		j.writeUint("netStatsOverlayDrawn", GetRollbackMetrics().OverlayDrawn());
 		j.writeInt("netStatsPosition", g_Config.iRollbackStatsPosition);
@@ -3499,14 +4439,27 @@ private:
 		{
 			const auto track = SaveState::GetPdpRollbackWriteTrackerStats();
 			j.writeBool("ramWriteTrackingEnabled", g_Config.bRollbackWriteTracking);
-			j.writeString("ramWriteTrackerColumns", "attached,attachFailures,intervals,faults,prepares,markerPages,verified,trackedPages,actualPages,missedPages,pageSize,"
+			j.writeString("ramWriteTrackerColumns", "attached,attachFailures,intervals,faults,prepares,markerOpens,verified,trackedPages,actualPages,missedPages,pageSize,"
 				"partialCaptures,fullCaptures,copiedPages,captureRepairs,partialRestores,skippedRestorePages");
 			j.pushArray("ramWriteTracker");
 			for (double value : {track.attached ? 1.0 : 0.0, (double)track.attachFailures, (double)track.intervals, (double)track.faults,
-				(double)track.prepares, (double)track.untrackedWrites, (double)track.verified, (double)track.trackedPages,
+				(double)track.prepares, (double)track.markerOpens, (double)track.verified, (double)track.trackedPages,
 				(double)track.actualPages, (double)track.missedPages, (double)track.pageSize,
 				(double)track.partialCaptures, (double)track.fullCaptures, (double)track.copiedPages, (double)track.captureRepairs,
 				(double)track.partialRestores, (double)track.skippedRestorePages}) j.writeFloat(value);
+			j.pop();
+			// v1.0.7 sampled write-granularity diagnostics (see PdpRollbackWriteTrackerStats).
+			j.writeString("snapshotDiffColumns", "samples,copiedBlocks,diff4K,diff16K,diff32K,vramDiff4K");
+			j.pushArray("snapshotDiff");
+			for (double value : {(double)track.diagSamples, (double)track.diagCopiedBlocks, (double)track.diagDiff4K,
+				(double)track.diagDiff16K, (double)track.diagDiff32K, (double)track.diagVramDiff4K}) j.writeFloat(value);
+			j.pop();
+			j.writeFloat("ramPins", (double)track.pins);
+			j.writeFloat("ramPinnedBlocks", (double)track.pinnedBlocks);
+			j.writeString("vramWriteTrackerColumns", "attached,faults,partialCaptures,capturePages,partialRestores,restorePages,repairs");
+			j.pushArray("vramWriteTracker");
+			for (double value : {track.vramAttached ? 1.0 : 0.0, (double)track.vramFaults, (double)track.vramPartialCaptures,
+				(double)track.vramCapturePages, (double)track.vramPartialRestores, (double)track.vramRestorePages, (double)track.vramRepairs}) j.writeFloat(value);
 			j.pop();
 		}
 		j.writeString("ramCopyPolicyColumns", "revision,bytes,parts,preferOwner,calibrating,ownerSamples,helperSamples,ownerMedianUs,helperMedianUs");
@@ -3558,6 +4511,8 @@ private:
 		j.writeUint("relayMainStallKickFailures", relayMainStall_.Failures());
 		j.writeString("replayGpuColumns", "fbosCreated,texturesDecoded,uploads,blockingReadbacks,readbacks,blockTransfers,drawCalls");
 		j.pushArray("replayGpu"); for (u64 value : replayGpuTotals_) j.writeFloat((double)value); j.pop();
+		RollbackReplayProfiler::SetCorrectionActive(false);
+		RollbackReplayProfiler::WriteReport(j);
 		j.writeString("rollbackRenderTargets", "retained-across-owned-restores");
 		j.writeFloat("predictionWaitPolls", (double)predictionWaitPolls_);
 		j.writeFloat("hostSleeps", (double)hostSleeps_);
@@ -3571,19 +4526,47 @@ private:
 		j.writeString("performanceEventColumns", "hostUs,kind,frame,a,b,durationUs,guestUs");
 		j.writeString("performanceEvents", FormatPerformanceEvents());
 		j.writeString("spikeTimelineColumns", "second,liveFrames,fps100,vps100,corrections,maxDepth,correctionUs,maxCorrectionUs,"
-			"waits,waitUs,maxWaitUs,captureUs,rttMs,jitterMs,simDelayMs,maxPace1000");
+			"waits,waitUs,maxWaitUs,captureUs,rttMs,jitterMs,simDelayMs,maxPace1000,droppedMs,slowCoreFrames");
 		j.writeString("spikeTimeline", FormatSpikeTimeline());
+		WriteFreezeWaits(j);
+	}
+	void WriteFreezeWaits(json::JsonWriter &j) const {
+		// sendQueue: 0 not looked, 1 unknown, 2 empty, 3 pending. Producer/cursor:
+		// a local cursor behind its producer means local input not yet sent.
+		j.writeString("freezeWaitsColumns", "atSec,sequence,durationMs,waits,sleeps,guestMs,"
+			"firstLocalPresent,firstRemotePresent,firstLocalProducer,firstLocalCursor,firstRemoteProducer,"
+			"lastLocalPresent,lastRemotePresent,lastLocalProducer,lastLocalCursor,lastRemoteProducer,"
+			"recoverySends,udpSent,udpReceived,holds,relayRoute,udpConnected,sendQueue,unpacedPolls,"
+			"pollGapMs,unconfirmedMs,confirms,serverSilentMs,pingMs,side");
+		// side: what stopped, as seen from here. If both devices say other-side, the
+		// server between them did.
+		j.writeString("freezeSides", "0 unknown,1 this device,2 this device's connection,3 the other side or the server");
+		j.writeUint("freezeWaitCount", freezeCount_);
+		std::string out;
+		const size_t n = std::min<size_t>(freezeCount_, freezeRecords_.size());
+		for (size_t i = freezeCount_ - n; i < freezeCount_; ++i) {
+			const FreezeRecord &r = freezeRecords_[i % freezeRecords_.size()];
+			char row[400];
+			snprintf(row, sizeof(row), "%.2f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%u;",
+				r.atSec, r.sequence, r.durationMs, r.waits, r.sleeps, r.guestMs,
+				r.first.localPresent, r.first.remotePresent, r.first.localProducer, r.first.localCursor, r.first.remoteProducer,
+				r.last.localPresent, r.last.remotePresent, r.last.localProducer, r.last.localCursor, r.last.remoteProducer,
+				r.recoverySends, r.udpSent, r.udpReceived, r.holds, r.relayRoute, r.udpConnected, r.sendQueue, r.unpacedPolls,
+				r.link.PollGapMs(), r.link.UnconfirmedMs(), r.link.Confirms(), r.link.ServerSilentMs(), r.pingMs, r.side);
+			out += row;
+		}
+		j.writeString("freezeWaits", out);
 	}
 	std::string FormatSpikeTimeline() const {
 		const auto &timeline = perfEvents_.Timeline();
 		std::string out;
 		out.reserve(timeline.Size() * 64);
-		char row[160];
+		char row[192];
 		for (size_t i = 0; i < timeline.Size(); ++i) {
 			const auto &s = timeline.Index(i);
-			snprintf(row, sizeof(row), "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u;", s.second, s.liveFrames, s.fps100, s.vps100,
+			snprintf(row, sizeof(row), "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u;", s.second, s.liveFrames, s.fps100, s.vps100,
 				s.corrections, s.maxDepth, s.correctionUs, s.maxCorrectionUs, s.waits, s.waitUs, s.maxWaitUs, s.captureUs,
-				s.rttMs, s.jitterMs, s.simDelayMs, s.maxPace1000);
+				s.rttMs, s.jitterMs, s.simDelayMs, s.maxPace1000, s.droppedMs, s.slowCoreFrames);
 			out += row;
 		}
 		return out;
@@ -3647,6 +4630,7 @@ private:
 		j.writeFloat("ggpoSaves", (double)stats.saves);
 		j.writeFloat("ggpoLoads", (double)stats.loads);
 		j.writeBool("ggpoFaulted", stats.faulted);
+		WriteInputArrival(j, stats);
 		j.writeUint("continuousLiveReturns", continuousReturns_);
 		j.writeUint("continuousLiteralReferences", continuousReferences_);
 		j.writeString("continuousCorrectionVerification", "normal-play");
@@ -3670,8 +4654,7 @@ private:
 			const auto stats = ggpo_->GetStats();
 			if (stats.frame > 0) {
 				lastRoundLag = {(uint64_t)stats.frame, stats.corrections, stats.replayedFrames, nativePollHostYields_,
-					std::max(1, stats.localDelayFrames),
-					correctionTiming_.count ? correctionTiming_.totalUs / (double)correctionTiming_.count / 1000.0 : 0.0};
+					std::max(1, stats.localDelayFrames)};
 				lastRoundLagAt = time_now_d();
 			}
 		}
@@ -3680,6 +4663,13 @@ private:
 				done_ ? NetcodeStatus::DelayBased : roundRetired_ || roundDrainSequence_ ? NetcodeStatus::RoundTransition :
 				delayConfigReady_ && ggpo_ ? NetcodeStatus::RollbackActive : NetcodeStatus::DelayBased;
 			netcodeStatus.store(status, std::memory_order_relaxed);
+		}
+		// R18: Skip periodic mid-fight JSON disk flushes on ALL tiers during live automatic
+		// gameplay (eliminates 1.0 s/round SAF flash stalls & Windows Defender AV scans),
+		// while still writing full reports at round end, round transition, or any failure.
+		if (automatic_ && !diagnosticPath && !verifyContinuousCorrections_ &&
+			phase_ == "continuous" && !done_ && !failureRequiresStop_ && !roundRetired_ && !roundDrainSequence_) {
+			return;
 		}
 		{
 			float vps = 0, fps = 0, actualFps = 0;
@@ -3721,8 +4711,10 @@ private:
 		j.writeString("phase", phase_); j.writeBool("passed", passed_); j.writeString("error", error_);
 		WriteReportDeviceInfo(j);
 		const auto storage = SaveState::GetPdpRollbackTimelineStats(timeline_);
-		j.writeString("snapshotStorage", storage.ownedFlatStorage ? "owned-flat" : "paged");
+		if (timeline_) lastOwnedFlatStorage_ = storage.ownedFlatStorage;
+		j.writeString("snapshotStorage", (timeline_ ? storage.ownedFlatStorage : lastOwnedFlatStorage_) ? "owned-flat" : "paged");
 		j.writeUint("snapshotCheckpointInterval", continuousCheckpointInterval_);
+		j.writeInt("replayCheckpointStride", continuousReplayCheckpointInterval_);
 		j.writeBool("pruneConfirmedReplayCheckpoints", continuousPruneConfirmedCheckpoints_);
 		j.writeFloat("ggpoSkippedReplayCheckpoints", (double)(ggpo_ ? ggpo_->GetStats().skippedReplayCheckpoints : ggpoStats_.skippedReplayCheckpoints));
 		j.writeUint("predictionWindowFrames", continuousPredictionLimit_);
@@ -3738,8 +4730,9 @@ private:
 		j.pushArray("predictionIngressGraceProbe");
 		for (u64 value : predictionIngressGraceProbe_) j.writeFloat((double)value);
 		j.pop();
-		j.writeUint("predictionCheckpointIngressDeferrals", predictionCheckpointIngressDeferrals_);
-		j.writeString("predictionCheckpointIngressPolicy", automatic_ && !verifyContinuousCorrections_ && UseDemandCheckpoints() && continuousRelayRoute_ ? "already-readable-native-receive-before-demand-save" : "disabled");
+		j.writeUint("predictionCheckpointIngressDeferrals", 0);  // removed 2026-12-22: each cost a game frame
+		j.writeUint("predictionCheckpointIngressSkips", predictionCheckpointIngressSkips_);
+		j.writeString("predictionCheckpointIngressPolicy", automatic_ && !verifyContinuousCorrections_ && UseDemandCheckpoints() && continuousRelayRoute_ ? "count-only-never-hold" : "disabled");
 		j.writeBool("snapshotDemandCheckpoints", UseDemandCheckpoints());
 		j.writeFloat("snapshotRetainedCount", (double)storage.count);
 		j.writeFloat("snapshotRetainedBytes", (double)storage.pageBytes);
@@ -3769,6 +4762,7 @@ private:
 		j.writeString("timelineFailureAtFailure", timelineFailureAtFailure_);
 		j.writeString("checkpointReleaseError", checkpointReleaseError_);
 		j.writeString("transportInvalidationAtFailure", transportInvalidationAtFailure_);
+		j.writeString("divergenceContextAtFailure", divergenceContextAtFailure_);
 		j.writeString("ownedSenderColumns", "owner,sender,receiver,retirements,reconnections");
 		j.pushArray("ownedSender"); for (u64 value : __NetAdhocOwnedRelaySenderStats()) j.writeFloat((double)value); j.pop();
 		j.writeString("transportRetirementColumns", "socket,localPort,pc,roundWireSocket");
@@ -3908,6 +4902,7 @@ private:
 		j.writeBool("wrongPredictionChangedFighter", wrongFighter_);
 		j.writeUint("ggpoCorrections", (u32)ggpoStats_.corrections); j.writeUint("ggpoReplayedFrames", (u32)ggpoStats_.replayedFrames);
 		j.writeInt("addedInputDelayFrames", ggpoStats_.localDelayFrames);
+		WriteInputArrival(j, ggpo_ ? ggpo_->GetStats() : ggpoStats_);
 		WriteHybridFields(j);
 		j.writeBool("nativePacketBridge", correction_);
 		j.writeBool("shadowSimulationInputs", shadow_);
@@ -4008,6 +5003,7 @@ private:
 		j.writeUint("roundTailReceives", roundTailReceives_);
 		j.writeUint("roundDrainPolls", roundDrainPolls_);
 		j.writeUint("roundPostludeWaits", roundPostludeWaits_);
+		j.writeUint("roundPostludeSweeps", roundPostludeSweeps_);
 		j.writeBool("roundDrainConfirmed", roundDrainConfirmed_);
 		j.writeBool("roundDrainPeerAgreed", roundDrainPeerAgreed_);
 		j.writeUint("roundDrainSends", roundDrainSends_); j.writeUint("roundDrainPeerMessages", roundDrainPeerMessages_);
@@ -4183,6 +5179,7 @@ private:
 		j.writeFloat("continuousAdmissionExpectedTicks", (double)admissionFailureMark_.ticks);
 		j.writeFloat("continuousRestoreTicks", (double)continuousRestoreTicks_);
 		j.pushArray("continuousTimedAdmissions"); for (u64 value : timedAdmissions_) j.writeFloat((double)value); j.pop();
+		j.writeFloat("earlyTimedAdmissions", (double)earlyTimedAdmissions_);
 		j.writeString("continuousTimedAdmissionColumns", "sequence,effects,controls,expectedControls,expectedTicks,ticks,samplePosition,sampleTicks,reference");
 		j.pushArray("continuousTimedAdmissionProof");
 		for (u64 i = timedAdmissionProofCount_ > timedAdmissionProof_.size() ? timedAdmissionProofCount_ - timedAdmissionProof_.size() : 0; i < timedAdmissionProofCount_; ++i) {
@@ -4225,6 +5222,9 @@ private:
 		j.writeUint("missingNativeUpdates", missingNativeUpdates_); j.writeUint("waitBypasses", waitBypasses_);
 		j.writeUint("nativeInputsArrivedAfterConsumption", lateNativeInputs_);
 		j.writeUint("consumedWhileRemoteAbsent", consumedWhileRemoteAbsent_);
+		j.writeUint("localInputFrames", localInputFrames_);
+		j.writeUint("localInputActiveFrames", localInputActiveFrames_);
+		j.writeUint("localInputChanges", localInputChanges_);
 		j.writeUint("nativeWaitClamps", nativeWaitClamps_);
 		j.writeUint("transientSequenceWaits", transientSequenceWaits_);
 		j.writeUint("rejectedReadyValue", rejectedReadyValue_); j.writeUint("rejectedNativeReady", rejectedNativeReady_);
@@ -4272,16 +5272,24 @@ private:
 	bool continuousRelayRoute_ = false;
 	bool relayHandshakeVerified_ = false, automaticRoundHandover_ = false;
 	bool relayOriginHeld_ = false, relayOriginalReady_ = false;
+	bool startedFirst_ = false;
+	double startAlignUntil_ = 0.0, startAlignMs_ = 0.0;
+	bool memoryPrepared_ = false;
+	u32 memorySetupSteps_ = 0;
+	double memorySetupMs_ = 0.0, timelineBeginMs_ = 0.0;
+	u32 nativeSampleLead_ = 0;  // GGPORollback::Config::nativeSampleLead of this round
 	u32 relayHoldManager_ = 0, relayHoldSequence_ = 0, relayHoldSlot_ = 0, relayHeldSceneDeferrals_ = 0;
 	SceUID relayHoldThread_ = 0;
 	std::array<u32, 4> relaySceneAnchor_{};
 	std::array<u32, 32> relayHeldRoundGlobals_{}, resetRoundGlobals_{};
 	std::vector<std::array<u32, 12>> roundTransitions_;
 	u32 roundDrainSequence_ = 0, roundDrainPolls_ = 0, roundPostludeWaits_ = 0;
-	u32 roundPostludeSequence_ = 0;
+	u32 roundPostludeSequence_ = 0, roundPostludeSweeps_ = 0;
 	double roundPostludeDeadline_ = 0;
 	SceUID roundDrainThread_ = 0;
 	u64 roundDrainTicks_ = 0;
+	bool roundDrainReplayed_ = false;
+	u32 roundDrainRebases_ = 0;
 	double roundDrainDeadline_ = 0;
 	bool roundDrainConfirmed_ = false;
 	std::array<u32, 32> roundDrainGlobals_{};
@@ -4326,6 +5334,8 @@ private:
 	std::string delayControlPath_;
 	std::string transportInvalidationAtFailure_;
 	std::string timelineFailureAtFailure_, checkpointReleaseError_;
+	// Rollback state when a replay diverged from its recording (diagnosis only).
+	std::string divergenceContextAtFailure_;
 	std::array<u32, 4> transportRetirementAtFailure_{};
 	HostWorkTiming captureTiming_, restoreTiming_, releaseTiming_, fingerprintTiming_, correctionTiming_, referenceTiming_;
 	mutable HostWorkTiming reportTiming_;
@@ -4393,6 +5403,7 @@ private:
 	u32 admissionFailureSequence_ = 0, admissionFailureResult_ = 0;
 	std::array<u64, 2> admissionFailureActual_{}, continuousRestoreMarks_{};
 	std::array<u64, 2> timedAdmissions_{};
+	u64 earlyTimedAdmissions_ = 0;  // Replays admitted just before their last due controller sample.
 	std::array<std::array<u64, 9>, 16> timedAdmissionProof_{};
 	u64 timedAdmissionProofCount_ = 0;
 	u64 admissionFailureTicks_ = 0, continuousRestoreTicks_ = 0, replayAdmissionTraceCount_ = 0;
@@ -4427,11 +5438,10 @@ private:
 	u32 continuousRouteDrains_ = 0, continuousDrainHandoffs_ = 0;
 	NativePollPacer nativePollPacer_;
 	CorrectionIngressBudget correctionIngressBudget_;
-	CorrectionIngressBudget predictionCheckpointIngressBudget_;
 	PredictionIngressGrace predictionIngressGrace_;
 	u32 predictionIngressGraceUnqueuedPolls_ = 0;
 	std::array<u64, 3> predictionIngressGraceProbe_{};
-	u32 predictionCheckpointIngressDeferrals_ = 0;
+	u32 predictionCheckpointIngressSkips_ = 0;
 	u32 correctionIngressDeferrals_ = 0;
 	u32 nativePollHostYields_ = 0, nativePollReplayRebases_ = 0;
 	int relayDelayProposal_ = 1;
@@ -4451,20 +5461,36 @@ private:
 		selectedProfile_ = (int)ToRollbackProfile(g_Config.iRollbackProfile);
 		DelayControllerInputs in;
 		in.profile = (RollbackProfile)selectedProfile_;
-		// A match's first round may not know the opponent's address yet; ping
-		// data from the last 10 minutes still beats guessing (v0.4 played 1F at
-		// 133 ms in a first round). A known, different opponent never reuses it.
-		delayNetUsed_ = (!key || key == netMeterPeer) && now - netMeterAt < 600.0 && netMeter.Valid();
+		// A match's first round has just measured its own ping (StartRelayOneFrame);
+		// it may not know the opponent's address yet.
+		delayNetUsed_ = (!key || key == netMeterPeer) && now - netMeterAt < 600.0 && netMeter.HasSamples();
 		in.netValid = delayNetUsed_;
-		in.rttMs = netMeter.RttMs(); in.jitterMs = netMeter.JitterMs();
-		delayLagUsed_ = now - lastRoundLagAt < 120.0;
+		in.rttMs = netMeter.RttFor(in.profile); in.jitterMs = netMeter.JitterFor(in.profile);
+		const bool udpLive = g_Config.iRollbackTransport == 0 && UdpP2P::Global().IsConnected();
+		// Don't carry over stale previous-round delay/lag if we switched from high-ping relay to fast UDP.
+		const bool networkImprovedDrastically = in.netValid && udpLive && in.rttMs < 35.0 && lastRoundLag.delayFrames >= 3;
+		// An earlier match may have used another server or connection type.
+		delayLagUsed_ = inheritedRound_ && now - lastRoundLagAt < 120.0 && !networkImprovedDrastically;
 		in.lagValid = delayLagUsed_;
 		in.lag = lastRoundLag;
 		in.previousDelay = delayLagUsed_ ? lastRoundLag.delayFrames : 0;
 		const bool peerAnnounced = key && key == delayCapabilityPeer && now - delayCapabilityAt < 120.0;
-		delayMaxAllowed_ = AgreedMaxDelayFrames(LocalMaxDelayFrames(g_Config.bUltraLowLatency), peerAnnounced, delayCapabilityMax);
+		delayMaxAllowed_ = AgreedMaxDelayFrames(LocalMaxDelayFrames(ToRollbackProfile(g_Config.iRollbackProfile)), peerAnnounced, delayCapabilityMax);
 		in.maxFrames = delayMaxAllowed_;
-		return RecommendRelayDelayFrames(in);
+		const int frames = RecommendRelayDelayFrames(in);
+		// Pre-round ~0.5 s (30-frame) device performance assessment (network-wait independent).
+		// Measured only; it no longer changes the delay.
+		int pTier = 0, pUnstable = 0, pSamples = 0;
+		double pCapFps = 60.0, pWorkMs = 0.0;
+		localPerfValid_ = __DisplayGetDevicePerf(&pTier, &pCapFps, &pWorkMs, &pUnstable, &pSamples);
+		localPerfTier_ = localPerfValid_ ? pTier : 0;
+		localPerfCapFps_ = pCapFps;
+		localPerfP90WorkMs_ = pWorkMs;
+		localPerfUnstablePct_ = pUnstable;
+		// v1.0.6.2 behaviour: the delay follows the Rollback Profile only. The v1.0.7
+		// ping table (2F from 40 ms on the relay) overrode the profile; the device
+		// assessment above stays for reports and the statistics overlay.
+		return frames;
 	}
 	void NoteRttSample() {
 		const auto snapshot = GetRollbackMetrics().Read();
@@ -4479,13 +5505,46 @@ private:
 	}
 	Tekken6Rollback::PeerPaceSync paceSync_;
 	Tekken6Rollback::PredictionLeadPacer leadPacer_;
+	Tekken6Rollback::FrameAdvantageSync advantageSync_;
+	Tekken6Rollback::FrameAdvantageHold advantageHold_;
+	Tekken6Rollback::PhaseNudge phaseNudge_;
+	Tekken6Rollback::HighPingPacer highPingPacer_;
+	Tekken6Rollback::LocalInputLedger localLedger_;
+	u32 localRecordsKept_ = 0;
+	u32 earlyNewest_ = 0;
+	u64 earlySent_ = 0, earlySentAtFlip_ = 0, earlyReceived_ = 0, earlyFirst_ = 0;
+	u64 earlyLeads_ = 0;
+	double earlySentTime_ = 0.0, earlyLeadMs_ = 0.0;
+	std::array<FreezeRecord, 64> freezeRecords_{};
+	double droppedMsSeen_ = -1.0;
+	u32 freezeCount_ = 0;
+	FreezeRecord freezeStart_{};
+	bool freezeOpen_ = false, freezeSentQueue_ = false;
 	int continuousReplayCheckpointInterval_ = 0;
 	// Network statistics overlay session (RollbackMetrics); 0 when not published.
 	RollbackMetrics::Session statsSession_ = 0;
 	u32 statsAcceptedSeen_ = 0, statsRemoteProducer_ = 0;
 	void NoteStatsPeerActivity() { if (statsSession_) GetRollbackMetrics().RecordPeerPacket(statsSession_, statsPeer_); }
+	// D6b: the opponent's smoothed rollback depth (same size as PaceReport, own tag).
+	void NoteDepthReport(const uint8_t *bytes, size_t size) {
+		DepthReport report;
+		if (!DepthReport::Decode(bytes, size, &report)) return;
+		peerDepth_ = report.depthX100 / 100.0;
+		peerDepthAt_ = time_now_d();
+		peerDepthValid_ = true;
+		++depthReportsReceived_;
+		NoteStatsPeerActivity();
+	}
 	uint64_t statsPeer_ = 0, pingNonce_ = 0;
 	double pingSendAt_ = 0.0;
+	int ggpoDelay_ = 0;  // The agreed delay ggpo_ was started with.
+	double preProbeStartAt_ = 0.0, preProbeSendAt_ = 0.0, preProbePingAt_ = 0.0;
+	double roundOneRttMs_ = 0.0, roundOneJitterMs_ = 0.0;
+	PreProbeTracker preProbeTracker_;
+	OnlineInbox::ControlPacket preProbeOffer_{};
+	bool preProbeOfferValid_ = false;
+	bool preProbeGotUdpRtt_ = false;
+	mutable bool lastOwnedFlatStorage_ = false;
 	void BeginNetworkStats() {
 		if (statsSession_) return;
 		// A continued round may not rebind its inbox, so its peer can come from
@@ -4498,12 +5557,45 @@ private:
 		statsPeer_ = peer;
 		statsSession_ = GetRollbackMetrics().BeginSession(peer);
 		if (statsSession_) {
+			const auto tr = (g_Config.iRollbackTransport == 0 && UdpP2P::Global().IsConnected()) ? RollbackMetrics::Transport::UDP :
+				__NetAdhocTekkenRelayOverEnet() ? RollbackMetrics::Transport::UDP_RELAY : RollbackMetrics::Transport::TCP;
+			GetRollbackMetrics().SetTransport(statsSession_, tr);
 			GetRollbackMetrics().SetDelayController(statsSession_, selectedProfile_, (uint32_t)std::max(1, relayDelayProposal_));
 			if (netMeter.Valid() && PeerKey() == netMeterPeer)
 				GetRollbackMetrics().SetJitter(statsSession_, (uint32_t)(netMeter.JitterMs() + 0.5));
+			roundStartPerfLatchAt_ = time_now_d() + 0.8;
+			roundPerfLatched_ = false;
+			if (localPerfValid_) {
+				UpdateRoundStartPerfIndicator(time_now_d(), true);
+			}
 		}
 		if (statsSession_) GetRollbackMetrics().SetGameplayActive(statsSession_, true);
 		__NetAdhocResetInputSendTiming();
+	}
+	void UpdateRoundStartPerfIndicator(double now, bool initial = false) {
+		if (!statsSession_) return;
+		if (!initial && (roundPerfLatched_ || now < roundStartPerfLatchAt_)) return;
+		int pTier = 0, pUnstable = 0, pSamples = 0;
+		double pCapFps = 60.0, pWorkMs = 0.0;
+		if (__DisplayGetDevicePerf(&pTier, &pCapFps, &pWorkMs, &pUnstable, &pSamples)) {
+			localPerfValid_ = true;
+			localPerfTier_ = pTier;
+			localPerfCapFps_ = pCapFps;
+			localPerfP90WorkMs_ = pWorkMs;
+			localPerfUnstablePct_ = pUnstable;
+		}
+		const bool localSlow = localPerfValid_ && localPerfTier_ >= 1;
+		const bool peerFresh = peerPerfValid_ && peerPerfAt_ > 0.0 && now - peerPerfAt_ <= 5.0;
+		const bool peerPaceSlow = peerPaceAt_ > 0.0 && now - peerPaceAt_ <= 3.0 && peerPaceFps_ < 57.0;
+		// When fresh clean DevicePerfMessage is available, trust it directly so legacy/noisy
+		// PaceReports cannot falsely show Peer: SLOW / BOTH_SLOW on high-ping fast devices.
+		const bool peerSlow = peerFresh ? (peerPerfTier_ >= 1) : peerPaceSlow;
+		RollbackMetrics::PerfStatus status = RollbackMetrics::PerfStatus::OK;
+		if (localSlow && peerSlow) status = RollbackMetrics::PerfStatus::BOTH_SLOW;
+		else if (localSlow) status = RollbackMetrics::PerfStatus::LOCAL_SLOW;
+		else if (peerSlow) status = RollbackMetrics::PerfStatus::PEER_SLOW;
+		GetRollbackMetrics().SetPerfStatus(statsSession_, status);
+		if (!initial) roundPerfLatched_ = true;
 	}
 	void EndNetworkStats() {
 		if (!statsSession_) return;
@@ -4511,6 +5603,22 @@ private:
 		statsSession_ = 0;
 	}
 	double peerPaceFps_ = 60.0, peerPaceAt_ = 0.0, paceSendAt_ = 0.0;
+	bool peerAdvantageValid_ = false;
+	bool peerDepthValid_ = false;
+	double peerDepth_ = 0.0, peerDepthAt_ = 0.0;
+	uint64_t depthReportsReceived_ = 0, lastDepthReplayedFrames_ = 0;
+	double peerAdvantageFrames_ = 0.0, peerAdvantageAt_ = 0.0;
+	double roundNextAlignUntil_ = 0.0;
+	double udpOfferSendAt_ = 0.0;
+	bool localPerfValid_ = false;
+	int localPerfTier_ = 0, localPerfUnstablePct_ = 0;
+	double localPerfCapFps_ = 60.0, localPerfP90WorkMs_ = 0.0;
+	bool peerPerfValid_ = false;
+	int peerPerfTier_ = 0;
+	bool advSyncSlowerPeer_ = false;
+	double peerPerfCapFps_ = 60.0, peerPerfP90WorkMs_ = 0.0, peerPerfAt_ = 0.0;
+	double roundStartPerfLatchAt_ = 0.0;
+	bool roundPerfLatched_ = false;
 	uint32_t paceReportSequence_ = 0, paceReportsSent_ = 0, paceReportsReceived_ = 0;
 	Tekken6Rollback::RelaySilenceWatchdog relaySilence_;
 	Tekken6Rollback::OpponentGoneWatchdog opponentGone_;
@@ -4565,7 +5673,28 @@ private:
 	std::array<std::array<u8, 0x930>, 2> liveWrongFighters_{};
 	u64 liveHeadTicks_ = 0, liveCorrectionTicks_ = 0, liveCorrectionEffects_ = 0;
 	u32 missingNativeUpdates_ = 0, waitBypasses_ = 0, lateNativeInputs_ = 0, consumedWhileRemoteAbsent_ = 0, nativeWaitClamps_ = 0;
+	u32 localInputFrames_ = 0, localInputActiveFrames_ = 0, localInputChanges_ = 0;
+	// v1.0.7 (2026-12-19) input-arrival diagnostics: where in this side's frame new
+	// remote inputs were taken in (ms after the frame started), and how long relay
+	// packets waited in the inbox before that. 2 ms buckets, the last is 18+ ms.
+	struct MsHistogram {
+		std::array<u32, 10> buckets{};
+		u64 count = 0;
+		double sumMs = 0.0, maxMs = 0.0;
+		void Add(double ms) {
+			if (!(ms >= 0.0)) return;
+			++buckets[std::min<size_t>(buckets.size() - 1, (size_t)(ms / 2.0))];
+			++count; sumMs += ms; maxMs = std::max(maxMs, ms);
+		}
+	};
+	MsHistogram inputTakeInPhase_, relayInboxWait_;
+	// Frame-advantage balancer: GGPO arrival totals at the previous pacing poll.
+	uint64_t paceArrivals_ = 0;
+	int64_t paceArrivalLateSum_ = 0;
+	u32 lastLocalHeld_[2] = {};
+	bool localInputSeen_ = false;
 	u32 rejectedReadyValue_ = 0, rejectedNativeReady_ = 0;
+	u32 offlineCutsBeforeStart_ = 0;
 	u32 transientSequenceWaits_ = 0;
 	std::array<u32, 28> rejectedManager_{};
 	std::array<u32, 2> rejectedFlags_{};
@@ -4646,6 +5775,8 @@ bool NativeSession::CanRearmAfterAbort() const { return impl_->CanRearmAfterAbor
 bool NativeSession::AuthorizesRoundWire(uint64_t token, const std::array<u8, 16> &session, u32 epoch) const {
 	return impl_->AuthorizesRoundWire(token, session, epoch);
 }
+bool NativeSession::PinOutgoingInputs(uint8_t *bytes, size_t size) { return impl_->PinOutgoingInputs(bytes, size); }
+void NativeSession::SendEarlyInputs() { impl_->SendEarlyInputs(); }
 
 static std::unique_ptr<NativeSession> coreExperiment;
 static unsigned coreExperimentGeneration = 0;
@@ -4712,6 +5843,7 @@ void PollCoreExperiment() {
 			report = g_Config.sTekken6RollbackCoreProbe + (generation == 1 ? std::string() : ".session-" + std::to_string(generation) + ".json");
 		}
 		const bool auditOnly = research && g_Config.bTekken6RollbackAuditOnly;
+		RollbackReplayProfiler::ResetRound();
 		coreExperiment = std::make_unique<NativeSession>(report, !auditOnly, true, !auditOnly, !auditOnly, false, !auditOnly, auditOnly, automaticCoreSession);
 	}
 	if (!coreExperiment->BeforeRun()) Core_Stop();
@@ -4725,6 +5857,8 @@ void ResetCoreExperiment() {
 	UpdateRollbackMatchState();  // the game is closing: the player's settings come back now
 }
 bool CoreExperimentReplaying() { return coreExperiment && coreExperiment->Replaying(); }
+void SendEarlyInputs() { if (coreExperiment) coreExperiment->SendEarlyInputs(); }
+bool PinOutgoingInputs(uint8_t *bytes, size_t size) { return coreExperiment && coreExperiment->PinOutgoingInputs(bytes, size); }
 bool OwnsExperimentalCut() {
 	return experimentalCut && Core_IsExecutionBoundary() && coreExperiment &&
 		g_paramSFO.GetDiscID() == "ULUS10466" && Memory::g_MemorySize == 32 * 1024 * 1024 &&

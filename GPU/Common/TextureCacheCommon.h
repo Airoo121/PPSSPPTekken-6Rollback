@@ -377,7 +377,7 @@ public:
 		return !memcmp(texture, incoming + (address - begin), textureBytes);
 	}
 	void BeginRollbackRestore();
-	void InspectRollbackRestoreMemory(const u8 *current, const u8 *incoming, size_t bytes);
+	void InspectRollbackRestoreMemory(const u8 *current, const u8 *incoming, size_t bytes, const uint8_t *mayDiffer = nullptr);
 	bool ClearForRollbackRestore();
 	void CancelRollbackRestore();
 	std::array<u64, 4> RollbackRestoreStats() const { return rollbackRestoreStats_; }

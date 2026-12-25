@@ -47,6 +47,13 @@ public:
 
 	// Called from emulation thread
 	void PushSamples(const s32 *samples, u32 num_samples, float volume);
+	// After a rollback: the corrected audio for the last num_samples pushed.
+	// Rewrites the not-yet-enqueued history, so the next granule overlaps the
+	// queued (predicted) one across the same moment and the window crossfades
+	// them. Returns true when anything changed.
+	// Online rollback: the match is stopped, waiting for the opponent. Audio thread, before Mix.
+	void SetOpponentWait(bool waiting) { opponentWait_.store(waiting, std::memory_order_relaxed); }
+	bool ReplaceRecentSamples(const s32 *samples, u32 num_samples, float volume);
 
 	void GetStats(GranularStats *stats);
 
@@ -100,6 +107,7 @@ private:
 	// These are permitted to grow indefinitely and masked on use.
 	std::atomic<u32> m_queue_head{};
 	std::atomic<u32> m_queue_tail{};
+	std::atomic<bool> opponentWait_{false};
 	std::atomic<bool> m_queue_looping{};
 
 	float m_fade_volume = 1.0;

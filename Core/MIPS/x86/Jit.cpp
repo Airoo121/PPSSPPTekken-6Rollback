@@ -159,7 +159,7 @@ bool Jit::ResetForStateLoad(bool retainBlocks) {
 void Jit::FinishStateLoad() {
 	if (stateLoadRetained_) {
 		const int retained = blocks.RestoreRollbackSources((js.startDefaultPrefix ? 1U : 0U) | (js.hasSetRounding ? 2U : 0U));
-		INFO_LOG(Log::JIT, "Rollback JIT instruction proof retained %d/%d blocks", retained, blocks.GetNumBlocks());
+		VERBOSE_LOG(Log::JIT, "Rollback JIT instruction proof retained %d/%d blocks", retained, blocks.GetNumBlocks());
 		stateLoadRetained_ = false;
 	}
 }

@@ -70,7 +70,9 @@ void RollbackReportScreen::RunAction(Action action) {
 			System_ShowFileInFolder(result_.zip);
 			savedToDownloads_ = true;
 			System_LaunchUrl(LaunchUrlType::EMAIL_ADDRESS, std::string("mailto:") + RollbackReport::REPORT_EMAIL +
-				"?subject=RollbackPSPTekken%20problem%20report%20" + result_.fileName);
+				"?subject=RollbackPSPTekken%20problem%20report%20" + result_.fileName +
+				"&body=What%20happened%3A%0A%0AWhen%20(time%2C%20round)%3A%0A%0AWi-Fi%2C%20mobile%20data%20or%20cable%3A%0A%0A"
+				"Please%20attach%20the%20.zip%20from%20the%20folder%20that%20just%20opened.");
 			break;
 		}
 #endif
@@ -113,8 +115,9 @@ void RollbackReportScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		content->Add(new NoticeView(
 			NoticeLevel::INFO,
 			"Pack rollback match logs into a .zip",
-			std::string("IPs, MACs, nicknames, chat, and save files are removed automatically. Nothing is uploaded by the app.\n"
-				"Send the .zip by email to ") + RollbackReport::REPORT_EMAIL + " or attach it on GitHub.",
+			std::string("IPs, server names, MACs, nicknames and chat are removed automatically. Nothing is uploaded by the app.\n"
+				"Send the .zip by email to ") + RollbackReport::REPORT_EMAIL + ", or attach it on GitHub (everyone can see it there).\n"
+				"If you can, ask your opponent to send their report too.",
 			new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
 
 		if (android) {

@@ -62,6 +62,7 @@
 #include "Core/HLE/ReplaceTables.h"
 #include "Core/HLE/sceDisplay.h"
 #include "Core/HLE/sceKernel.h"
+#include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/HLE/sceSas.h"
@@ -196,7 +197,24 @@ int g_screenshotFailures;
 		return true;
 	}
 
+	static std::atomic<bool> g_rollbackStateSave{false};
+	static std::atomic<bool> g_rollbackStateLoad{false};
+	bool IsRollbackStateSave() { return g_rollbackStateSave.load(std::memory_order_relaxed); }
+	bool IsRollbackStateLoad() { return g_rollbackStateLoad.load(std::memory_order_relaxed); }
+	bool RollbackCompactLayout() {
+		return g_Config.bEnableTekken6Rollback && !g_Config.bTekken6RollbackVerifyCorrections && !g_Config.bTekken6RollbackTerminalProbe;
+	}
+	struct RollbackStateSaveScope {
+		RollbackStateSaveScope() { g_rollbackStateSave.store(true, std::memory_order_relaxed); }
+		~RollbackStateSaveScope() { g_rollbackStateSave.store(false, std::memory_order_relaxed); }
+	};
+	struct RollbackStateLoadScope {
+		RollbackStateLoadScope() { g_rollbackStateLoad.store(true, std::memory_order_relaxed); }
+		~RollbackStateLoadScope() { g_rollbackStateLoad.store(false, std::memory_order_relaxed); }
+	};
+
 	bool CapturePdpRollbackSnapshot(PdpRollbackSnapshotPtr *out, std::string *error) {
+		RollbackStateSaveScope saveScope;
 		AdhocControlLease controlLease;
 		if (!controlLease.Held()) { if (error) *error = "Ad Hoc control worker is busy; checkpoint was not changed"; return false; }
 		if (!out || !PdpSnapshotBoundary(error)) {
@@ -229,6 +247,7 @@ int g_screenshotFailures;
 	}
 
 	bool RestorePdpRollbackSnapshot(const PdpRollbackSnapshotPtr &snapshot, std::string *error) {
+		RollbackStateLoadScope loadScope;
 		AdhocControlLease controlLease;
 		if (!controlLease.Held()) { if (error) *error = "Ad Hoc control worker is busy; checkpoint was not changed"; return false; }
 		if (!snapshot || snapshot->bytes.empty() || !PdpSnapshotBoundary(error) ||
@@ -265,14 +284,15 @@ int g_screenshotFailures;
 
 	class PdpRollbackTimeline {
 	public:
-		struct Frame { AdhocPdpEffectMarkPtr mark; CtrlRollbackMarkPtr controls; AtracRollbackDecoders decoders; SasRollbackState sas; KernelRollbackThreadRuntime runtime; size_t ramOffset = SIZE_MAX; uint32_t trackGeneration = 0, trackSession = 0; };
+		struct Frame { AdhocPdpEffectMarkPtr mark; CtrlRollbackMarkPtr controls; AtracRollbackDecoders decoders; SasRollbackState sas; KernelRollbackThreadRuntime runtime; size_t ramOffset = SIZE_MAX; uint32_t trackGeneration = 0, trackSession = 0, vramGeneration = 0, vramSession = 0; };
 		PdpRollbackTimeline(size_t count, size_t budget, PdpRollbackStorage storage, size_t spareBuffers)
 			: store(count, budget), flatStore(count, budget, spareBuffers), storage(storage), reuseRecoveryBuffer(spareBuffers > 1) {}
 		// Page tracking belongs to one rollback history; never outlive it.
-		~PdpRollbackTimeline() { RollbackWriteTracker::Global().Detach(); }
+		~PdpRollbackTimeline() { RollbackWriteTracker::DetachAll(); }
 		// v1.0.6 phase 2: a flat buffer still holding a tracked checkpoint (whose
 		// RAM image starts at ramOffset) only needs the pages written since.
-		struct BufferStamp { uint32_t session = 0, generation = 0; size_t ramOffset = SIZE_MAX, size = 0; };
+		struct BufferStamp { uint32_t session = 0, generation = 0; size_t ramOffset = SIZE_MAX, size = 0;
+			uint32_t vramSession = 0, vramGeneration = 0; size_t vramOffset = SIZE_MAX; };
 		std::unordered_map<const u8 *, BufferStamp> bufferStamps;
 		// Page protection failed once: full copies for the rest of this match
 		// (no protect/unprotect of all RAM at every checkpoint).
@@ -306,13 +326,14 @@ int g_screenshotFailures;
 		// CompleteHeadRam() fills it in (before a recovery or a root change).
 		bool headRamDeferred = false;  // headBytes' RAM range is not filled yet.
 		bool headRamMerged = false;    // The root restore marked headRamSaved.
+		bool headSkipped = false;      // Normal live rollback skipped recovery_head_capture.
 		size_t headRamOffset = 0, headRamBytes = 0;
 		const u8 *headRamGuest = nullptr;
 		const u8 *headRamRoot = nullptr;
 		RollbackFlatSnapshotStore::ReadLease headRamRootLease;  // Keeps a flat root alive.
 		std::vector<uint8_t> headRamSaved;
 		void ResetHeadRam() {
-			headRamDeferred = headRamMerged = false;
+			headRamDeferred = headRamMerged = headSkipped = false;
 			headRamOffset = headRamBytes = 0;
 			headRamGuest = headRamRoot = nullptr;
 			headRamRootLease.reset();
@@ -385,14 +406,14 @@ int g_screenshotFailures;
 // reused recovery head. Was Android ARM64 only; the PC (one spare) freed buffers
 // in bursts and re-allocated them mid-fight: ~35% of its checkpoints were full
 // 32 MiB copies into fresh memory (checkpoint frames 10.4 ms vs 3.0 normal).
-#if (defined(__ANDROID__) && PPSSPP_ARCH(ARM64)) || (defined(_WIN32) && PPSSPP_ARCH(AMD64))
+// R12 + R17: Enable bounded buffer pool on Android (ARM64 & 32-bit ARM) and Windows x64.
+#if (defined(__ANDROID__) && (PPSSPP_ARCH(ARM64) || PPSSPP_ARCH(ARM))) || (defined(_WIN32) && PPSSPP_ARCH(AMD64))
 #define PDP_ROLLBACK_BUFFER_POOL 1
 #endif
 #ifdef PDP_ROLLBACK_BUFFER_POOL
 	static RollbackFlatSnapshotStore &PdpRoundBufferCache() {
-		// The active timeline takes every buffer at startup, so this bounded
-		// cache is empty during play. It stores no frames, marks or decoders.
-		static thread_local RollbackFlatSnapshotStore cache(4, 160 * 1024 * 1024, 4);
+		// R17: Cache up to 5 buffers (200 MiB) so round transitions never free/re-allocate 80 MiB.
+		static thread_local RollbackFlatSnapshotStore cache(5, 200 * 1024 * 1024, 5);
 		return cache;
 	}
 #endif
@@ -400,6 +421,42 @@ int g_screenshotFailures;
 #ifdef PDP_ROLLBACK_BUFFER_POOL
 		PdpRoundBufferCache().Clear();
 #endif
+	}
+#ifdef PDP_ROLLBACK_BUFFER_POOL
+	// R17: 40 MiB keeps ~38 MiB Tekken 6 snapshots from growing past the 200 MiB budget.
+	constexpr size_t PDP_ROLLBACK_BUFFER_BYTES = 40 * 1024 * 1024;
+	static bool UsesPdpBufferPool() {
+		return Memory::g_MemorySize == 32 * 1024 * 1024 && g_Config.bEnableTekken6Rollback &&
+			!g_Config.bTekken6RollbackVerifyCorrections && g_paramSFO.GetDiscID() == "ULUS10466";
+	}
+	// The first restore of a match also decoded every game function to rehash it
+	// (~28ms on a Vivo, ~1ms once cached). Fill that cache from the RAM a restore
+	// sees: captures save it without replacement hooks or JIT ops, so clear and
+	// restore both exactly as they do.
+	static void PrimePdpFunctionHashes() {
+		if (MIPSAnalyst::FunctionHashSourcesPrimed()) return;
+		auto savedReplacements = SaveAndClearReplacements();
+		std::vector<u32> savedBlocks;
+		if (MIPSComp::jit) savedBlocks = MIPSComp::jit->SaveAndClearEmuHackOps();
+		MIPSAnalyst::PrimeFunctionHashSources();
+		if (MIPSComp::jit) MIPSComp::jit->RestoreSavedEmuHackOps(savedBlocks);
+		RestoreSavedReplacements(savedReplacements);
+	}
+#endif
+	bool PreparePdpRollbackMemoryStep() {
+#ifdef PDP_ROLLBACK_BUFFER_POOL
+		if (!UsesPdpBufferPool()) return true;
+		// A new match has no recycled buffers. Android maps new memory page by page on
+		// first write, so touch them here; BeginPdpRollbackTimeline takes them over.
+		auto &cache = PdpRoundBufferCache();
+		if (cache.SpareCount() < cache.MaxSpareBuffers()) {
+			std::vector<u8> buffer;
+			buffer.resize(PDP_ROLLBACK_BUFFER_BYTES);
+			if (cache.RecycleCaptureBuffer(buffer)) return false;
+		}
+		PrimePdpFunctionHashes();
+#endif
+		return true;
 	}
 	size_t GetPdpRollbackCachedBufferBytes() {
 #ifdef PDP_ROLLBACK_BUFFER_POOL
@@ -475,8 +532,7 @@ int g_screenshotFailures;
 #ifdef PDP_ROLLBACK_BUFFER_POOL
 		// Retain initialized buffers across confirmed-root retirement bursts.
 		// The flat store charges cached and retained capacities to the same budget.
-		if (storage == PdpRollbackStorage::OwnedFlat && Memory::g_MemorySize == 32 * 1024 * 1024 &&
-			g_Config.bEnableTekken6Rollback && !g_Config.bTekken6RollbackVerifyCorrections && g_paramSFO.GetDiscID() == "ULUS10466") {
+		if (storage == PdpRollbackStorage::OwnedFlat && UsesPdpBufferPool()) {
 			spareBuffers = std::min<size_t>(5, maxSnapshots);
 		}
 #endif
@@ -496,35 +552,14 @@ int g_screenshotFailures;
 				timeline->flatStore.RecycleCaptureBuffer(buffer);
 			}
 			timeline->roundRecycledBytes = timeline->flatStore.SpareBytes();
-			// A fresh match (or a round after a failed one) has no recycled
-			// buffers. Android maps new memory page by page on first write, which
-			// doubled the first in-fight capture and restore. Touch the buffers
-			// here, at the held round start, instead.
-			constexpr size_t reserved = 40 * 1024 * 1024;
+			// Whatever PreparePdpRollbackMemoryStep did not do before the round start.
 			while (timeline->flatStore.SpareCount() < timeline->flatStore.MaxSpareBuffers()) {
 				std::vector<u8> buffer;
-				buffer.resize(reserved);
+				buffer.resize(PDP_ROLLBACK_BUFFER_BYTES);
 				if (!timeline->flatStore.RecycleCaptureBuffer(buffer)) break;
 				++timeline->prefaultedBuffers;
 			}
-			if (timeline->spareHeadBytes.capacity() < reserved) {
-				// Stays empty: the restore path treats an empty head as free.
-				timeline->spareHeadBytes.resize(reserved);
-				timeline->spareHeadBytes.clear();
-				++timeline->prefaultedBuffers;
-			}
-			// The first restore of a match also decoded every game function to
-			// rehash it (~28ms on a Vivo, ~1ms once cached). Fill that cache now,
-			// from the RAM a restore sees: captures save it without replacement
-			// hooks or JIT ops, so clear and restore both exactly as they do.
-			if (!MIPSAnalyst::FunctionHashSourcesPrimed()) {
-				auto savedReplacements = SaveAndClearReplacements();
-				std::vector<u32> savedBlocks;
-				if (MIPSComp::jit) savedBlocks = MIPSComp::jit->SaveAndClearEmuHackOps();
-				MIPSAnalyst::PrimeFunctionHashSources();
-				if (MIPSComp::jit) MIPSComp::jit->RestoreSavedEmuHackOps(savedBlocks);
-				RestoreSavedReplacements(savedReplacements);
-			}
+			PrimePdpFunctionHashes();
 		} else ClearPdpRollbackBufferCache();
 #endif
 		*out = std::move(timeline);
@@ -532,6 +567,7 @@ int g_screenshotFailures;
 	}
 
 	static CChunkFileReader::Error SavePdpTimelineState(const PdpRollbackTimelinePtr &timeline, SaveStart &state, std::vector<u8> *bytes) {
+		RollbackStateSaveScope saveScope;
 		const bool reserved = timeline->FlatStorage() && Memory::g_MemorySize == 32 * 1024 * 1024 &&
 			g_Config.bEnableTekken6Rollback && !g_Config.bTekken6RollbackVerifyCorrections &&
 			!g_Config.bTekken6RollbackTerminalProbe && g_paramSFO.GetDiscID() == "ULUS10466";
@@ -548,6 +584,11 @@ int g_screenshotFailures;
 	static std::atomic<u64> g_trackAttachFailures{0}, g_trackVerified{0}, g_trackTrackedPages{0}, g_trackActualPages{0}, g_trackMissedPages{0};
 	static std::atomic<u64> g_trackPartialCaptures{0}, g_trackFullCaptures{0}, g_trackCopiedPages{0}, g_trackCaptureRepairs{0},
 		g_trackPartialRestores{0}, g_trackSkippedRestorePages{0};
+	static std::atomic<u64> g_diagSamples{0}, g_diagCopiedBlocks{0}, g_diagDiff4K{0}, g_diagDiff16K{0}, g_diagDiff32K{0}, g_diagVramDiff4K{0};
+	static u64 g_diagPartialCount = 0;  // CPU owner thread only
+	// v1.0.7 VRAM tracking: partial captures/restores, 4 KiB pages they copied, self-check repairs.
+	static std::atomic<u64> g_vramPartialCaptures{0}, g_vramCapturePages{0}, g_vramPartialRestores{0}, g_vramRestorePages{0}, g_vramRepairs{0};
+	static uint32_t g_restoreVramSession = 0, g_restoreVramGeneration = 0;  // RestoreMaskScope
 	// Restores of a tracked checkpoint: 4 KiB pages that may differ from it. Set
 	// by the CPU owner for one restore; its helper threads read it during it.
 	static const std::vector<uint8_t> *g_restoreMayDiffer = nullptr;
@@ -577,8 +618,13 @@ int g_screenshotFailures;
 #else
 		if (!Memory::base || !Memory::g_MemorySize) return false;
 		const uint8_t *views[4] = {Memory::base + 0x08000000, Memory::base + 0x48000000, Memory::base + 0x88000000, Memory::base + 0xC8000000};
+		// At least 64 KB: the default moved from 16 to 64 KB, but installs that saved the
+		// old value kept 16 KB and took ~2x the write faults (phones, 2026-12 reports).
+		// v1.0.7 (2026-12-21) retest of 16 KB: ~2x the faults and no smaller copy
+		// (1,200 vs 1,063 4 KiB pages per checkpoint): the game rewrites whole
+		// structures with mostly unchanged values, and tracking sees writes, not changes.
 		const size_t pageSize = RollbackWriteTracker::TrackingBlockBytes((size_t)GetMemoryProtectPageSize(),
-			g_Config.iRollbackWriteTrackingBlockKB);
+			std::max(64, g_Config.iRollbackWriteTrackingBlockKB));
 		if (!tracker.Attach(views, 4, Memory::g_MemorySize, pageSize, ProtectRamPages)) {
 			g_trackAttachFailures.fetch_add(1);
 			return false;
@@ -586,17 +632,44 @@ int g_screenshotFailures;
 		return true;
 #endif
 	}
+	static bool ProtectVramPages(void *address, size_t bytes, bool writable) {
+		return ProtectMemoryPages(address, bytes, writable ? (MEM_PROT_READ | MEM_PROT_WRITE) : MEM_PROT_READ);
+	}
+	// v1.0.7: PSP VRAM and its seven mirrors (MemMap views: 0x04000000-0x04600000
+	// and the uncached 0x44000000-0x44600000), tracked like RAM.
+	static bool AttachVramTracker() {
+		auto &tracker = RollbackWriteTracker::Vram();
+		if (tracker.Attached()) return true;
+#ifdef MASKED_PSP_MEMORY
+		return false;
+#else
+		if (!Memory::base) return false;
+		const uint8_t *views[8] = {
+			Memory::base + 0x04000000, Memory::base + 0x04200000, Memory::base + 0x04400000, Memory::base + 0x04600000,
+			Memory::base + 0x44000000, Memory::base + 0x44200000, Memory::base + 0x44400000, Memory::base + 0x44600000};
+		const size_t pageSize = RollbackWriteTracker::TrackingBlockBytes((size_t)GetMemoryProtectPageSize(), 16);
+		return tracker.Attach(views, 8, Memory::VRAM_SIZE, pageSize, ProtectVramPages);
+#endif
+	}
 	PdpRollbackWriteTrackerStats GetPdpRollbackWriteTrackerStats() {
 		const auto &tracker = RollbackWriteTracker::Global();
 		PdpRollbackWriteTrackerStats stats;
 		stats.attached = tracker.Attached();
 		stats.attachFailures = g_trackAttachFailures.load(); stats.intervals = tracker.Intervals(); stats.faults = tracker.Faults();
-		stats.prepares = tracker.Prepares(); stats.untrackedWrites = tracker.MarkerPages();
+		stats.prepares = tracker.Prepares(); stats.markerOpens = tracker.MarkerOpens();
 		stats.verified = g_trackVerified.load(); stats.trackedPages = g_trackTrackedPages.load();
 		stats.actualPages = g_trackActualPages.load(); stats.missedPages = g_trackMissedPages.load(); stats.pageSize = tracker.PageSize();
 		stats.partialCaptures = g_trackPartialCaptures.load(); stats.fullCaptures = g_trackFullCaptures.load();
 		stats.copiedPages = g_trackCopiedPages.load(); stats.captureRepairs = g_trackCaptureRepairs.load();
 		stats.partialRestores = g_trackPartialRestores.load(); stats.skippedRestorePages = g_trackSkippedRestorePages.load();
+		stats.diagSamples = g_diagSamples.load(); stats.diagCopiedBlocks = g_diagCopiedBlocks.load();
+		stats.diagDiff4K = g_diagDiff4K.load(); stats.diagDiff16K = g_diagDiff16K.load(); stats.diagDiff32K = g_diagDiff32K.load();
+		stats.diagVramDiff4K = g_diagVramDiff4K.load();
+		stats.vramAttached = RollbackWriteTracker::Vram().Attached(); stats.vramFaults = RollbackWriteTracker::Vram().Faults();
+		stats.vramPartialCaptures = g_vramPartialCaptures.load(); stats.vramCapturePages = g_vramCapturePages.load();
+		stats.vramPartialRestores = g_vramPartialRestores.load(); stats.vramRestorePages = g_vramRestorePages.load();
+		stats.vramRepairs = g_vramRepairs.load();
+		stats.pins = RollbackWriteTracker::Global().Pins(); stats.pinnedBlocks = RollbackWriteTracker::Global().PinnedBlocks();
 		return stats;
 	}
 	PdpRollbackCaptureDeltaStats GetPdpRollbackCaptureDeltaStats() {
@@ -645,7 +718,15 @@ int g_screenshotFailures;
 			return PdpTimelineError(error, "PDP history capture order or snapshot capacity exceeded");
 		}
 		if (timeline->FlatStorage()) {
-			timeline->flatStore.PrepareCaptureBuffer(&timeline->scratch);
+			// R8: Prefer the spare buffer with the newest write-tracker generation so
+			// incremental capture diffs against the most recent snapshot instead of a stale one.
+			const uint32_t curSession = RollbackWriteTracker::Global().Session();
+			timeline->flatStore.PrepareCaptureBufferRanked(&timeline->scratch, [&](const uint8_t *ptr) -> uint32_t {
+				const auto it = timeline->bufferStamps.find(ptr);
+				if (it != timeline->bufferStamps.end() && it->second.session == curSession)
+					return it->second.generation;
+				return 0;
+			});
 			// Avoid geometric capacity growth when a small kernel-state change
 			// expands an otherwise reusable PSP32 snapshot buffer.
 			if (timeline->scratch.capacity() < 40 * 1024 * 1024) {
@@ -693,7 +774,7 @@ int g_screenshotFailures;
 		// write from here on (any thread) is re-copied by a later checkpoint.
 		const u8 *const bufferData = timeline->scratch.data();
 		const size_t bufferSize = timeline->scratch.size();
-		uint32_t trackGeneration = 0, trackSession = 0;
+		uint32_t trackGeneration = 0, trackSession = 0, vramGeneration = 0, vramSession = 0;
 		double trackProtectUs = -1.0;
 		if (g_Config.bRollbackWriteTracking && timeline->FlatStorage() && !timeline->trackingFailed && AttachRamTracker()) {
 			// Timed (report stage "track_protect"): re-protecting RAM costs one
@@ -706,6 +787,12 @@ int g_screenshotFailures;
 			if (!trackGeneration) {
 				timeline->trackingFailed = true;
 				g_trackAttachFailures.fetch_add(1);
+			}
+			// v1.0.7: VRAM's interval starts here too, before VRAM is copied. A failure
+			// only means full VRAM copies (generation 0), as before.
+			if (trackGeneration && AttachVramTracker()) {
+				vramGeneration = RollbackWriteTracker::Vram().BeginInterval();
+				vramSession = vramGeneration ? RollbackWriteTracker::Vram().Session() : 0;
 			}
 		} else if (g_Config.bRollbackWriteTracking && timeline->FlatStorage() && !timeline->trackingFailed &&
 			!RollbackWriteTracker::Global().Attached()) {
@@ -723,36 +810,132 @@ int g_screenshotFailures;
 		struct FlatCapture {
 			std::vector<u8> &scratch;
 			PdpRollbackTimeline::BufferStamp reuse;
+			bool snapshotSideStrip = false;
+			bool vramSample = false;  // diagnostics: compare the VRAM copy that follows a sampled RAM copy
+			bool vramTracked = false;  // this capture began a VRAM tracking interval
+			size_t vramOffset = SIZE_MAX;
 			size_t ramOffset = SIZE_MAX;
+			// Report stages "capture_ram_copy" / "capture_strip": splits the RAM part of
+			// memory(write) so the copy and the emuhack strip can be measured apart.
+			double ramCopyUs = -1.0, stripUs = -1.0;
 			static bool Copy(void *context, u8 *destination, const u8 *source, size_t bytes) {
 				auto &flat = *static_cast<FlatCapture *>(context);
 				const bool ram = bytes == Memory::g_MemorySize && destination >= flat.scratch.data() &&
 					destination + bytes <= flat.scratch.data() + flat.scratch.size();
-				if (!ram) return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+				if (!ram) {
+					// Diagnostics: VRAM follows RAM at a fixed offset, so after a partial
+					// RAM capture the reused buffer still holds that older checkpoint's VRAM.
+					if (flat.vramSample && bytes == Memory::VRAM_SIZE && destination >= flat.scratch.data() &&
+						destination + bytes <= flat.scratch.data() + flat.scratch.size()) {
+						u64 differ = 0;
+						for (size_t at = 0; at < bytes; at += 4096)
+							if (memcmp(destination + at, source + at, 4096) != 0) ++differ;
+						g_diagVramDiff4K.fetch_add(differ);
+					}
+					flat.vramSample = false;
+					if (bytes != Memory::VRAM_SIZE || destination < flat.scratch.data() || destination + bytes > flat.scratch.data() + flat.scratch.size())
+						return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					// v1.0.7: VRAM, like RAM: only the blocks written since this reused
+					// buffer's checkpoint. VRAM is not stripped (no JIT code lives there).
+					flat.vramOffset = destination - flat.scratch.data();
+					const auto &vram = RollbackWriteTracker::Vram();
+					if (!flat.vramTracked || !flat.reuse.vramGeneration || flat.reuse.vramOffset != flat.vramOffset ||
+						flat.reuse.vramSession != vram.Session() || !vram.Attached() || vram.Bytes() != bytes)
+						return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					const size_t vramPage = vram.PageSize();
+					u64 vramCopied = 0;
+					for (size_t index = 0; index < vram.Pages(); ++index) {
+						if (!vram.Changed(index, flat.reuse.vramGeneration)) continue;
+						memcpy(destination + index * vramPage, source + index * vramPage, vramPage);
+						++vramCopied;
+					}
+					g_vramPartialCaptures.fetch_add(1); g_vramCapturePages.fetch_add(vramCopied * (vramPage / 4096));
+					if (g_Config.bRollbackMeasureDirtyPages && memcmp(destination, source, bytes) != 0) {
+						// Self-check (testing): a missed VRAM page is repaired, never kept.
+						g_vramRepairs.fetch_add(1);
+						return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					}
+					return true;
+				}
 				flat.ramOffset = destination - flat.scratch.data();
 				const auto &tracker = RollbackWriteTracker::Global();
+				const double copyStarted = time_now_d();
+				// copiedRuns: the RAM byte ranges this checkpoint copied (partial
+				// capture), or null for a full copy. v1.0.7: JIT tags are stripped
+				// only there; the rest of a reused buffer was stripped when it was
+				// copied and RAM there has not been written since (tags included:
+				// marker writes are tracked, RollbackWriteTracker).
+				auto stripSnapshot = [&](const std::vector<std::pair<size_t, size_t>> *copiedRuns) {
+					const double stripStarted = time_now_d();
+					flat.ramCopyUs = (stripStarted - copyStarted) * 1000000.0;
+					if (!flat.snapshotSideStrip) return;
+					if (MIPSComp::jit && MIPSComp::jit->GetBlockCache()) {
+						if (copiedRuns && copiedRuns->size() <= 512)
+							MIPSComp::jit->GetBlockCache()->StripEmuHackOpsInBuffer(destination, bytes, *copiedRuns);
+						else
+							MIPSComp::jit->GetBlockCache()->StripEmuHackOpsInBuffer(destination, bytes);
+					}
+					StripReplacedInstructionsInBuffer(destination, bytes);
+					flat.stripUs = (time_now_d() - stripStarted) * 1000000.0;
+				};
 				if (!flat.reuse.generation || flat.reuse.ramOffset != flat.ramOffset || tracker.Bytes() != bytes) {
 					g_trackFullCaptures.fetch_add(1);
-					return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					const bool ok = CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					if (ok) stripSnapshot(nullptr);
+					return ok;
 				}
 				const size_t page = tracker.PageSize();
 				u64 copied = 0;
+				static thread_local std::vector<std::pair<size_t, size_t>> copiedRuns;
+				copiedRuns.clear();
+				// Diagnostics, every 8th partial capture: which pieces of each copied
+				// block really differ from the reused (older) checkpoint.
+				const bool sample = page >= 32768 && page % 32768 == 0 && (++g_diagPartialCount % 8) == 0;
+				u64 diff4 = 0, diff16 = 0, diff32 = 0, sampledBlocks = 0;
 				for (size_t index = 0; index < tracker.Pages(); ++index) {
 					if (!tracker.Changed(index, flat.reuse.generation)) continue;
+					if (sample) {
+						++sampledBlocks;
+						bool piece16 = false, piece32 = false;
+						for (size_t sub = 0; sub < page; sub += 4096) {
+							if (sub % 16384 == 0) { diff16 += piece16; piece16 = false; }
+							if (sub % 32768 == 0) { diff32 += piece32; piece32 = false; }
+							if (memcmp(destination + index * page + sub, source + index * page + sub, 4096) != 0) {
+								++diff4; piece16 = piece32 = true;
+							}
+						}
+						diff16 += piece16; diff32 += piece32;
+					}
 					memcpy(destination + index * page, source + index * page, page);
 					++copied;
+					if (!copiedRuns.empty() && copiedRuns.back().second == index * page) copiedRuns.back().second += page;
+					else copiedRuns.emplace_back(index * page, (index + 1) * page);
 				}
 				g_trackPartialCaptures.fetch_add(1); g_trackCopiedPages.fetch_add(copied * (page / 4096));
+				if (sample) {
+					g_diagSamples.fetch_add(1); g_diagCopiedBlocks.fetch_add(sampledBlocks);
+					g_diagDiff4K.fetch_add(diff4); g_diagDiff16K.fetch_add(diff16); g_diagDiff32K.fetch_add(diff32);
+					flat.vramSample = true;
+				}
 				if (g_Config.bRollbackMeasureDirtyPages && memcmp(destination, source, bytes) != 0) {
 					// Self-check (testing): a missed page is repaired, never kept.
 					g_trackCaptureRepairs.fetch_add(1);
-					return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					const bool ok = CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					if (ok) stripSnapshot(nullptr);
+					return ok;
 				}
+				stripSnapshot(&copiedRuns);
 				return true;
 			}
-		} flatCapture{timeline->scratch, reuse};
+		} flatCapture{timeline->scratch, reuse, timeline->FlatStorage() && !g_Config.bRollbackMeasureDirtyPages};
+		flatCapture.vramTracked = vramGeneration != 0;
 		const Memory::StateMemoryCopy flatCopy{&flatCapture, FlatCapture::Copy};
 		state.memoryCopy = timeline->FlatStorage() ? &flatCopy : &copy;
+		// R3: Strip BOTH JIT EMUHACKs and HLE replacements inside the snapshot buffer only,
+		// avoiding live RAM mutation (2.77 ms) and permanent MarkerWrite32 on static .text pages.
+		if (flatCapture.snapshotSideStrip) {
+			state.keepJitMarkers = true;
+		}
 		// Both policies capture RAM while JIT patches are cleared. Flat snapshots
 		// require complete bytes; only the paged policy may retain copy proofs.
 		const auto saved = SavePdpTimelineState(timeline, state, &timeline->scratch);
@@ -760,6 +943,10 @@ int g_screenshotFailures;
 			timeline->AddCaptureTiming(stage.name, stage.mode, stage.milliseconds * 1000.0);
 		if (trackProtectUs >= 0.0)
 			timeline->AddCaptureTiming("track_protect", PointerWrap::MODE_NOOP, trackProtectUs);
+		if (flatCapture.ramCopyUs >= 0.0)
+			timeline->AddCaptureTiming("capture_ram_copy", PointerWrap::MODE_NOOP, flatCapture.ramCopyUs);
+		if (flatCapture.stripUs >= 0.0)
+			timeline->AddCaptureTiming("capture_strip", PointerWrap::MODE_NOOP, flatCapture.stripUs);
 		double started = time_now_d();
 		const bool decoders = saved == CChunkFileReader::ERROR_NONE && __AtracCaptureRollbackDecoders(&frame.decoders);
 		timeline->AddCaptureTiming("atrac_clone", PointerWrap::MODE_NOOP, (time_now_d() - started) * 1000000.0);
@@ -780,12 +967,15 @@ int g_screenshotFailures;
 		frame.ramOffset = flatCapture.ramOffset;
 		frame.trackGeneration = trackGeneration;
 		frame.trackSession = trackSession;
+		frame.vramGeneration = flatCapture.vramOffset != SIZE_MAX ? vramGeneration : 0;
+		frame.vramSession = frame.vramGeneration ? vramSession : 0;
 		if (trackGeneration && frame.ramOffset != SIZE_MAX && RollbackWriteTracker::Global().Session() == trackSession) {
 			// The stored frame keeps this buffer; once released and reused, the
 			// next checkpoint copies only what was written after this one.
 			const auto lease = timeline->flatStore.ReadFrame(captureID);
 			if (lease && lease->data() == bufferData)
-				timeline->bufferStamps[bufferData] = {trackSession, trackGeneration, frame.ramOffset, lease->size()};
+				timeline->bufferStamps[bufferData] = {trackSession, trackGeneration, frame.ramOffset, lease->size(),
+					frame.vramSession, frame.vramGeneration, frame.vramGeneration ? flatCapture.vramOffset : SIZE_MAX};
 		}
 		if (g_Config.bRollbackMeasureDirtyPages && timeline->FlatStorage() && timeline->captured)
 			MeasureCaptureDelta(*timeline, captureID, frame.ramOffset);
@@ -795,40 +985,53 @@ int g_screenshotFailures;
 		return true;
 	}
 
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
 	static RollbackMemoryCopyPolicy &PdpTimelineCopyPolicy() {
-		// Emulation-owner lifetime, retained across rounds. Every sample comes
-		// from a required 32MiB copy; no warmup copy or guest state is synthesized.
+		// R5: Enable measured owner-vs-helper copy policy on all platforms (Android big.LITTLE + Windows).
 		static thread_local RollbackMemoryCopyPolicy policy;
 		return policy;
 	}
-#endif
 	PdpRollbackMemoryCopyStats GetPdpRollbackMemoryCopyStats() {
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
 		const auto stats = PdpTimelineCopyPolicy().GetStats();
 		return {stats.bytes, stats.parts, stats.revision, stats.ownerSamples, stats.helperSamples,
 			stats.ownerMedianUs, stats.helperMedianUs, stats.preferred == RollbackMemoryCopyPolicy::Mode::Owner, stats.calibrating};
-#else
-		return {};
-#endif
 	}
 	static bool CopyPdpTimelineMemory(void *context, u8 *destination, const u8 *source, size_t bytes) {
-		if (context) static_cast<TextureCacheCommon *>(context)->InspectRollbackRestoreMemory(destination, source, bytes);
+		if (context) static_cast<TextureCacheCommon *>(context)->InspectRollbackRestoreMemory(destination, source, bytes,
+			g_restoreMayDiffer && bytes == Memory::g_MemorySize && g_restoreMayDiffer->size() * 4096 >= bytes ? g_restoreMayDiffer->data() : nullptr);
+		// v1.0.7: restoring tracked VRAM rewrites only the blocks written since the
+		// target checkpoint; every other block still holds that checkpoint's bytes.
+		if (bytes == Memory::VRAM_SIZE && g_restoreVramGeneration && destination == Memory::GetPointerUnchecked(PSP_GetVidMemBase())) {
+			auto &vram = RollbackWriteTracker::Vram();
+			if (vram.Armed() && vram.Session() == g_restoreVramSession && vram.Bytes() == bytes) {
+				const size_t page = vram.PageSize();
+				u64 restored = 0;
+				for (size_t index = 0; index < vram.Pages(); ++index) {
+					if (!vram.Changed(index, g_restoreVramGeneration)) continue;
+					vram.PrepareHostWrite(destination + index * page, page);  // open it without a fault; marks it written
+					memcpy(destination + index * page, source + index * page, page);
+					++restored;
+				}
+				g_vramPartialRestores.fetch_add(1); g_vramRestorePages.fetch_add(restored * (page / 4096));
+				if (g_Config.bRollbackMeasureDirtyPages && memcmp(destination, source, bytes) != 0) {
+					g_vramRepairs.fetch_add(1);  // self-check: never keep a missed page
+					vram.PrepareHostWrite(destination, bytes);
+					memcpy(destination, source, bytes);
+				}
+				return true;
+			}
+		}
 		if (bytes < 4 * 1024 * 1024 || !g_threadManager.IsInitialized() || g_threadManager.GetNumLooperThreads() < 2) {
 			memcpy(destination, source, bytes);
 			return true;
 		}
-		int parts = 2;
+		int parts = std::min(4, g_threadManager.GetNumLooperThreads() + 1);
 		RollbackMemoryCopyPolicy *policy = nullptr;
 		auto mode = RollbackMemoryCopyPolicy::Mode::Helpers;
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
-		parts = std::min(4, g_threadManager.GetNumLooperThreads() + 1);
 		if (bytes == 32 * 1024 * 1024 && Memory::g_MemorySize == bytes &&
 			g_Config.bEnableTekken6Rollback && g_paramSFO.GetDiscID() == "ULUS10466") {
 			policy = &PdpTimelineCopyPolicy();
 			mode = policy->Choose(bytes, parts);
 		}
-#endif
 		const double started = policy ? time_now_d() : 0;
 		if (mode == RollbackMemoryCopyPolicy::Mode::Owner) {
 			memcpy(destination, source, bytes);
@@ -842,11 +1045,8 @@ int g_screenshotFailures;
 			memcpy(destination + offset, source + offset, count);
 			completed.fetch_or(1U << index, std::memory_order_relaxed);
 		};
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
+		// R5: Always use RunParallelWithCaller so 2-3 core CPUs never overflow compute slices onto PoolW IO 0.
 		auto *counter = RunParallelWithCaller(&g_threadManager, copy, parts);
-#else
-		auto *counter = RunParallel(&g_threadManager, copy, parts);
-#endif
 		if (counter) counter->WaitAndRelease();
 		const bool copied = completed.load(std::memory_order_relaxed) == (1U << parts) - 1;
 		if (policy && copied) policy->Observe(mode, (time_now_d() - started) * 1000000.0);
@@ -857,15 +1057,15 @@ int g_screenshotFailures;
 	// Rollback restore of PSP RAM: only blocks that differ are written (see
 	// RollbackRestoreCopy.h). Byte-for-byte the same result as a full copy.
 	static std::atomic<u64> g_restoreCount{0}, g_restoreBytes{0}, g_restoreChangedBytes{0}, g_restoreTotalUs{0};
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
 	static RollbackMemoryCopyPolicy &PdpRestoreCopyPolicy() {
 		// Separate from the capture copy: compare-and-copy has its own timing.
 		static thread_local RollbackMemoryCopyPolicy policy;
 		return policy;
 	}
-#endif
 	static bool CopyPdpTimelineRestoreMemory(void *context, u8 *destination, const u8 *source, size_t bytes) {
-		if (context) static_cast<TextureCacheCommon *>(context)->InspectRollbackRestoreMemory(destination, source, bytes);
+		const uint8_t *mayDiffer = g_restoreMayDiffer && bytes == Memory::g_MemorySize &&
+			g_restoreMayDiffer->size() * 4096 >= bytes ? g_restoreMayDiffer->data() : nullptr;
+		if (context) static_cast<TextureCacheCommon *>(context)->InspectRollbackRestoreMemory(destination, source, bytes, mayDiffer);
 		const double started = time_now_d();
 		const size_t blocks = RollbackRestoreCopy::BlockCount(bytes);
 		std::atomic<u64> changed{0};
@@ -873,19 +1073,14 @@ int g_screenshotFailures;
 		auto mode = RollbackMemoryCopyPolicy::Mode::Owner;
 		RollbackMemoryCopyPolicy *policy = nullptr;
 		if (bytes >= 4 * 1024 * 1024 && g_threadManager.IsInitialized() && g_threadManager.GetNumLooperThreads() >= 2) {
-			parts = 2;
-			mode = RollbackMemoryCopyPolicy::Mode::Helpers;
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
 			parts = std::min(4, g_threadManager.GetNumLooperThreads() + 1);
 			policy = &PdpRestoreCopyPolicy();
 			mode = policy->Choose(bytes, parts);
-#endif
 		}
 		auto run = [&](int index, int total) {
 			const size_t first = blocks * index / total, end = blocks * (index + 1) / total;
 			changed.fetch_add(RollbackRestoreCopy::CopyChangedBlocks(destination, source, bytes, first, end,
-				g_restoreMayDiffer && bytes == Memory::g_MemorySize && RollbackRestoreCopy::BLOCK_BYTES == 4096 &&
-				g_restoreMayDiffer->size() * 4096 >= bytes ? g_restoreMayDiffer->data() : nullptr), std::memory_order_relaxed);
+				RollbackRestoreCopy::BLOCK_BYTES == 4096 ? mayDiffer : nullptr), std::memory_order_relaxed);
 		};
 		if (mode == RollbackMemoryCopyPolicy::Mode::Owner || parts < 2) {
 			run(0, 1);
@@ -895,11 +1090,7 @@ int g_screenshotFailures;
 				run(index, total);
 				completed.fetch_or(1U << index, std::memory_order_relaxed);
 			};
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
 			auto *counter = RunParallelWithCaller(&g_threadManager, job, parts);
-#else
-			auto *counter = RunParallel(&g_threadManager, job, parts);
-#endif
 			if (counter) counter->WaitAndRelease();
 			// Any slice that did not run (no worker) is done here; finished slices
 			// are never repeated.
@@ -928,21 +1119,48 @@ int g_screenshotFailures;
 		static bool Copy(void *context, u8 *destination, const u8 *source, size_t bytes) {
 			auto &merge = *static_cast<MergedHeadRestore *>(context);
 			auto &t = merge.timeline;
-			const bool ram = t.headRamDeferred && !t.headRamMerged && destination == t.headRamGuest &&
-				bytes == t.headRamBytes && t.headRamOffset + bytes <= t.headBytes.size();
+			const bool ram = !t.headRamMerged && (
+				(t.headRamDeferred && destination == t.headRamGuest && bytes == t.headRamBytes && t.headRamOffset + bytes <= t.headBytes.size()) ||
+				(t.headSkipped && bytes >= 4 * 1024 * 1024 && bytes == Memory::g_MemorySize && destination == Memory::GetPointerUnchecked(PSP_GetKernelMemoryBase())));
 			if (!ram) {
 				// Never overwrite RAM the deferred head still needs.
 				if (t.headRamDeferred && !t.headRamMerged && bytes == t.headRamBytes && !t.CompleteHeadRam()) return false;
 				return CopyPdpTimelineMemory(merge.textures, destination, source, bytes);
 			}
 			const double started = time_now_d();
-			if (merge.textures) merge.textures->InspectRollbackRestoreMemory(destination, source, bytes);
+			const uint8_t *mayDiffer = g_restoreMayDiffer && g_restoreMayDiffer->size() * 4096 >= bytes ? g_restoreMayDiffer->data() : nullptr;
+			if (merge.textures) merge.textures->InspectRollbackRestoreMemory(destination, source, bytes, mayDiffer);
+			// R5: Pre-open dirty destination pages via PrepareHostWrite BEFORE parallel memcpy so
+			// MergedHeadRestore never triggers a multi-threaded SIGSEGV/VirtualProtect fault storm
+			// while still safely bumping generations_[page] for incremental capture correctness.
+			if (RollbackWriteTracker::Global().Armed()) {
+				if (mayDiffer) {
+					const size_t numPages = bytes / 4096;
+					size_t runStart = SIZE_MAX;
+					for (size_t p = 0; p <= numPages; ++p) {
+						const bool dirty = p < numPages && mayDiffer[p] != 0;
+						if (dirty && runStart == SIZE_MAX) runStart = p;
+						else if (!dirty && runStart != SIZE_MAX) {
+							RollbackWriteTracker::PrepareHostWrite(destination + runStart * 4096, (p - runStart) * 4096);
+							runStart = SIZE_MAX;
+						}
+					}
+				} else {
+					RollbackWriteTracker::PrepareHostWrite(destination, bytes);
+				}
+			}
 			const size_t blocks = RollbackHeadDelta::BlockCount(bytes);
 			t.headRamSaved.assign(blocks, 0);
-			u8 *head = t.headBytes.data() + t.headRamOffset;
+			u8 *head = t.headSkipped ? nullptr : (t.headBytes.data() + t.headRamOffset);
 			int parts = 1;
-			if (bytes >= 4 * 1024 * 1024 && g_threadManager.IsInitialized() && g_threadManager.GetNumLooperThreads() >= 2)
+			RollbackMemoryCopyPolicy *policy = nullptr;
+			auto mode = RollbackMemoryCopyPolicy::Mode::Owner;
+			if (bytes >= 4 * 1024 * 1024 && g_threadManager.IsInitialized() && g_threadManager.GetNumLooperThreads() >= 2) {
 				parts = std::min(4, g_threadManager.GetNumLooperThreads() + 1);
+				policy = &PdpRestoreCopyPolicy();
+				mode = policy->Choose(bytes, parts);
+				if (mode == RollbackMemoryCopyPolicy::Mode::Owner) parts = 1;
+			}
 			std::atomic<unsigned> completed{0};
 			std::atomic<size_t> rewritten{0}, emuhackDiffs{0};
 			// v1.0.6 kept-code restore (Core/RollbackRestoreSkip.h): code blocks
@@ -953,17 +1171,12 @@ int g_screenshotFailures;
 				const size_t first = blocks * index / total, end = blocks * (index + 1) / total;
 				size_t partEmuhacks = 0;
 				rewritten.fetch_add(RollbackHeadDelta::RestoreBlocks(destination, source, head, t.headRamSaved.data(), bytes, first, end,
-					g_restoreMayDiffer && g_restoreMayDiffer->size() * 4096 >= bytes ? g_restoreMayDiffer->data() : nullptr,
-					keepCode, &partEmuhacks), std::memory_order_relaxed);
+					mayDiffer, keepCode, &partEmuhacks), std::memory_order_relaxed);
 				emuhackDiffs.fetch_add(partEmuhacks, std::memory_order_relaxed);
 				completed.fetch_or(1U << index, std::memory_order_relaxed);
 			};
 			if (parts > 1) {
-#if defined(__ANDROID__) && PPSSPP_ARCH(ARM64)
 				auto *counter = RunParallelWithCaller(&g_threadManager, run, parts);
-#else
-				auto *counter = RunParallel(&g_threadManager, run, parts);
-#endif
 				if (counter) counter->WaitAndRelease();
 			}
 			// A range that never ran (or no workers) is done here; ranges that ran
@@ -971,6 +1184,7 @@ int g_screenshotFailures;
 			for (int index = 0; index < parts; ++index) {
 				if (!(completed.load(std::memory_order_relaxed) & (1U << index))) run(index, parts);
 			}
+			if (policy) policy->Observe(mode, (time_now_d() - started) * 1000000.0);
 			if (keepCode) {
 				size_t keptBlocks = 0;
 				for (uint8_t mark : t.headRamSaved) keptBlocks += mark == RollbackHeadDelta::KEPT_EMUHACK_ONLY ? 1 : 0;
@@ -1013,12 +1227,14 @@ int g_screenshotFailures;
 	// Sets the "may differ" page mask for the restore loops while in scope.
 	struct RestoreMaskScope {
 		std::vector<uint8_t> mask;
-		RestoreMaskScope(uint32_t session, uint32_t generation) {
+		RestoreMaskScope(uint32_t session, uint32_t generation, uint32_t vramSession = 0, uint32_t vramGeneration = 0) {
 			if (BuildRestoreMask(session, generation, Memory::g_MemorySize, &mask)) g_restoreMayDiffer = &mask;
+			g_restoreVramSession = vramSession; g_restoreVramGeneration = vramGeneration;
 		}
-		~RestoreMaskScope() { g_restoreMayDiffer = nullptr; }
+		~RestoreMaskScope() { g_restoreMayDiffer = nullptr; g_restoreVramSession = g_restoreVramGeneration = 0; }
 	};
 	static bool LoadPdpTimelineState(const PdpRollbackTimelinePtr &timeline, const std::vector<u8> &bytes, std::string *error, bool retainJitCode = false, bool mergeHead = false) {
+		RollbackStateLoadScope loadScope;
 		SaveStart state;
 		state.pdpWindow = timeline->window.get();
 		state.retainJitCode = retainJitCode && g_Config.bEnableTekken6Rollback;
@@ -1034,7 +1250,7 @@ int g_screenshotFailures;
 		const Memory::StateMemoryCopy restoreCopy{textures, CopyPdpTimelineRestoreMemory};
 		MergedHeadRestore merged{*timeline, textures};
 		const Memory::StateMemoryCopy mergedCopy{&merged, MergedHeadRestore::Copy};
-		state.memoryCopy = mergeHead && timeline->headRamDeferred ? &mergedCopy : &restoreCopy;
+		state.memoryCopy = mergeHead && (timeline->headRamDeferred || timeline->headSkipped) ? &mergedCopy : &restoreCopy;
 		std::vector<RestoreStageTiming> stages;
 		state.timings = &stages;
 		// MODE_READ does not modify the serialized image, including borrowed roots.
@@ -1058,64 +1274,76 @@ int g_screenshotFailures;
 		}
 		timeline->AddCaptureTiming(timeline->FlatStorage() ? "root_borrow" : "root_materialize", PointerWrap::MODE_NOOP,
 			(time_now_d() - rootStarted) * 1000000.0);
-		const double headStarted = time_now_d();
-		// Keep initialized bytes when reusing the previous recovery head.
-		if (timeline->headBytes.empty()) {
-			timeline->headBytes.swap(timeline->spareHeadBytes);
-			// Keep a prepared spare head; replacing it freed 40MiB mid-correction.
-			if (timeline->reuseRecoveryBuffer && timeline->headBytes.capacity() < 40 * 1024 * 1024)
-				timeline->flatStore.PrepareCaptureBuffer(&timeline->headBytes);
-		}
-		if (timeline->reuseRecoveryBuffer && timeline->headBytes.capacity() < 40 * 1024 * 1024) {
-			// PSP32 state can grow slightly as kernel objects change. Reserve room
-			// before resize instead of copying a full head into a doubled allocation.
-			timeline->headBytes.reserve(40 * 1024 * 1024);
-		}
-		timeline->AddCaptureTiming("recovery_head_buffer_prepare", PointerWrap::MODE_NOOP, (time_now_d() - headStarted) * 1000000.0);
+		const bool skipRecoveryHead = g_Config.bEnableTekken6Rollback && g_Config.bRollbackEndMatchOnFailure &&
+			!g_Config.bTekken6RollbackVerifyCorrections && !g_Config.bTekken6RollbackTerminalProbe;
 		timeline->controllerReplayHeadTicks = boundedFutureControllerSample ? CoreTiming::GetTicks(currentMIPS) : 0;
 		const u64 effectHead = __NetAdhocPdpEffectPosition(timeline->window);
-		SaveStart head;
-		head.pdpWindow = timeline->window.get();
-		// The main RAM range is filled in by the merged restore (and completed
-		// only if a recovery needs it); everything else is copied as before.
-		struct HeadCapture {
-			PdpRollbackTimeline &timeline;
-			static bool Copy(void *context, u8 *destination, const u8 *source, size_t bytes) {
-				auto &t = static_cast<HeadCapture *>(context)->timeline;
-				const uintptr_t begin = (uintptr_t)t.headBytes.data(), address = (uintptr_t)destination;
-				const bool ram = !t.headRamDeferred && bytes >= 4 * 1024 * 1024 && bytes == Memory::g_MemorySize &&
-					source == Memory::GetPointerUnchecked(PSP_GetKernelMemoryBase()) &&
-					address >= begin && address - begin + bytes <= t.headBytes.capacity();
-				if (!ram) return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
-				t.headRamDeferred = true;
-				t.headRamOffset = address - begin;
-				t.headRamBytes = bytes;
-				t.headRamGuest = source;
-				return true;
-			}
-		} headCapture{*timeline};
-		const Memory::StateMemoryCopy headCopy{&headCapture, HeadCapture::Copy};
 		timeline->ResetHeadRam();
-		head.memoryCopy = g_Config.bEnableTekken6Rollback ? &headCopy : &pdpTimelineMemoryCopy;
-		// Deferred head RAM: no JIT marker clear/restore (see SaveStart). Verification
-		// modes keep the old path, so their images stay comparable.
-		head.keepJitMarkers = g_Config.bEnableTekken6Rollback && !g_Config.bTekken6RollbackVerifyCorrections &&
-			!g_Config.bTekken6RollbackTerminalProbe;
-		timeline->ForgetBuffer(timeline->headBytes);  // Head contents are not a checkpoint.
-		const auto headSaved = SavePdpTimelineState(timeline, head, &timeline->headBytes);
-		// The deferred range must lie inside the saved image, or there is no head.
-		const bool headRangeValid = !timeline->headRamDeferred ||
-			timeline->headRamOffset + timeline->headRamBytes <= timeline->headBytes.size();
-		if (headSaved != CChunkFileReader::ERROR_NONE || !headRangeValid ||
-			!__AtracCaptureRollbackDecoders(&timeline->headDecoders) || !__SasCaptureRollbackState(&timeline->headSas) ||
-			!__KernelCaptureRollbackThreadRuntime(&timeline->headRuntime)) {
+		if (skipRecoveryHead) {
+			// Normal live rollback ends the match on a rollback fault instead of
+			// restoring a pre-correction recovery head, so skip the ~2-3.5 ms head
+			// capture and its RAM copy while keeping MergedHeadRestore + kept-code JIT skip.
 			timeline->headBytes.clear();
 			timeline->headDecoders.clear();
 			timeline->headSas = {};
-			timeline->ResetHeadRam();
-			return PdpTimelineError(error, "PDP recovery head capture failed; guest state was not restored");
+			timeline->headSkipped = true;
+		} else {
+			const double headStarted = time_now_d();
+			// Keep initialized bytes when reusing the previous recovery head.
+			if (timeline->headBytes.empty()) {
+				timeline->headBytes.swap(timeline->spareHeadBytes);
+				// Keep a prepared spare head; replacing it freed 40MiB mid-correction.
+				if (timeline->reuseRecoveryBuffer && timeline->headBytes.capacity() < 40 * 1024 * 1024)
+					timeline->flatStore.PrepareCaptureBuffer(&timeline->headBytes);
+			}
+			if (timeline->reuseRecoveryBuffer && timeline->headBytes.capacity() < 40 * 1024 * 1024) {
+				// PSP32 state can grow slightly as kernel objects change. Reserve room
+				// before resize instead of copying a full head into a doubled allocation.
+				timeline->headBytes.reserve(40 * 1024 * 1024);
+			}
+			timeline->AddCaptureTiming("recovery_head_buffer_prepare", PointerWrap::MODE_NOOP, (time_now_d() - headStarted) * 1000000.0);
+			SaveStart head;
+			head.pdpWindow = timeline->window.get();
+			// The main RAM range is filled in by the merged restore (and completed
+			// only if a recovery needs it); everything else is copied as before.
+			struct HeadCapture {
+				PdpRollbackTimeline &timeline;
+				static bool Copy(void *context, u8 *destination, const u8 *source, size_t bytes) {
+					auto &t = static_cast<HeadCapture *>(context)->timeline;
+					const uintptr_t begin = (uintptr_t)t.headBytes.data(), address = (uintptr_t)destination;
+					const bool ram = !t.headRamDeferred && bytes >= 4 * 1024 * 1024 && bytes == Memory::g_MemorySize &&
+						source == Memory::GetPointerUnchecked(PSP_GetKernelMemoryBase()) &&
+						address >= begin && address - begin + bytes <= t.headBytes.capacity();
+					if (!ram) return CopyPdpTimelineMemory(nullptr, destination, source, bytes);
+					t.headRamDeferred = true;
+					t.headRamOffset = address - begin;
+					t.headRamBytes = bytes;
+					t.headRamGuest = source;
+					return true;
+				}
+			} headCapture{*timeline};
+			const Memory::StateMemoryCopy headCopy{&headCapture, HeadCapture::Copy};
+			head.memoryCopy = g_Config.bEnableTekken6Rollback ? &headCopy : &pdpTimelineMemoryCopy;
+			// Deferred head RAM: no JIT marker clear/restore (see SaveStart). Verification
+			// modes keep the old path, so their images stay comparable.
+			head.keepJitMarkers = g_Config.bEnableTekken6Rollback && !g_Config.bTekken6RollbackVerifyCorrections &&
+				!g_Config.bTekken6RollbackTerminalProbe;
+			timeline->ForgetBuffer(timeline->headBytes);  // Head contents are not a checkpoint.
+			const auto headSaved = SavePdpTimelineState(timeline, head, &timeline->headBytes);
+			// The deferred range must lie inside the saved image, or there is no head.
+			const bool headRangeValid = !timeline->headRamDeferred ||
+				timeline->headRamOffset + timeline->headRamBytes <= timeline->headBytes.size();
+			if (headSaved != CChunkFileReader::ERROR_NONE || !headRangeValid ||
+				!__AtracCaptureRollbackDecoders(&timeline->headDecoders) || !__SasCaptureRollbackState(&timeline->headSas) ||
+				!__KernelCaptureRollbackThreadRuntime(&timeline->headRuntime)) {
+				timeline->headBytes.clear();
+				timeline->headDecoders.clear();
+				timeline->headSas = {};
+				timeline->ResetHeadRam();
+				return PdpTimelineError(error, "PDP recovery head capture failed; guest state was not restored");
+			}
+			timeline->AddCaptureTiming("recovery_head_capture", PointerWrap::MODE_NOOP, (time_now_d() - headStarted) * 1000000.0);
 		}
-		timeline->AddCaptureTiming("recovery_head_capture", PointerWrap::MODE_NOOP, (time_now_d() - headStarted) * 1000000.0);
 		std::function<bool()> headReady;
 		if (boundedFutureControllerSample) headReady = [window = timeline->window, effectHead] {
 			return __NetAdhocPdpEffectPosition(window) == effectHead;
@@ -1129,7 +1357,7 @@ int g_screenshotFailures;
 		std::string detail;
 		auto stage = [&](bool restored, const char *name) { if (!restored && detail.empty()) detail = name; return restored; };
 		// v1.0.6: only RAM written since the root checkpoint can differ from it.
-		RestoreMaskScope restoreMask(frame->second.trackSession, frame->second.trackGeneration);
+		RestoreMaskScope restoreMask(frame->second.trackSession, frame->second.trackGeneration, frame->second.vramSession, frame->second.vramGeneration);
 		if (!stage(LoadPdpTimelineState(timeline, timeline->ReplayRoot(), &detail, true, true), "serialized machine state") ||
 			!stage(__KernelRestoreRollbackThreadRuntime(frame->second.runtime), "kernel thread runtime") ||
 			!stage(__AtracRestoreRollbackDecoders(frame->second.decoders), "ATRAC decoder state") ||
@@ -1147,7 +1375,7 @@ int g_screenshotFailures;
 	bool RestartPdpRollbackTimelineReplay(const PdpRollbackTimelinePtr &timeline, uint64_t captureID, std::string *error) {
 		AdhocControlLease controlLease;
 		if (!controlLease.Held()) return PdpTimelineError(error, "Ad Hoc control worker is busy; replay was not restarted");
-		if (!PdpTimelineBoundary(timeline, error) || !timeline->replaying || timeline->headBytes.empty()) return false;
+		if (!PdpTimelineBoundary(timeline, error) || !timeline->replaying || (!timeline->headSkipped && timeline->headBytes.empty())) return false;
 		const auto frame = timeline->frames.find(captureID);
 		if (frame == timeline->frames.end())
 			return PdpTimelineError(error, "PDP replay restart capture is not retained");
@@ -1167,7 +1395,7 @@ int g_screenshotFailures;
 		// The independent literal input path still replays every update. Its
 		// compiled instructions pass the same exact source/policy checks.
 		auto stage = [&](bool restored, const char *name) { if (!restored && detail.empty()) detail = name; return restored; };
-		RestoreMaskScope restoreMask(frame->second.trackSession, frame->second.trackGeneration);
+		RestoreMaskScope restoreMask(frame->second.trackSession, frame->second.trackGeneration, frame->second.vramSession, frame->second.vramGeneration);
 		if (!stage(LoadPdpTimelineState(timeline, timeline->ReplayRoot(), &detail, true), "serialized machine state") ||
 			!stage(__KernelRestoreRollbackThreadRuntime(frame->second.runtime), "kernel thread runtime") ||
 			!stage(__AtracRestoreRollbackDecoders(frame->second.decoders), "ATRAC decoder state") ||
@@ -1209,7 +1437,7 @@ int g_screenshotFailures;
 		};
 		Tekken6Rollback::ReadinessCut cut;
 		if (!Tekken6Rollback::InspectReadinessWithRemoteLag(timeline->discID, Memory::g_MemorySize,
-			{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, 8, &cut) ||
+			{currentMIPS->pc, currentMIPS->r[MIPS_REG_A0], currentMIPS->r[MIPS_REG_V0]}, Reader{}, Tekken6Rollback::MAX_REMOTE_LAG, &cut) ||
 			cut.localSlot != localSlot || cut.slots[0].sequence != sequence || cut.slots[1].sequence != sequence) {
 			return PdpTimelineError(error, "Logical PDP head is not the verified native input cut and expected pair sequence");
 		}
@@ -1218,11 +1446,12 @@ int g_screenshotFailures;
 	bool ArmPdpRollbackControllerTailAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error) {
 		return PdpRollbackLogicalInputCut(timeline, sequence, localSlot, error) && __CtrlArmRollbackFutureSample(timeline->controls, error);
 	}
-	bool FinishPdpRollbackTimelineAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error) {
+	bool FinishPdpRollbackTimelineAtInputCut(const PdpRollbackTimelinePtr &timeline, uint32_t sequence, uint32_t localSlot, std::string *error, bool requireReference) {
 		if (!PdpRollbackLogicalInputCut(timeline, sequence, localSlot, error)) return false;
+		if (!__CtrlArmRollbackFutureSample(timeline->controls, error)) return false;
 		if (!__CtrlCanFinishRollbackHistory(timeline->controls, error) ||
 			!__NetAdhocResumePdpEffectsAtQuiescentCut(timeline->window, error)) return false;
-		if (!__CtrlFinishRollbackHistory(timeline->controls, error)) {
+		if (!__CtrlFinishRollbackHistory(timeline->controls, error, requireReference)) {
 			timeline->RecordFailure("Controller input-cut replay completion failed");
 			return false;
 		}
@@ -1269,7 +1498,7 @@ int g_screenshotFailures;
 		timeline->headSas = {};
 		timeline->ResetHeadRam();
 		timeline->ended = true;
-		RollbackWriteTracker::Global().Detach();
+		RollbackWriteTracker::DetachAll();
 		return true;
 	}
 
@@ -1295,7 +1524,7 @@ int g_screenshotFailures;
 		timeline->replaying = false;
 		timeline->failed = false;
 		timeline->ended = true;
-		RollbackWriteTracker::Global().Detach();
+		RollbackWriteTracker::DetachAll();
 		return true;
 	}
 
@@ -1339,7 +1568,7 @@ int g_screenshotFailures;
 		timeline->replaying = false;
 		timeline->failed = false;
 		timeline->ended = true;
-		RollbackWriteTracker::Global().Detach();
+		RollbackWriteTracker::DetachAll();
 		return true;
 	}
 
@@ -1359,7 +1588,7 @@ int g_screenshotFailures;
 			timeline->FlatStorage() ? timeline->flatStore.SpareBytes() : 0, timeline->scratch.size(), controls.tailMatched,
 			controls.failureReason, timeline->reuseRecoveryBuffer,
 			timeline->headBytes.capacity(), timeline->spareHeadBytes.capacity(), timeline->failureReason, timeline->roundRecycledBytes,
-			timeline->prefaultedBuffers};
+			timeline->prefaultedBuffers, controls.nextReplaySampleTicks, controls.nextReplaySampleValid};
 	}
 
 	std::vector<PdpRollbackCaptureTiming> GetPdpRollbackCaptureTimings(const PdpRollbackTimelinePtr &timeline) {
@@ -1426,7 +1655,13 @@ int g_screenshotFailures;
 		// Rollback already owns a quiescent boundary. Its capture callback controls
 		// bounded worker copies; other internal copies stay on this thread. The
 		// ordinary savestate copy policy and serialized layout remain unchanged.
-		auto savedReplacements = SaveAndClearReplacements();
+		const bool skipLiveMarkerClear = (p.mode == p.MODE_WRITE || p.mode == p.MODE_VERIFY) && keepJitMarkers;
+		auto savedReplacements = skipLiveMarkerClear ? std::map<u32, u32>{} : SaveAndClearReplacements();
+		struct ModuleRestoreScope {
+			bool on;
+			ModuleRestoreScope(bool enable, const std::map<u32, u32> *saved) : on(enable) { if (on) __KernelModuleSetRollbackRestore(saved); }
+			~ModuleRestoreScope() { if (on) __KernelModuleSetRollbackRestore(nullptr); }
+		} moduleRestore(p.mode == p.MODE_READ && retainJitCode, &savedReplacements);
 		mark("metadata_replacements");
 		if (MIPSComp::jit && (p.mode == p.MODE_WRITE || p.mode == p.MODE_VERIFY) && !keepJitMarkers) {
 			if (MIPSComp::jit) {
@@ -1459,7 +1694,7 @@ int g_screenshotFailures;
 
 		// Don't bother restoring if reading, we'll deal with that in KernelModuleDoState.
 		// In theory, different functions might have been runtime loaded in the state.
-		if (p.mode != p.MODE_READ) {
+		if (p.mode != p.MODE_READ && !skipLiveMarkerClear) {
 			RestoreSavedReplacements(savedReplacements);
 		}
 

@@ -957,9 +957,19 @@ VkResult VulkanContext::CreateDevice(int physical_device, const std::vector<cons
 	case VULKAN_VENDOR_QUALCOMM:
 		devicePerfClass_ = PerfClass::SLOW;
 #if PPSSPP_PLATFORM(ANDROID)
-		// The roughest heuristic ever, this needs improvement.
-		if (System_GetPropertyInt(SYSPROP_SYSTEMVERSION) >= 30) {
-			devicePerfClass_ = PerfClass::FAST;
+		{
+			// R9: Parse Adreno model number so low-end Adreno < 630 (e.g., 610/512/506) stays SLOW.
+			int adrenoModel = 0;
+			const char *p = strstr(props.deviceName, "Adreno");
+			if (p) {
+				while (*p && (*p < '0' || *p > '9')) ++p;
+				if (*p) adrenoModel = atoi(p);
+			}
+			if (adrenoModel >= 630) {
+				devicePerfClass_ = PerfClass::FAST;
+			} else if (adrenoModel == 0 && System_GetPropertyInt(SYSPROP_SYSTEMVERSION) >= 31) {
+				devicePerfClass_ = PerfClass::FAST;
+			}
 		}
 #elif PPSSPP_PLATFORM(WINDOWS)
 		// All the modern Qualcomm PC laptops are fast enough to be called FAST.
@@ -1608,6 +1618,8 @@ bool VulkanContext::InitSwapchain(VkPresentModeKHR desiredPresentMode) {
 		// Let the OS rotate the image (potentially slower on many Android devices)
 		preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 	}
+	presentSuboptimalExpected_ = preTransform != surfCapabilities_.currentTransform &&
+		!(surfCapabilities_.currentTransform & (VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR));
 
 	// Only log transforms if relevant.
 	if (surfCapabilities_.supportedTransforms != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {

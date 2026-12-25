@@ -1368,6 +1368,13 @@ void EmuScreen::OnDevTools(UI::EventParams &params) {
 }
 
 void EmuScreen::OpenChat(bool focus) {
+	if (!chatMenu_ && g_Config.bEnableNetworkChat) {
+		// Opened in update(), once the views have been recreated with one (PPSSPP v2.0 062dbf0c).
+		RecreateViews();
+		openChatAfterCreate_ = true;
+		openChatFocus_ = focus;
+		return;
+	}
 	if (chatButton_ != nullptr && chatButton_->GetVisibility() == UI::V_VISIBLE) {
 		chatButton_->SetVisibility(UI::V_GONE);
 	}
@@ -1399,6 +1406,12 @@ void EmuScreen::update() {
 
 	// This is where views are recreated.
 	UIScreen::update();
+
+	// Chat was asked for before its menu existed (chat enabled with the game already running).
+	if (openChatAfterCreate_ && chatMenu_) {
+		openChatAfterCreate_ = false;
+		OpenChat(openChatFocus_);
+	}
 
 	// Video capture needs the presentation pass (not "skip buffer effects") and a
 	// non-blocking GPU readback, which only the Vulkan backend has.
@@ -1444,8 +1457,7 @@ void EmuScreen::update() {
 		std::string reason;
 		if (Tekken6Mods::TakeBootNotice(&installed, &reason)) {
 			if (installed)
-				g_OSD.Show(OSDType::MESSAGE_SUCCESS, "Features imported successfully",
-					reason.empty() ? "" : reason, 3.0f);
+				g_OSD.Show(OSDType::MESSAGE_SUCCESS, "Features imported successfully", reason, 8.0f);  // reason: what a modded ISO got
 			else if (reason == Tekken6Mods::KEPT_AS_IS)
 				g_OSD.Show(OSDType::MESSAGE_INFO, "Your modded Tekken 6 was kept as is", reason, 10.0f);
 			else

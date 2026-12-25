@@ -115,6 +115,7 @@ android {
 	}
 
 	defaultConfig {
+		// Same ID as the published v1.0.6.2, so this installs as an update over it.
 		applicationId = "org.ppsspp.ppsspp.rollbacktest"
 		// Access the git version info via the extension
 		if (gitVersionName != "unknown") {
@@ -200,7 +201,10 @@ android {
 						"-DANDROID_PLATFORM=android-21",
 						"-DANDROID_TOOLCHAIN=clang",
 						"-DANDROID_CPP_FEATURES=",
-						"-DANDROID_STL=c++_shared"
+						"-DANDROID_STL=c++_shared",
+						"-DUSE_DISCORD=OFF",
+						"-DCMAKE_CXX_FLAGS_RELEASE=-O3 -ffp-contract=off -fvisibility=hidden",
+						"-DCMAKE_C_FLAGS_RELEASE=-O3 -ffp-contract=off"
 					))
 				}
 			}

@@ -1094,6 +1094,7 @@
     <ClCompile Include="RollbackUpdater.cpp" />
     <ClCompile Include="Tekken6Mods.cpp" />
     <ClCompile Include="RollbackReport.cpp" />
+    <ClCompile Include="RollbackReplayProfiler.cpp" />
     <ClCompile Include="Capture\CaptureManager.cpp" />
     <ClCompile Include="Capture\CaptureEncoderWin.cpp" />
     <ClCompile Include="Capture\CaptureEncoderAndroid.cpp" />
@@ -1104,6 +1105,7 @@
     <ClInclude Include="RollbackUpdater.h" />
     <ClInclude Include="Tekken6Mods.h" />
     <ClInclude Include="RollbackReport.h" />
+    <ClInclude Include="RollbackReplayProfiler.h" />
     <ClInclude Include="RollbackRestoreCopy.h" />
     <ClInclude Include="Capture\Capture.h" />
     <ClInclude Include="Capture\CaptureEncoder.h" />

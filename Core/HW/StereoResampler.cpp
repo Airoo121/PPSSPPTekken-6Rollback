@@ -201,7 +201,29 @@ void StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_f
 	// Note that the speed of adjustment here does not take the buffer size into
 	// account. Since this is called once per "output frame", the frame size
 	// will affect how fast this algorithm reacts, which can't be a good thing.
-	float offset = (numLeftI_ - (float)targetBufsize_) * CONTROL_FACTOR;
+	// During active online rollback, raise the target fill to ~68 ms (3000 samples, well within
+	// the existing 4096-sample ring) so 25-55 ms rollback corrections do not underrun audio on Android/PC.
+	const int effectiveTarget = rollbackActive_ ? std::max(targetBufsize_, 3000) : targetBufsize_;
+	const int refillTarget = rollbackActive_ ? effectiveTarget + 300 : effectiveTarget;
+	// A rollback match that ran dry (the opponent's inputs stopped coming and the game makes a
+	// quarter of its sound) used to play every bit as it arrived, so the sound broke up during
+	// the stop, and after it too, because the buffer takes seconds to fill up again while
+	// playing. Go quiet once, keep only the newest sound so it stays in time with the picture,
+	// and play on when the match runs again and the buffer can carry it.
+	if (refilling_) {
+		u32 queued = ((indexW - indexR) & INDEX_MASK) / 2;
+		if (queued > (u32)refillTarget) {
+			indexR += (queued - refillTarget) * 2;
+			queued = refillTarget;
+		}
+		if ((rollbackActive_ && opponentWait_) || queued < (u32)refillTarget) {
+			indexW = indexR;  // nothing to play yet
+		} else {
+			refilling_ = false;
+			numLeftI_ = (float)queued;
+		}
+	}
+	float offset = (numLeftI_ - (float)effectiveTarget) * CONTROL_FACTOR;
 	if (offset > MAX_FREQ_SHIFT) offset = MAX_FREQ_SHIFT;
 	if (offset < -MAX_FREQ_SHIFT) offset = -MAX_FREQ_SHIFT;
 
@@ -216,7 +238,8 @@ void StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_f
 			// Ran out!
 			// int missing = numSamples * 2 - currentSample;
 			// ILOG("Resampler underrun: %d (numSamples: %d, currentSample: %d)", missing, numSamples, currentSample / 2);
-			underrunCount_++;
+			if (!refilling_) underrunCount_++;
+			if (rollbackActive_) refilling_ = true;
 			break;
 		}
 		u32 indexR2 = indexR + 2; //next sample
@@ -274,12 +297,15 @@ void StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_f
 	indexR_.store(indexR);
 }
 
-// Executes on the emulator thread. A rollback correction resumes from a
-// different game state, so its sound does not continue what is queued. Blend
-// the queued tail into the new sound (equal-length overlap), then queue the
-// rest. Only samples well ahead of the reader are touched; the reader only
+// Executes on the emulator thread. After a rollback, `samples` is the corrected
+// audio for the newest `numSamples` already queued (the same moment in time).
+// Blend the queued samples into it, from the old sound to fully corrected at the
+// newest sample, so the next push continues the corrected sound with no jump.
+// Nothing is added or removed: the old splice overlapped the queued tail with the
+// *next* samples, so every rollback cut up to 5.8 ms out of the sound (2026-12-18
+// Vivo logs). Only samples well ahead of the reader are touched; the reader only
 // moves forward, so it cannot reach them while this runs.
-void StereoResampler::PushSplicedSamples(const s32 *samples, unsigned int numSamples, float multiplier) {
+bool StereoResampler::ReplaceRecentSamples(const s32 *samples, unsigned int numSamples, float multiplier) {
 	constexpr unsigned int MAX_FADE = 256;    // ~5.8 ms
 	constexpr unsigned int MIN_FADE = 16;
 	constexpr unsigned int READER_MARGIN = 128;  // ~2.9 ms the reader cannot cover meanwhile
@@ -288,26 +314,27 @@ void StereoResampler::PushSplicedSamples(const s32 *samples, unsigned int numSam
 	const unsigned int queued = ((indexW - indexR_.load()) & INDEX_MASK) / 2;
 	unsigned int fade = std::min(numSamples, MAX_FADE);
 	fade = std::min(fade, queued > READER_MARGIN ? queued - READER_MARGIN : 0u);
-	if (fade < MIN_FADE || rampWrite_) {
-		PushSamples(samples, numSamples, multiplier);
-		return;
-	}
+	if (fade < MIN_FADE || rampWrite_)
+		return false;
+	// The newest `fade` corrected samples line up with the newest `fade` queued.
 	s16 incoming[MAX_FADE * 2];
-	ClampBufferToS16WithVolume(incoming, samples, fade * 2, (int)(multiplier * 4096.0f));
-	// Overlap: queued tail [indexW - fade, indexW) with incoming [0, fade).
+	ClampBufferToS16WithVolume(incoming, samples + (numSamples - fade) * 2, fade * 2, (int)(multiplier * 4096.0f));
+	bool changed = false;
 	for (unsigned int i = 0; i < fade; ++i) {
 		const u32 pos = indexW - (fade - i) * 2;
-		const int w = (int)(((i + 1) << 12) / (fade + 1));  // 0..4096
+		const int w = (int)(((i + 1) << 12) / fade);  // ..4096: the newest sample is fully corrected
 		for (int ch = 0; ch < 2; ++ch) {
 			s16 &old = buffer_[(pos + ch) & INDEX_MASK];
-			old = clamp_s16((old * (4096 - w) + incoming[i * 2 + ch] * w) >> 12);
+			const s16 now = incoming[i * 2 + ch];
+			if (old != now) {
+				old = clamp_s16((old * (4096 - w) + now * w) >> 12);
+				changed = true;
+			}
 		}
 	}
 	lastWritten_[0] = buffer_[(indexW - 2) & INDEX_MASK];
 	lastWritten_[1] = buffer_[(indexW - 1) & INDEX_MASK];
-	inputSampleCount_ += fade;
-	if (numSamples > fade)
-		PushSamples(samples + fade * 2, numSamples - fade, multiplier);
+	return changed;
 }
 
 // Executes on the emulator thread, pushing sound into the buffer.

@@ -78,5 +78,7 @@ void RestoreReplacedInstructions(u32 startAddr, u32 endAddr);
 bool GetReplacedOpAt(u32 address, u32 *op);
 
 // For savestates.  If you call SaveAndClearReplacements(), you must call RestoreSavedReplacements().
+// R3: Snapshot-side stripping patches original instructions into a copied RAM buffer without mutating live RAM.
+void StripReplacedInstructionsInBuffer(u8 *ram, size_t ramBytes);
 std::map<u32, u32> SaveAndClearReplacements();
 void RestoreSavedReplacements(const std::map<u32, u32> &saved);

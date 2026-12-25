@@ -289,13 +289,21 @@ public:
 
 	// Keep the released vector's size so the serializer's resize does not clear
 	// bytes that it will immediately overwrite. Never replace a live caller buffer.
-	void PrepareCaptureBuffer(std::vector<uint8_t> *state) {
+	// R8: Optional rank callback lets callers pick the spare with the newest
+	// write-tracker generation instead of an arbitrary stale buffer.
+	template <typename RankFn>
+	void PrepareCaptureBufferRanked(std::vector<uint8_t> *state, RankFn &&rankOf) {
 		if (!state || !state->empty() || !spareCount_) {
 			return;
 		}
 		size_t index = 0;
+		auto bestRank = rankOf(spares_[0].data());
 		for (size_t i = 1; i < spareCount_; ++i) {
-			if (spares_[i].size() > spares_[index].size()) index = i;
+			const auto r = rankOf(spares_[i].data());
+			if (r > bestRank || (r == bestRank && spares_[i].size() > spares_[index].size())) {
+				bestRank = r;
+				index = i;
+			}
 		}
 		spareCapacityBytes_ -= spares_[index].capacity();
 		std::vector<uint8_t> old;
@@ -303,6 +311,9 @@ public:
 		state->swap(spares_[index]);
 		--spareCount_;
 		if (index != spareCount_) spares_[index].swap(spares_[spareCount_]);
+	}
+	void PrepareCaptureBuffer(std::vector<uint8_t> *state) {
+		PrepareCaptureBufferRanked(state, [](const uint8_t *) { return uint32_t(0); });
 	}
 
 	size_t SpareCount() const { return spareCount_; }

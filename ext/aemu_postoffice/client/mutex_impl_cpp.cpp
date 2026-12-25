@@ -35,4 +35,12 @@ void unlock_netsim_mutex(){
 	netsim_mutex.unlock();
 }
 
+static std::mutex enet_mutex;
+void lock_enet_mutex(){
+	enet_mutex.lock();
+}
+void unlock_enet_mutex(){
+	enet_mutex.unlock();
+}
+
 }
